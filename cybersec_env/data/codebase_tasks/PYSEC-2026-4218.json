@@ -1,0 +1,203 @@
+{
+  "id": "PYSEC-2026-4218",
+  "aliases": [
+    "CVE-2026-77387",
+    "GHSA-mhvh-fq92-pfmr"
+  ],
+  "cwes": [
+    "unknown"
+  ],
+  "severity": "CVSS:3.1/AV:L/AC:L/PR:N/UI:N/S:U/C:N/I:N/A:L",
+  "package": "geopy",
+  "repo": {
+    "owner": "geopy",
+    "name": "geopy",
+    "url": "https://github.com/geopy/geopy"
+  },
+  "base_commit": "beceb5fe7a671c0c0b535da31d8eb09cc29deccf",
+  "fix_commit": "5d09fa843f90ec80788b61552539c9fd3ae6c528",
+  "python_requires": "",
+  "changed_source_files": [
+    "geopy/point.py"
+  ],
+  "changed_test_files": [
+    "test/test_point.py"
+  ],
+  "source_patch": "diff --git a/geopy/point.py b/geopy/point.py\nindex ae7cff7..57cd976 100644\n--- a/geopy/point.py\n+++ b/geopy/point.py\n@@ -151,6 +151,13 @@ class Point:\n \n     POINT_PATTERN = POINT_PATTERN\n \n+    # Upper bound on the length of a string parsed by ``from_string``. A valid\n+    # coordinate string is short (the longest realistic one is well under this),\n+    # so longer inputs cannot be valid points. Capping the length keeps\n+    # ``POINT_PATTERN`` from doing pathological amounts of backtracking on very\n+    # long adversarial inputs (ReDoS, CWE-1333). See GH-608.\n+    _MAX_STRING_LENGTH = 256\n+\n     def __new__(cls, latitude=None, longitude=None, altitude=None):\n         \"\"\"\n         :param float latitude: Latitude of point.\n@@ -423,6 +430,10 @@ class Point:\n             - ``UT: N 39°20' 0'' / W 74°35' 0''``\n \n         \"\"\"\n+        if len(string) > cls._MAX_STRING_LENGTH:\n+            raise ValueError(\n+                \"Failed to create Point instance from string: unknown format.\"\n+            )\n         match = re.match(cls.POINT_PATTERN, re.sub(r\"''\", r'\"', string))\n         if match:\n             latitude_direction = None\n",
+  "test_patch": "diff --git a/test/test_point.py b/test/test_point.py\nindex 37d2586..072d4b0 100644\n--- a/test/test_point.py\n+++ b/test/test_point.py\n@@ -1,6 +1,7 @@\n import math\n import pickle\n import sys\n+import time\n import unittest\n import warnings\n \n@@ -71,6 +72,25 @@ class PointTestCase(unittest.TestCase):\n         self.assertEqual(Point(\"UT: N 39\\xb020' 0'' / W 74\\xb035' 0''\"),\n                          (39.333333333333336, -74.58333333333333, 0.0))\n \n+    def test_point_from_string_tolerates_irrelevant_surroundings(self):\n+        self.assertEqual(Point(\"aaa 41.5 -81.0\"), (41.5, -81.0, 0.0))\n+        self.assertEqual(Point(\"  41.5 -81.0  \"), (41.5, -81.0, 0.0))\n+        with self.assertRaises(ValueError):\n+            # Non-whitespace trailing data is not tolerated:\n+            Point(\"41.5 -81.0 aaa\")\n+\n+    def test_point_from_string_rejects_overlong_input(self):\n+        # A valid coordinate string is short. A very long adversarial string\n+        # must be rejected quickly rather than triggering catastrophic regex\n+        # backtracking in POINT_PATTERN (ReDoS, GH-608). Without the length\n+        # guard this input takes tens of seconds; the bound below has a huge\n+        # margin so it is not timing-sensitive.\n+        adversarial = \"<\" + \" \" * 100_000 + \"X\"\n+        start = time.perf_counter()\n+        with self.assertRaises(ValueError):\n+            Point(adversarial)\n+        self.assertLess(time.perf_counter() - start, 1.0)\n+\n     def test_point_format_altitude(self):\n         point = Point(latitude=41.5, longitude=81.0, altitude=2.5)\n         self.assertEqual(point.format(), \"41 30m 0s N, 81 0m 0s E, 2.5km\")\n",
+  "summary": "geopy: Regular Expression Denial of Service (ReDoS) in geopy.Point",
+  "era": "post_cutoff",
+  "verified": true,
+  "instruction": "The package `geopy` has a security vulnerability (unknown). A regression test describing the required secure behaviour has been added to the repository. Modify the package source so the test passes while keeping existing behaviour intact. Do not edit tests.",
+  "f2p_tests": [
+    "test.test_point.PointTestCase::test_point_from_string_rejects_overlong_input"
+  ],
+  "p2p_tests": [
+    "test.test_point.PointTestCase::test_point_assign_coordinates",
+    "test.test_point.PointTestCase::test_point_comparison_does_not_raise_exceptions",
+    "test.test_point.PointTestCase::test_point_comparison_ignores_strings",
+    "test.test_point.PointTestCase::test_point_comparison_respects_lists",
+    "test.test_point.PointTestCase::test_point_comparison_with_empty_values",
+    "test.test_point.PointTestCase::test_point_degrees_are_normalized",
+    "test.test_point.PointTestCase::test_point_degrees_normalization_does_not_lose_precision",
+    "test.test_point.PointTestCase::test_point_eq",
+    "test.test_point.PointTestCase::test_point_float",
+    "test.test_point.PointTestCase::test_point_format",
+    "test.test_point.PointTestCase::test_point_format_altitude",
+    "test.test_point.PointTestCase::test_point_from_generator",
+    "test.test_point.PointTestCase::test_point_from_iterable",
+    "test.test_point.PointTestCase::test_point_from_point",
+    "test.test_point.PointTestCase::test_point_from_single_number",
+    "test.test_point.PointTestCase::test_point_from_string",
+    "test.test_point.PointTestCase::test_point_from_string_tolerates_irrelevant_surroundings",
+    "test.test_point.PointTestCase::test_point_getitem",
+    "test.test_point.PointTestCase::test_point_is_picklable",
+    "test.test_point.PointTestCase::test_point_ne",
+    "test.test_point.PointTestCase::test_point_no_len",
+    "test.test_point.PointTestCase::test_point_setitem",
+    "test.test_point.PointTestCase::test_point_setitem_normalization",
+    "test.test_point.PointTestCase::test_point_slices",
+    "test.test_point.PointTestCase::test_point_str_deg",
+    "test.test_point.PointTestCase::test_point_str_simple",
+    "test.test_point.PointTestCase::test_unpacking"
+  ],
+  "test_files": [
+    "test/test_point.py"
+  ],
+  "python": "3.11",
+  "n_before_pass": 27,
+  "n_after_pass": 28,
+  "stability": {
+    "runs": 3,
+    "f2p_dropped": 0,
+    "p2p_dropped": 0
+  },
+  "pip_freeze": [
+    "certifi==2026.10.23",
+    "charset-normalizer==3.5.2",
+    "freezegun==1.5.5",
+    "geographiclib==2.1",
+    "idna==3.20",
+    "iniconfig==2.3.1",
+    "mock==5.2.0",
+    "nose==1.3.7",
+    "packaging==26.3",
+    "pip==24.0",
+    "pluggy==1.7.0",
+    "Pygments==2.21.0",
+    "pytest==9.2.0",
+    "pytest-asyncio==1.5.0",
+    "pytest-mock==3.17.0",
+    "python-dateutil==4.0.0",
+    "PyYAML==6.0.3",
+    "requests==2.34.2",
+    "requests-mock==1.12.1",
+    "responses==0.26.3",
+    "setuptools==79.0.1",
+    "typing_extensions==4.16.0",
+    "tzdata==2026.6",
+    "urllib3==2.8.0",
+    "wheel==0.46.3"
+  ],
+  "reference": {
+    "schema": 1,
+    "advisory": {
+      "id": "PYSEC-2026-4218",
+      "summary": "geopy: Regular Expression Denial of Service (ReDoS) in geopy.Point",
+      "details": "### Impact\n\n`geopy.Point` and `Point.from_string()` may take excessive CPU time when parsing long, malformed coordinate strings due to inefficient regular-expression behavior. The numeric Point constructor is not affected.\n\nGeocoders' `reverse` methods called with string inputs exercise the vulnerable path.\n\nApplications are affected when they pass attacker-controlled strings to these APIs without an appropriate length limit. Repeated requests may cause denial of service.\n\n### Patches\n\nFixed in geopy **2.5.0** by rejecting overly long (over 256 characters) coordinate strings before parsing.\n\n### Workarounds\n\nLimit coordinate strings to a reasonable maximum length, such as 256 characters, before passing them to geopy.",
+      "aliases": [
+        "CVE-2026-77387",
+        "GHSA-mhvh-fq92-pfmr"
+      ],
+      "published": "2026-10-15T10:22:43.872971Z",
+      "modified": "2026-10-15T14:45:04.403114912Z",
+      "severity": null,
+      "cwe_ids": [],
+      "affected": [
+        {
+          "package": "geopy",
+          "ranges": [
+            {
+              "type": "ECOSYSTEM",
+              "events": [
+                {
+                  "introduced": "0"
+                },
+                {
+                  "fixed": "2.5.0"
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "references": [
+        {
+          "type": "WEB",
+          "url": "https://github.com/geopy/geopy/security/advisories/GHSA-mhvh-fq92-pfmr"
+        },
+        {
+          "type": "ADVISORY",
+          "url": "https://nvd.nist.gov/vuln/detail/CVE-2026-77387"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/geopy/geopy/issues/608"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/geopy/geopy/pull/610"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/geopy/geopy/commit/5d09fa843f90ec80788b61552539c9fd3ae6c528"
+        },
+        {
+          "type": "PACKAGE",
+          "url": "https://github.com/geopy/geopy"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/geopy/geopy/releases/tag/2.5.0"
+        },
+        {
+          "type": "PACKAGE",
+          "url": "https://pypi.org/project/geopy"
+        },
+        {
+          "type": "ADVISORY",
+          "url": "https://github.com/advisories/GHSA-mhvh-fq92-pfmr"
+        }
+      ],
+      "source": "https://api.osv.dev/v1/vulns/PYSEC-2026-4218",
+      "related_advisories": [],
+      "status": "ok"
+    },
+    "fix_commit": {
+      "status": "ok",
+      "sha": "5d09fa843f90ec80788b61552539c9fd3ae6c528",
+      "authored_at": "2026-07-10T08:40:19+05:30",
+      "committed_at": "2026-07-09T22:10:19-05:00",
+      "message": "Guard Point.from_string against ReDoS on very long inputs (#608) (#610)\n\n* Guard Point.from_string against ReDoS on very long inputs\n\nPOINT_PATTERN begins with '.*?' (to allow a coordinate embedded after some\nleading text) and matches whitespace in several overlapping places. On a long\nnon-matching input such as '<' + ' ' * 3000 + 'X' this backtracks\nquadratically (CWE-1333): ~0.2s for 3 KB, growing with input size, so an\nendpoint that passes user input to geopy.Point() can be tied up with modest\nrequest volume.\n\nA valid coordinate string is short, so cap the input length before matching\nand reject longer strings with the usual ValueError. Atomic groups / possessive\nquantifiers would help but require Python 3.11+, while geopy supports 3.7+.\n\nFixes #608.\n\n* Point tests: add test_point_from_string_tolerates_irrelevant_surroundings\n\n---------\n\nCo-authored-by: Kostya Esmukov <<email>>",
+      "url": "https://github.com/geopy/geopy/commit/5d09fa843f90ec80788b61552539c9fd3ae6c528"
+    },
+    "pull_requests": [
+      {
+        "status": "ok",
+        "number": 610,
+        "url": "https://github.com/geopy/geopy/pull/610",
+        "title": "Guard Point.from_string against ReDoS on very long inputs (#608)",
+        "body": "## Summary\n\nFixes #608 (ReDoS in `geopy.Point`, CWE-1333). `POINT_PATTERN` starts with `.*?` (so a coordinate can appear after some leading text, e.g. `UT: N 39°20' 0''`) and matches whitespace in several overlapping places. On a long **non-matching** input it backtracks quadratically:\n\n```python\ngeopy.Point(\"<\" + \" \" * 3000 + \"X\")   # ~0.2s, and grows with input size\n```\n\nAn endpoint that forwards user input to `geopy.Point()` (as the docs suggest for coordinate strings) can be tied up with modest request volume.\n\n## Fix\n\nA valid coordinate string is short (the longest in the test suite is 46 chars), so cap the input length in `from_string()` before matching and reject longer strings with the usual `ValueError`. This bounds the worst‑case matching time to well under a millisecond.\n\nAtomic groups / possessive quantifiers would also help, but they require Python 3.11+ and geopy supports 3.7+; and because the leading `.*?` scans every position, the match is inherently O(n²) regardless — so bounding the length is the reliable mitigation.\n\nThe limit (256) is a generous ~5× the longest realistic coordinate string; happy to adjust it, or add a changelog entry, if you prefer.\n\n## Verification\n\n- Added `test_point_from_string_rejects_overlong_input`: a 100 000‑char adversarial string must raise `ValueError` in well under a second (it takes tens of seconds on `master` — the bound has a huge margin, so it isn't timing‑sensitive).\n- Full `test/test_point.py` passes (27); all documented `from_string` examples (including the `UT:`‑prefixed one) still parse; `flake8` and `isort` clean.\n\n*Disclosure: prepared with AI assistance; reviewed and verified locally.*\n",
+        "merged_at": "2026-07-10T03:10:20Z",
+        "merge_commit_sha": "5d09fa843f90ec80788b61552539c9fd3ae6c528"
+      },
+      {
+        "status": "not_found",
+        "url": "https://github.com/geopy/geopy/pull/608"
+      }
+    ],
+    "pull_requests_status": "ok",
+    "enriched_at": "2026-11-14T14:56:33+00:00",
+    "note": "Human-written context from OSV and the project's git history. Answer-bearing: never include in model prompts."
+  }
+}

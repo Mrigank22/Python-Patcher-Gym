@@ -1,0 +1,215 @@
+{
+  "id": "PYSEC-2026-3618",
+  "aliases": [
+    "CVE-2026-53502",
+    "GHSA-cj54-hpcc-gj6h"
+  ],
+  "cwes": [
+    "unknown"
+  ],
+  "severity": "CVSS:4.0/AV:N/AC:L/AT:N/PR:N/UI:N/VC:H/VI:N/VA:N/SC:N/SI:N/SA:N",
+  "package": "thumbor",
+  "repo": {
+    "owner": "thumbor",
+    "name": "thumbor",
+    "url": "https://github.com/thumbor/thumbor"
+  },
+  "base_commit": "471ef279700e9f79941d451acf88abe1601df875",
+  "fix_commit": "3b986d13677b30fe6651c8c72ebb25957ac0a40d",
+  "python_requires": ">=3.10",
+  "changed_source_files": [
+    "thumbor/loaders/file_loader.py"
+  ],
+  "changed_test_files": [
+    "tests/loaders/test_file_loader.py"
+  ],
+  "source_patch": "diff --git a/thumbor/loaders/file_loader.py b/thumbor/loaders/file_loader.py\nindex d0cded9..ea6efaf 100644\n--- a/thumbor/loaders/file_loader.py\n+++ b/thumbor/loaders/file_loader.py\n@@ -9,20 +9,28 @@\n \n from datetime import datetime\n from os import fstat\n-from os.path import abspath, exists, isfile, join\n+from os.path import abspath, commonpath, exists, isfile, join\n from urllib.parse import unquote\n \n from thumbor.loaders import LoaderResult\n \n \n+def _inside_root_path(root, path):\n+    try:\n+        return commonpath([root, path]) == root\n+    except ValueError:\n+        return False\n+\n+\n async def load(context, path):\n-    file_path = join(\n-        context.config.FILE_LOADER_ROOT_PATH.rstrip(\"/\"), path.lstrip(\"/\")\n-    )\n-    file_path = abspath(file_path)\n-    inside_root_path = file_path.startswith(\n-        abspath(context.config.FILE_LOADER_ROOT_PATH)\n-    )\n+    root = abspath(context.config.FILE_LOADER_ROOT_PATH)\n+\n+    # Decode percent-encoding BEFORE the security check. Checking the\n+    # encoded path would allow sequences like %2e%2e to pass the\n+    # abspath/startswith guard and later be decoded into real traversal\n+    # segments (e.g. unquote(\"root/%2e%2e/etc/passwd\") -> \"root/../etc/passwd\").\n+    file_path = abspath(join(root, unquote(path).lstrip(\"/\")))\n+    inside_root_path = _inside_root_path(root, file_path)\n \n     result = LoaderResult()\n \n@@ -31,10 +39,15 @@ async def load(context, path):\n         result.successful = False\n         return result\n \n-    # keep backwards compatibility, try the actual path first\n-    # if not found, unquote it and try again\n+    # Backwards compatibility: if the decoded path does not exist, try the\n+    # literal (non-decoded) path. This handles files whose names genuinely\n+    # contain percent-encoded characters (e.g. \"image2%20.jpg\"). The literal\n+    # path is safe because abspath already resolved any real \"..\" segments\n+    # and the root-boundary check is repeated below.\n     if not exists(file_path):\n-        file_path = unquote(file_path)\n+        literal_path = abspath(join(root, path.lstrip(\"/\")))\n+        if _inside_root_path(root, literal_path) and exists(literal_path):\n+            file_path = literal_path\n \n     if exists(file_path) and isfile(file_path):\n         with open(file_path, \"rb\") as source_file:\n",
+  "test_patch": "diff --git a/tests/loaders/test_file_loader.py b/tests/loaders/test_file_loader.py\nindex 5e758db..e837a63 100644\n--- a/tests/loaders/test_file_loader.py\n+++ b/tests/loaders/test_file_loader.py\n@@ -7,7 +7,9 @@\n # http://www.opensource.org/licenses/mit-license\n # Copyright (c) 2011 globo.com thumbor@googlegroups.com\n \n+from os import makedirs\n from os.path import abspath, dirname, join\n+from tempfile import TemporaryDirectory\n \n from preggy import expect\n from tornado.testing import gen_test\n@@ -52,6 +54,42 @@ class FileLoaderTestCase(TestCase):\n         expect(result.buffer).to_equal(None)\n         expect(result.successful).to_be_false()\n \n+    @gen_test\n+    async def test_should_fail_with_percent_encoded_traversal(self):\n+        # %2e%2e decodes to \"..\" — must be blocked even though the encoded\n+        # form passes a naive abspath/startswith check on the raw string.\n+        result = await self.load_file(\"%2e%2e/%2e%2e/etc/passwd\")\n+        expect(result).to_be_instance_of(LoaderResult)\n+        expect(result.buffer).to_equal(None)\n+        expect(result.successful).to_be_false()\n+\n+    @gen_test\n+    async def test_should_fail_with_mixed_encoded_traversal(self):\n+        # Mix of literal \"..\" and percent-encoded \"..\" segments.\n+        result = await self.load_file(\"../%2e%2e/etc/passwd\")\n+        expect(result).to_be_instance_of(LoaderResult)\n+        expect(result.buffer).to_equal(None)\n+        expect(result.successful).to_be_false()\n+\n+    @gen_test\n+    async def test_should_fail_when_decoded_path_escapes_to_sibling_prefix(self):\n+        with TemporaryDirectory() as directory:\n+            root = join(directory, \"images\")\n+            sibling = join(directory, \"images-sibling\")\n+            makedirs(root)\n+            makedirs(sibling)\n+\n+            with open(join(sibling, \"secret.txt\"), \"wb\") as secret_file:\n+                secret_file.write(b\"secret\")\n+\n+            config = Config(FILE_LOADER_ROOT_PATH=root)\n+            ctx = Context(config=config)\n+            result = await load(ctx, \"%2e%2e/images-sibling/secret.txt\")\n+\n+        expect(result).to_be_instance_of(LoaderResult)\n+        expect(result.buffer).to_equal(None)\n+        expect(result.successful).to_be_false()\n+\n     @gen_test\n     async def test_should_load_file_with_spaces_in_name(self):\n         result = await self.load_file(\"image .jpg\")\n",
+  "summary": "Thumbor has path traversal via post-validation URL decoding bypass in file_loader",
+  "era": "post_cutoff",
+  "verified": true,
+  "instruction": "The package `thumbor` has a security vulnerability (unknown). A regression test describing the required secure behaviour has been added to the repository. Modify the package source so the test passes while keeping existing behaviour intact. Do not edit tests.",
+  "f2p_tests": [
+    "tests.loaders.test_file_loader.FileLoaderTestCase::test_should_fail_when_decoded_path_escapes_to_sibling_prefix"
+  ],
+  "p2p_tests": [
+    "tests.loaders.test_file_loader.FileLoaderTestCase::test_should_fail_when_inexistent_file",
+    "tests.loaders.test_file_loader.FileLoaderTestCase::test_should_fail_when_outside_root_path",
+    "tests.loaders.test_file_loader.FileLoaderTestCase::test_should_fail_with_mixed_encoded_traversal",
+    "tests.loaders.test_file_loader.FileLoaderTestCase::test_should_fail_with_percent_encoded_traversal",
+    "tests.loaders.test_file_loader.FileLoaderTestCase::test_should_load_file",
+    "tests.loaders.test_file_loader.FileLoaderTestCase::test_should_load_file_with_spaces_encoded_in_name",
+    "tests.loaders.test_file_loader.FileLoaderTestCase::test_should_load_file_with_spaces_in_name"
+  ],
+  "test_files": [
+    "tests/loaders/test_file_loader.py"
+  ],
+  "python": "3.10",
+  "n_before_pass": 7,
+  "n_after_pass": 8,
+  "stability": {
+    "runs": 3,
+    "f2p_dropped": 0,
+    "p2p_dropped": 0
+  },
+  "pip_freeze": [
+    "astroid==4.3.4",
+    "async-timeout==5.0.1",
+    "build==1.6.1",
+    "certifi==2026.10.23",
+    "cfgv==3.5.0",
+    "charset-normalizer==3.5.2",
+    "click==8.5.1",
+    "click-option-group==0.5.9",
+    "colorama==0.4.6",
+    "coverage==7.16.2",
+    "derpconf==0.8.4",
+    "dill==0.4.1",
+    "distlib==0.4.4",
+    "exceptiongroup==1.3.1",
+    "execnet==2.1.2",
+    "filelock==4.1.0",
+    "flake8==7.4.1",
+    "freezegun==1.5.5",
+    "identify==2.6.20",
+    "idna==3.20",
+    "iniconfig==2.3.1",
+    "isort==8.0.1",
+    "JpegIPTC==1.5",
+    "libthumbor==2.0.2",
+    "mccabe==0.7.0",
+    "mock==5.2.0",
+    "nodeenv==1.12.0",
+    "nose==1.3.7",
+    "numpy==2.2.6",
+    "opencv-python-headless==4.14.0.94",
+    "packaging==26.3",
+    "piexif==1.1.3",
+    "pillow==12.3.0",
+    "pip==23.0.1",
+    "platformdirs==4.12.4",
+    "pluggy==1.7.0",
+    "pre_commit==4.6.2",
+    "preggy==1.4.4",
+    "pycodestyle==2.15.0",
+    "pyflakes==4.0.3",
+    "pylint==4.1.3",
+    "pyproject_hooks==1.3.3",
+    "pyres==1.5",
+    "pyssim==0.7.1",
+    "pytest==7.4.4",
+    "pytest-asyncio==0.23.8",
+    "pytest-cov==7.1.0",
+    "pytest-mock==3.17.0",
+    "pytest-tldr==0.2.6",
+    "pytest-xdist==3.8.0",
+    "python-dateutil==3.0.0",
+    "python-discovery==1.9.5",
+    "pytz==2026.6",
+    "PyWavelets==1.8.0",
+    "PyYAML==6.0.3",
+    "redis==5.0.1",
+    "remotecv==5.2.0",
+    "requests==2.34.2",
+    "requests-mock==1.12.1",
+    "responses==0.26.3",
+    "scipy==1.15.3",
+    "sentry-sdk==1.45.1",
+    "setproctitle==1.3.8",
+    "setuptools==79.0.1",
+    "simplejson==4.3.0",
+    "six==1.17.0",
+    "statsd==4.0.1",
+    "thumbor-plugins-gifv==0.1.5",
+    "tomli==2.5.0",
+    "tomlkit==0.15.2",
+    "tornado==6.5.10",
+    "typing_extensions==4.16.0",
+    "tzdata==2026.6",
+    "Unidecode==1.4.0",
+    "urllib3==2.8.0",
+    "virtualenv==21.15.6",
+    "webcolors==1.13",
+    "wheel==0.46.3",
+    "yanc==0.3.3"
+  ],
+  "reference": {
+    "schema": 1,
+    "advisory": {
+      "id": "PYSEC-2026-3618",
+      "summary": "Thumbor has path traversal via post-validation URL decoding bypass in file_loader",
+      "details": "The file_loader performs `unquote()` on the file path AFTER the `abspath() + startswith()` security check. An attacker can use percent-encoded path traversal sequences (`%2e%2e` for `..`) that pass the security check as literal directory names, but are then decoded to actual `..` traversal sequences.\n\n## Affected code\n\n`thumbor/loaders/file_loader.py` lines 28-49:\n```python\nasync def load(context, path):\n    file_path = join(\n        context.config.FILE_LOADER_ROOT_PATH.rstrip(\"/\"), path.lstrip(\"/\")\n    )\n    file_path = abspath(file_path)\n    inside_root_path = file_path.startswith(         # Security check\n        abspath(context.config.FILE_LOADER_ROOT_PATH)\n    )\n    result = LoaderResult()\n    if not inside_root_path:\n        result.error = LoaderResult.ERROR_NOT_FOUND\n        result.successful = False\n        return result\n\n    if not exists(file_path):\n        file_path = unquote(file_path)               # unquote AFTER check!\n\n    if exists(file_path) and isfile(file_path):\n        with open(file_path, \"rb\") as source_file:\n            ...\n```\n\nThe watermark and frame filters pass their URL parameters directly to the loader without re-encoding (unlike the main image URL flow which applies `quote()` in `imaging.py` line 37).\n\n## PoC\n\n```bash\n# Read /etc/passwd via watermark filter path traversal\n# %252e is double-encoded: Tornado decodes to %2e, filter passes to file_loader,\n# file_loader unquote decodes %2e to .\ncurl 'http://thumbor-host:8888/unsafe/filters:watermark(%252e%252e/%252e%252e/%252e%252e/%252e%252e/etc/passwd,0,0,100)/some-valid-image.jpg'\n```\n\nFlow:\n1. `%252e%252e` arrives at Tornado, decoded to `%2e%2e`\n2. Watermark filter passes `%2e%2e/%2e%2e/.../etc/passwd` to file_loader\n3. `join(ROOT, '%2e%2e/...')` = `ROOT/%2e%2e/...`\n4. `abspath()` sees `%2e%2e` as literal dir name (no dots to resolve)\n5. `startswith(ROOT)` = True (passes check)\n6. `exists()` returns False (literal `%2e%2e` dir doesn't exist)\n7. `unquote()` converts `%2e%2e` to `..`\n8. OS resolves `..` → reads files outside ROOT\n\n## Prerequisites\n\n- `LOADER = thumbor.loaders.file_loader` (or `file_loader_http_fallback`)\n- `ALLOW_UNSAFE_URL = True` (this is the default)\n- watermark/frame filters are enabled by default (in BUILTIN_FILTERS)\n\n## Impact\n\nArbitrary file read on the thumbor server. When the file is a valid image format, its content is returned in the response overlaid as a watermark. Can be used to read configuration files, secrets, private keys, etc.",
+      "aliases": [
+        "CVE-2026-53502",
+        "GHSA-cj54-hpcc-gj6h"
+      ],
+      "published": "2026-08-04T11:34:46.521252Z",
+      "modified": "2026-08-04T14:30:17.840498063Z",
+      "severity": null,
+      "cwe_ids": [],
+      "affected": [
+        {
+          "package": "thumbor",
+          "ranges": [
+            {
+              "type": "ECOSYSTEM",
+              "events": [
+                {
+                  "introduced": "0"
+                },
+                {
+                  "fixed": "7.8.0"
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "references": [
+        {
+          "type": "WEB",
+          "url": "https://github.com/thumbor/thumbor/security/advisories/GHSA-cj54-hpcc-gj6h"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/thumbor/thumbor/commit/3b986d13677b30fe6651c8c72ebb25957ac0a40d"
+        },
+        {
+          "type": "PACKAGE",
+          "url": "https://github.com/thumbor/thumbor"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/thumbor/thumbor/releases/tag/7.8.0"
+        },
+        {
+          "type": "PACKAGE",
+          "url": "https://pypi.org/project/thumbor"
+        },
+        {
+          "type": "ADVISORY",
+          "url": "https://github.com/advisories/GHSA-cj54-hpcc-gj6h"
+        },
+        {
+          "type": "ADVISORY",
+          "url": "https://nvd.nist.gov/vuln/detail/CVE-2026-53502"
+        }
+      ],
+      "source": "https://api.osv.dev/v1/vulns/PYSEC-2026-3618",
+      "related_advisories": [],
+      "status": "ok"
+    },
+    "fix_commit": {
+      "status": "ok",
+      "sha": "3b986d13677b30fe6651c8c72ebb25957ac0a40d",
+      "authored_at": "2026-05-30T18:31:33-03:00",
+      "committed_at": "2026-05-30T19:29:49-03:00",
+      "message": "fix(file_loader): enforce root boundaries after decoding paths\n\nDecode percent-encoded paths before root-boundary validation to block\n%2e%2e traversal through filters such as watermark and frame.\n\nReplace the startswith() guard with os.path.commonpath() so sibling prefixes\noutside FILE_LOADER_ROOT_PATH are not accepted.\n\nPreserve compatibility for literal percent-encoded filenames by trying the\nraw path only after a repeated root-boundary check. Add tests for encoded\ntraversal, mixed traversal, sibling-prefix escape, and normal file loading.",
+      "url": "https://github.com/thumbor/thumbor/commit/3b986d13677b30fe6651c8c72ebb25957ac0a40d"
+    },
+    "pull_requests": [],
+    "pull_requests_status": "ok",
+    "enriched_at": "2026-11-14T13:08:31+00:00",
+    "note": "Human-written context from OSV and the project's git history. Answer-bearing: never include in model prompts."
+  }
+}

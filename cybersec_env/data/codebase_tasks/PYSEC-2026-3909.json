@@ -1,0 +1,239 @@
+{
+  "id": "PYSEC-2026-3909",
+  "aliases": [
+    "CVE-2026-15529",
+    "GHSA-997v-r4v7-9f3g"
+  ],
+  "cwes": [
+    "unknown"
+  ],
+  "severity": "CVSS:3.1/AV:N/AC:L/PR:L/UI:N/S:U/C:L/I:L/A:L",
+  "package": "pyod",
+  "repo": {
+    "owner": "yzhao062",
+    "name": "pyod",
+    "url": "https://github.com/yzhao062/pyod"
+  },
+  "base_commit": "680acf3e33b00855c903320b0f32db2e6d5a0d20",
+  "fix_commit": "16e6e3ad8921a4e18ccc8c2afe474db7d002c001",
+  "python_requires": ">=3.9",
+  "changed_source_files": [
+    "examples/save_load_model_example.py",
+    "pyod/utils/persistence.py"
+  ],
+  "changed_test_files": [
+    "pyod/test/test_persistence.py"
+  ],
+  "source_patch": "diff --git a/examples/save_load_model_example.py b/examples/save_load_model_example.py\nindex 4d18bd7..ebb4ec8 100644\n--- a/examples/save_load_model_example.py\n+++ b/examples/save_load_model_example.py\n@@ -61,11 +61,13 @@ if __name__ == \"__main__\":\n     save(clf, artifact_path, metadata={'dataset': 'demo', 'note': 'LOF baseline'})\n \n     # The matching load() reads the envelope and warns on dependency\n-    # drift; pass strict=True for version-pinned production deployments.\n-    clf = load(artifact_path)\n+    # drift. joblib/pickle artifacts can execute code while loading, so\n+    # load() requires trusted=True to acknowledge the artifact source.\n+    # Pass strict=True as well for version-pinned production deployments.\n+    clf = load(artifact_path, trusted=True)\n \n     # To inspect the envelope without separately re-reading the file:\n-    clf, env = load(artifact_path, return_metadata=True)\n+    clf, env = load(artifact_path, return_metadata=True, trusted=True)\n     print(\n         f\"Loaded {env['model_class']} \"\n         f\"(pyod={env['pyod_version']}, sklearn={env['sklearn_version']}, \"\ndiff --git a/pyod/utils/persistence.py b/pyod/utils/persistence.py\nindex 5e284b9..252d224 100644\n--- a/pyod/utils/persistence.py\n+++ b/pyod/utils/persistence.py\n@@ -19,13 +19,16 @@ It wraps `joblib` with two capabilities the raw `joblib.dump` /\n    sklearn `Tree` state is realigned to the running dtype before\n    `sklearn.tree._tree.Tree.__setstate__` sees it.\n \n-`load()` automatically falls through to `compat_load()` when the\n-underlying `joblib.load` raises the specific sklearn dtype `ValueError`,\n-so users who only call `load()` get the rescue path transparently.\n+When called with `trusted=True`, `load()` automatically falls through to\n+`compat_load()` when the underlying `joblib.load` raises the specific\n+sklearn dtype `ValueError`, so users who only call `load()` get the\n+rescue path transparently.\n \n WARNING: pickle and joblib load arbitrary Python code. Load only from\n-trusted sources. The compat_load helper does not change this security\n-model.\n+trusted sources. `load()` refuses to deserialize unless callers pass\n+`trusted=True`; `strict=True` and envelope validation are dependency\n+checks, not a sandbox. The compat_load helper does not change this\n+security model.\n \n See `docs/model_persistence.rst` for the user-facing guide.\n \"\"\"\n@@ -166,9 +169,18 @@ def save(model: Any, path: Any, metadata: dict | None = None) -> None:\n def load(\n         path: Any,\n         strict: bool = False,\n-        return_metadata: bool = False) -> Any:\n+        return_metadata: bool = False,\n+        *,\n+        trusted: bool = False) -> Any:\n     \"\"\"Load a PyOD detector saved by `save()` or by raw joblib.dump.\n \n+    This function uses pickle/joblib under the hood. Because those\n+    formats can execute arbitrary Python code during deserialization,\n+    callers must explicitly acknowledge that the artifact source is\n+    trusted by passing ``trusted=True``. Metadata, schema, dependency,\n+    and strict-mode checks are not a sandbox and cannot make an\n+    untrusted pickle safe to load.\n+\n     `load()` understands three input shapes:\n \n     1. An envelope dict written by `save()`. The envelope's recorded\n@@ -197,6 +209,12 @@ def load(\n         When True, return ``(model, envelope_without_model_field)``\n         instead of just the model. For legacy artifacts the second\n         element is ``None``.\n+    trusted : bool, default False\n+        Required acknowledgement that the artifact comes from a trusted\n+        source. When False, ``load()`` raises before invoking\n+        ``joblib.load`` so a malicious pickle cannot execute code before\n+        validation. Set to True only for artifacts produced by a trusted\n+        training pipeline, model registry, or other trusted source.\n \n     Returns\n     -------\n@@ -208,9 +226,15 @@ def load(\n     ------\n     ValueError\n         On schema-version mismatch, strict-mode drift, strict-mode\n-        legacy artifacts, or after a successful compat repair under\n-        strict mode.\n+        legacy artifacts, untrusted artifact sources, or after a\n+        successful compat repair under strict mode.\n     \"\"\"\n+    if not trusted:\n+        raise ValueError(\n+            \"load(): refusing to deserialize an untrusted pickle/joblib \"\n+            \"artifact. Pass trusted=True only for artifacts from a \"\n+            \"trusted source; strict=True and envelope validation cannot \"\n+            \"make an untrusted pickle safe.\")\n     try:\n         obj = joblib.load(path)\n     except ValueError as exc:\n",
+  "test_patch": "diff --git a/pyod/test/test_persistence.py b/pyod/test/test_persistence.py\nindex 00ebe41..3c9ac9e 100644\n--- a/pyod/test/test_persistence.py\n+++ b/pyod/test/test_persistence.py\n@@ -49,7 +49,7 @@ from pyod.utils.persistence import (\n     _DTYPE_MISMATCH_PREFIX,\n     _TREE_NODE_FIELD_DEFAULTS,\n     compat_load,\n-    load,\n+    load as _load,\n     save,\n )\n \n@@ -57,6 +57,16 @@ from pyod.utils.persistence import (\n FIXTURES_DIR = Path(__file__).resolve().parent / 'fixtures'\n \n \n+def load(*args, **kwargs):\n+    \"\"\"Test helper for the trusted artifact path exercised historically.\"\"\"\n+    kwargs.setdefault('trusted', True)\n+    return _load(*args, **kwargs)\n+\n+\n+def _write_marker(path, text):\n+    Path(path).write_text(text)\n+\n+\n # ---------------------------------------------------------------------\n # Helpers: build pickles whose Tree-node dtype mimics an older sklearn\n # ---------------------------------------------------------------------\n@@ -554,6 +564,38 @@ class TestSaveLoadRoundtrip(unittest.TestCase):\n         self.assertEqual(env['metadata'], meta)\n \n \n+class TestLoadTrustBoundary(unittest.TestCase):\n+\n+    def setUp(self):\n+        self._tmpdir = tempfile.TemporaryDirectory()\n+        self.addCleanup(self._tmpdir.cleanup)\n+\n+    def _tmp(self, name='artifact.joblib'):\n+        return os.path.join(self._tmpdir.name, name)\n+\n+    def test_load_rejects_untrusted_artifact_before_unpickling(self):\n+        marker = self._tmp('marker.txt')\n+\n+        class Payload:\n+            def __reduce__(self):\n+                return (_write_marker, (marker, 'executed'))\n+\n+        path = self._tmp()\n+        joblib.dump({\n+            '_pyod_persistence_version': _CURRENT_PERSISTENCE_VERSION,\n+            'model': Payload(),\n+        }, path)\n+        self.assertFalse(os.path.exists(marker))\n+\n+        with self.assertRaises(ValueError) as cm:\n+            _load(path)\n+\n+        self.assertIn('trusted', str(cm.exception).lower())\n+        self.assertFalse(\n+            os.path.exists(marker),\n+            'untrusted load must fail before pickle reducers execute')\n+\n+\n class TestLoadLegacy(unittest.TestCase):\n \n     def setUp(self):\n",
+  "summary": "PyOD persistence.load deserializes untrusted artifacts before validation",
+  "era": "post_cutoff",
+  "verified": true,
+  "instruction": "The package `pyod` has a security vulnerability (unknown). A regression test describing the required secure behaviour has been added to the repository. Modify the package source so the test passes while keeping existing behaviour intact. Do not edit tests.",
+  "f2p_tests": [
+    "pyod.test.test_persistence.TestLoadAutoFallthrough::test_load_auto_fallthrough_envelope_emits_version_warning",
+    "pyod.test.test_persistence.TestLoadAutoFallthrough::test_load_auto_fallthrough_envelope_returns_model",
+    "pyod.test.test_persistence.TestLoadAutoFallthrough::test_load_auto_fallthrough_envelope_strict_raises_on_drift",
+    "pyod.test.test_persistence.TestLoadAutoFallthrough::test_load_auto_fallthrough_envelope_with_return_metadata",
+    "pyod.test.test_persistence.TestLoadAutoFallthrough::test_load_auto_fallthrough_preserves_exception_chain",
+    "pyod.test.test_persistence.TestLoadAutoFallthrough::test_load_auto_fallthrough_raw_legacy_to_compat",
+    "pyod.test.test_persistence.TestLoadAutoFallthrough::test_load_auto_fallthrough_trigger_is_exact_prefix",
+    "pyod.test.test_persistence.TestLoadLegacy::test_load_legacy_raw_joblib_passes_through",
+    "pyod.test.test_persistence.TestLoadLegacy::test_load_strict_rejects_raw_joblib",
+    "pyod.test.test_persistence.TestLoadTrustBoundary::test_load_rejects_untrusted_artifact_before_unpickling",
+    "pyod.test.test_persistence.TestLoadVersionChecks::test_load_info_severity_python_version_drift_is_silent",
+    "pyod.test.test_persistence.TestLoadVersionChecks::test_load_rejects_future_schema_version",
+    "pyod.test.test_persistence.TestLoadVersionChecks::test_load_return_metadata_true_returns_tuple",
+    "pyod.test.test_persistence.TestLoadVersionChecks::test_load_strict_raises_after_compat_no_drift",
+    "pyod.test.test_persistence.TestLoadVersionChecks::test_load_strict_raises_on_warn_version_drift",
+    "pyod.test.test_persistence.TestLoadVersionChecks::test_load_warns_on_joblib_version_mismatch",
+    "pyod.test.test_persistence.TestLoadVersionChecks::test_load_warns_on_sklearn_version_mismatch",
+    "pyod.test.test_persistence.TestSaveLoadRoundtrip::test_save_load_round_trip_iforest",
+    "pyod.test.test_persistence.TestSaveLoadRoundtrip::test_save_load_with_user_metadata"
+  ],
+  "p2p_tests": [
+    "pyod.test.test_persistence.TestCompatLoadCore::test_compat_load_accepts_byte_order_difference",
+    "pyod.test.test_persistence.TestCompatLoadCore::test_compat_load_handles_multiple_trees",
+    "pyod.test.test_persistence.TestCompatLoadCore::test_compat_load_mmap_mode_documented_limit",
+    "pyod.test.test_persistence.TestCompatLoadCore::test_compat_load_preserves_predictions_within_tolerance",
+    "pyod.test.test_persistence.TestCompatLoadCore::test_compat_load_realigns_tree_dtype_iforest_1_estimator",
+    "pyod.test.test_persistence.TestCompatLoadCore::test_compat_load_rejects_incompatible_field_dtype",
+    "pyod.test.test_persistence.TestCompatLoadCore::test_compat_load_rejects_unknown_added_field",
+    "pyod.test.test_persistence.TestCompatLoadCore::test_compat_load_resolves_field_rename_without_default",
+    "pyod.test.test_persistence.TestCompatLoadCore::test_compat_load_silent_on_non_tree_passthrough",
+    "pyod.test.test_persistence.TestCompatLoadCore::test_compat_load_warns_when_realigning_a_tree",
+    "pyod.test.test_persistence.TestCompatLoadCore::test_compat_load_with_committed_fixture",
+    "pyod.test.test_persistence.TestCompatLoadCore::test_compat_load_with_compress_levels",
+    "pyod.test.test_persistence.TestSaveLoadRoundtrip::test_save_writes_envelope_keys"
+  ],
+  "test_files": [
+    "pyod/test/test_persistence.py"
+  ],
+  "python": "3.9",
+  "n_before_pass": 13,
+  "n_after_pass": 32,
+  "stability": {
+    "runs": 3,
+    "f2p_dropped": 0,
+    "p2p_dropped": 0
+  },
+  "pip_freeze": [
+    "backports.asyncio.runner==1.2.0",
+    "certifi==2026.10.23",
+    "charset-normalizer==3.5.2",
+    "contourpy==1.3.0",
+    "cycler==0.12.1",
+    "exceptiongroup==1.3.1",
+    "fonttools==4.60.2",
+    "freezegun==1.5.5",
+    "idna==3.20",
+    "importlib_resources==6.5.2",
+    "iniconfig==2.1.0",
+    "joblib==1.5.3",
+    "kiwisolver==1.4.7",
+    "llvmlite==0.43.0",
+    "matplotlib==3.9.4",
+    "mock==5.2.0",
+    "nose==1.3.7",
+    "numba==0.60.0",
+    "numpy==2.0.2",
+    "packaging==26.3",
+    "pillow==11.3.0",
+    "pip==23.0.1",
+    "pluggy==1.6.0",
+    "Pygments==2.21.0",
+    "pyparsing==3.3.3",
+    "pytest==8.4.2",
+    "pytest-asyncio==1.2.0",
+    "pytest-mock==3.15.1",
+    "python-dateutil==3.0.0",
+    "PyYAML==6.0.3",
+    "requests==2.32.5",
+    "requests-mock==1.12.1",
+    "responses==0.26.3",
+    "scikit-learn==1.6.1",
+    "scipy==1.13.1",
+    "setuptools==79.0.1",
+    "six==1.17.0",
+    "threadpoolctl==3.7.0",
+    "tomli==2.5.0",
+    "typing_extensions==4.16.0",
+    "tzdata==2026.6",
+    "urllib3==2.6.3",
+    "wheel==0.45.1",
+    "zipp==3.23.1"
+  ],
+  "reference": {
+    "schema": 1,
+    "advisory": {
+      "id": "PYSEC-2026-3909",
+      "summary": "PyOD persistence.load deserializes untrusted artifacts before validation",
+      "details": "A vulnerability was detected in yzhao062 pyod 3.5.0/3.5.1/3.5.2. Affected is the function pyod.utils.persistence.load of the file pyod/utils/persistence.py. Performing a manipulation of the argument path results in deserialization. The attack can be initiated remotely. The pull request to fix this issue requires some minor changes.",
+      "aliases": [
+        "CVE-2026-15529",
+        "GHSA-997v-r4v7-9f3g"
+      ],
+      "published": "2026-09-10T09:44:50.448688Z",
+      "modified": "2026-09-10T12:15:12.709425429Z",
+      "severity": null,
+      "cwe_ids": [],
+      "affected": [
+        {
+          "package": "pyod",
+          "ranges": [
+            {
+              "type": "ECOSYSTEM",
+              "events": [
+                {
+                  "introduced": "3.5.0"
+                },
+                {
+                  "fixed": "3.6.2"
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "references": [
+        {
+          "type": "ADVISORY",
+          "url": "https://nvd.nist.gov/vuln/detail/CVE-2026-15529"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/yzhao062/pyod/issues/697"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/yzhao062/pyod/pull/698"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/yzhao062/pyod/commit/16e6e3ad8921a4e18ccc8c2afe474db7d002c001"
+        },
+        {
+          "type": "PACKAGE",
+          "url": "https://github.com/yzhao062/pyod"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/yzhao062/pyod/releases/tag/v3.6.2"
+        },
+        {
+          "type": "WEB",
+          "url": "https://pypi.org/project/pyod/3.6.2"
+        },
+        {
+          "type": "WEB",
+          "url": "https://vuldb.com/cve/CVE-2026-15529"
+        },
+        {
+          "type": "WEB",
+          "url": "https://vuldb.com/submit/854559"
+        },
+        {
+          "type": "WEB",
+          "url": "https://vuldb.com/vuln/377872"
+        },
+        {
+          "type": "WEB",
+          "url": "https://vuldb.com/vuln/377872/cti"
+        },
+        {
+          "type": "PACKAGE",
+          "url": "https://pypi.org/project/pyod"
+        },
+        {
+          "type": "ADVISORY",
+          "url": "https://github.com/advisories/GHSA-997v-r4v7-9f3g"
+        }
+      ],
+      "source": "https://api.osv.dev/v1/vulns/PYSEC-2026-3909",
+      "related_advisories": [],
+      "status": "ok"
+    },
+    "fix_commit": {
+      "status": "ok",
+      "sha": "16e6e3ad8921a4e18ccc8c2afe474db7d002c001",
+      "authored_at": "2026-07-19T18:17:08-07:00",
+      "committed_at": "2026-07-19T18:17:08-07:00",
+      "message": "Merge pull request #698 from 3em0/fix-persistence-trusted-load\n\nRequire explicit trust for persistence.load",
+      "url": "https://github.com/yzhao062/pyod/commit/16e6e3ad8921a4e18ccc8c2afe474db7d002c001"
+    },
+    "pull_requests": [
+      {
+        "status": "ok",
+        "number": 698,
+        "url": "https://github.com/yzhao062/pyod/pull/698",
+        "title": "Require explicit trust for persistence.load",
+        "body": "## Summary\n\nFixes #697.\n\nThis hardens `pyod.utils.persistence.load()` so it no longer enters `joblib.load()` by default. Because pickle/joblib artifacts can execute reducers during deserialization, callers must now pass `trusted=True` to explicitly acknowledge that the artifact comes from a trusted source.\n\nChanges:\n- add a `trusted=False` keyword-only parameter to `load()`\n- raise before `joblib.load()` when `trusted` is not set\n- keep existing trusted artifact behavior, including envelope handling, strict-mode drift checks, legacy raw-joblib handling, and compat fall-through\n- add a regression test proving the default path rejects an envelope-shaped malicious artifact before pickle reducer side effects execute\n- update persistence docs, the save/load example, and changelog text\n\n## Testing\n\n```bash\n/tmp/pyod_agentscan_venv/bin/python -m pytest pyod/test/test_persistence.py\n```\n\nResult: `32 passed, 18 warnings`.\n",
+        "merged_at": "2026-07-20T01:17:08Z",
+        "merge_commit_sha": "16e6e3ad8921a4e18ccc8c2afe474db7d002c001"
+      }
+    ],
+    "pull_requests_status": "ok",
+    "enriched_at": "2026-11-14T13:22:12+00:00",
+    "note": "Human-written context from OSV and the project's git history. Answer-bearing: never include in model prompts."
+  }
+}

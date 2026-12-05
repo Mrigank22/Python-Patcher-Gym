@@ -1,0 +1,224 @@
+{
+  "id": "PYSEC-2026-1632",
+  "aliases": [
+    "CVE-2025-59940",
+    "GHSA-v39m-5m9j-m9w9"
+  ],
+  "cwes": [
+    "unknown"
+  ],
+  "severity": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:N/I:L/A:L",
+  "package": "mkdocs-include-markdown-plugin",
+  "repo": {
+    "owner": "mondeja",
+    "name": "mkdocs-include-markdown-plugin",
+    "url": "https://github.com/mondeja/mkdocs-include-markdown-plugin"
+  },
+  "base_commit": "1ae8fca510cb5b18f164aaefb855a07f522ec8ff",
+  "fix_commit": "7466d67aa0de8ffbc427204ad2475fed07678915",
+  "python_requires": ">=3.9",
+  "changed_source_files": [
+    "src/mkdocs_include_markdown_plugin/event.py",
+    "src/mkdocs_include_markdown_plugin/placeholders.py"
+  ],
+  "changed_test_files": [
+    "tests/test_unit/test_include_markdown.py"
+  ],
+  "source_patch": "diff --git a/src/mkdocs_include_markdown_plugin/event.py b/src/mkdocs_include_markdown_plugin/event.py\nindex 5924927..e621ad6 100644\n--- a/src/mkdocs_include_markdown_plugin/event.py\n+++ b/src/mkdocs_include_markdown_plugin/event.py\n@@ -28,6 +28,11 @@ from mkdocs_include_markdown_plugin.directive import (\n )\n from mkdocs_include_markdown_plugin.files_watcher import FilesWatcher\n from mkdocs_include_markdown_plugin.logger import logger\n+from mkdocs_include_markdown_plugin.placeholders import (\n+    escape_placeholders,\n+    save_placeholder,\n+    unescape_placeholders,\n+)\n \n \n if TYPE_CHECKING:  # pragma: no cover\n@@ -46,30 +51,6 @@ if TYPE_CHECKING:  # pragma: no cover\n     )\n \n \n-# Placeholders (taken from Python-Markdown)\n-STX = '\\u0002'\n-''' \"Start of Text\" marker for placeholder templates. '''\n-ETX = '\\u0003'\n-''' \"End of Text\" marker for placeholder templates. '''\n-INLINE_PLACEHOLDER_PREFIX = f'{STX}klzzwxh:'\n-\n-\n-def build_placeholder(num: int) -> str:\n-    \"\"\"Return a placeholder.\"\"\"\n-    return f'{INLINE_PLACEHOLDER_PREFIX}{num}{ETX}'\n-\n-\n-def save_placeholder(\n-        placeholders_contents: list[tuple[str, str]],\n-        text_to_include: str,\n-) -> str:\n-    \"\"\"Save the included text and return the placeholder.\"\"\"\n-    inclusion_index = len(placeholders_contents)\n-    placeholder = build_placeholder(inclusion_index)\n-    placeholders_contents.append((placeholder, text_to_include))\n-    return placeholder\n-\n-\n @dataclass\n class Settings:  # noqa: D101\n     exclude: list[str] | None\n@@ -105,6 +86,7 @@ def get_file_content(  # noqa: PLR0913, PLR0915\n     else:\n         settings_ignore_paths = []\n \n+    markdown = escape_placeholders(markdown)\n     placeholders_contents: list[tuple[str, str]] = []\n \n     def found_include_tag(  # noqa: PLR0912, PLR0915\n@@ -624,7 +606,7 @@ def get_file_content(  # noqa: PLR0913, PLR0915\n     # Replace placeholders by contents\n     for placeholder, text in placeholders_contents:\n         markdown = markdown.replace(placeholder, text, 1)\n-    return markdown\n+    return unescape_placeholders(markdown)\n \n \n def on_page_markdown(\ndiff --git a/src/mkdocs_include_markdown_plugin/placeholders.py b/src/mkdocs_include_markdown_plugin/placeholders.py\nnew file mode 100644\nindex 0000000..4b1e7a1\n--- /dev/null\n+++ b/src/mkdocs_include_markdown_plugin/placeholders.py\n@@ -0,0 +1,37 @@\n+\"\"\"Module for placeholders processing.\"\"\"\n+\n+# Placeholders (taken from Python-Markdown)\n+from __future__ import annotations\n+\n+\n+STX = '\\u0002'\n+''' \"Start of Text\" marker for placeholder templates. '''\n+ETX = '\\u0003'\n+''' \"End of Text\" marker for placeholder templates. '''\n+INLINE_PLACEHOLDER_PREFIX = f'{STX}klzzwxh:'\n+\n+\n+def build_placeholder(num: int) -> str:\n+    \"\"\"Return a placeholder.\"\"\"\n+    return f'{INLINE_PLACEHOLDER_PREFIX}{num}{ETX}'\n+\n+\n+def escape_placeholders(text: str) -> str:\n+    \"\"\"Escape placeholders in the given text.\"\"\"\n+    return text.replace(STX, f'\\\\{STX}').replace(ETX, f'\\\\{ETX}')\n+\n+\n+def unescape_placeholders(text: str) -> str:\n+    \"\"\"Unescape placeholders in the given text.\"\"\"\n+    return text.replace(f'\\\\{STX}', STX).replace(f'\\\\{ETX}', ETX)\n+\n+\n+def save_placeholder(\n+        placeholders_contents: list[tuple[str, str]],\n+        text_to_include: str,\n+) -> str:\n+    \"\"\"Save the included text and return the placeholder.\"\"\"\n+    inclusion_index = len(placeholders_contents)\n+    placeholder = build_placeholder(inclusion_index)\n+    placeholders_contents.append((placeholder, text_to_include))\n+    return placeholder\n",
+  "test_patch": "diff --git a/tests/test_unit/test_include_markdown.py b/tests/test_unit/test_include_markdown.py\nindex 3d5ca94..f5a9717 100644\n--- a/tests/test_unit/test_include_markdown.py\n+++ b/tests/test_unit/test_include_markdown.py\n@@ -3,6 +3,7 @@\n import pytest\n \n from mkdocs_include_markdown_plugin.event import on_page_markdown\n+from mkdocs_include_markdown_plugin.placeholders import build_placeholder\n \n \n @pytest.mark.parametrize(\n@@ -776,6 +777,27 @@ Link to [second level heading](#second-level-heading).\n             [],\n             id='internal-anchor',\n         ),\n+\n+        # Placeholder collision\n+        pytest.param(\n+            '''# Header\n+\n+''' + build_placeholder(0) + '''\n+\n+{%\n+  include-markdown \"{filepath}\"\n+%}\n+''',\n+            'Content to include',\n+            '''# Header\n+\n+''' + build_placeholder(0) + '''\n+\n+Content to include\n+''',\n+            [],\n+            id='placeholder-collision',\n+        ),\n     ),\n )\n def test_include_markdown(\n",
+  "summary": "mkdocs-include-markdown-plugin susceptible to unvalidated input colliding with substitution placeholders",
+  "era": "post_cutoff",
+  "verified": true,
+  "instruction": "The package `mkdocs-include-markdown-plugin` has a security vulnerability (unknown). A regression test describing the required secure behaviour has been added to the repository. Modify the package source so the test passes while keeping existing behaviour intact. Do not edit tests.",
+  "f2p_tests": [
+    "tests.test_unit.test_include_markdown::test_include_markdown[comments=false (default)]",
+    "tests.test_unit.test_include_markdown::test_include_markdown[custom options ordering]",
+    "tests.test_unit.test_include_markdown::test_include_markdown[dedent=true,preserve-includer-indent=true]",
+    "tests.test_unit.test_include_markdown::test_include_markdown[dedent=true]",
+    "tests.test_unit.test_include_markdown::test_include_markdown[end]",
+    "tests.test_unit.test_include_markdown::test_include_markdown[escape-comments]",
+    "tests.test_unit.test_include_markdown::test_include_markdown[heading-offset=-1]",
+    "tests.test_unit.test_include_markdown::test_include_markdown[heading-offset=-2]",
+    "tests.test_unit.test_include_markdown::test_include_markdown[heading-offset=-90]",
+    "tests.test_unit.test_include_markdown::test_include_markdown[heading-offset=0]",
+    "tests.test_unit.test_include_markdown::test_include_markdown[heading-offset=1]",
+    "tests.test_unit.test_include_markdown::test_include_markdown[heading-offset=2]",
+    "tests.test_unit.test_include_markdown::test_include_markdown[heading-offset=90]",
+    "tests.test_unit.test_include_markdown::test_include_markdown[include-code-block-to-list-item (#123)]",
+    "tests.test_unit.test_include_markdown::test_include_markdown[internal-anchor]",
+    "tests.test_unit.test_include_markdown::test_include_markdown[multiple-start-end-matchs]",
+    "tests.test_unit.test_include_markdown::test_include_markdown[no heading-offset (default)]",
+    "tests.test_unit.test_include_markdown::test_include_markdown[placeholder-collision]",
+    "tests.test_unit.test_include_markdown::test_include_markdown[preserve-includer-indent=false]",
+    "tests.test_unit.test_include_markdown::test_include_markdown[preserve-includer-indent=true (default)]",
+    "tests.test_unit.test_include_markdown::test_include_markdown[rstrip-trailing-newlines-comments-multiline-directive]",
+    "tests.test_unit.test_include_markdown::test_include_markdown[rstrip-trailing-newlines-comments]",
+    "tests.test_unit.test_include_markdown::test_include_markdown[rstrip-unix-trailing-newlines]",
+    "tests.test_unit.test_include_markdown::test_include_markdown[rstrip-windows-trailing-newlines]",
+    "tests.test_unit.test_include_markdown::test_include_markdown[russian-characters]",
+    "tests.test_unit.test_include_markdown::test_include_markdown[simple case]",
+    "tests.test_unit.test_include_markdown::test_include_markdown[start/end (escaped special characters)]",
+    "tests.test_unit.test_include_markdown::test_include_markdown[start/end (unescaped special characters)]",
+    "tests.test_unit.test_include_markdown::test_include_markdown[start/end]",
+    "tests.test_unit.test_include_markdown::test_include_markdown[start=None-end=foo (not found)]",
+    "tests.test_unit.test_include_markdown::test_include_markdown[start=None-end=foo]",
+    "tests.test_unit.test_include_markdown::test_include_markdown[start=foo (not found)-end=None]",
+    "tests.test_unit.test_include_markdown::test_include_markdown[start=foo-end=None]",
+    "tests.test_unit.test_include_markdown::test_include_markdown[start]",
+    "tests.test_unit.test_include_markdown::test_include_markdown_relative_rewrite[None]",
+    "tests.test_unit.test_include_markdown::test_include_markdown_relative_rewrite[false]",
+    "tests.test_unit.test_include_markdown::test_include_markdown_relative_rewrite[true]",
+    "tests.test_unit.test_include_markdown::test_multiple_includes"
+  ],
+  "p2p_tests": [],
+  "test_files": [
+    "tests/test_unit/test_include_markdown.py"
+  ],
+  "python": "3.9",
+  "n_before_pass": 0,
+  "n_after_pass": 38,
+  "stability": {
+    "runs": 3,
+    "f2p_dropped": 0,
+    "p2p_dropped": 0
+  },
+  "pip_freeze": [
+    "backports.asyncio.runner==1.2.0",
+    "bracex==2.6",
+    "certifi==2026.10.23",
+    "charset-normalizer==3.5.2",
+    "click==8.1.8",
+    "exceptiongroup==1.3.1",
+    "freezegun==1.5.5",
+    "ghp-import==2.1.0",
+    "idna==3.20",
+    "importlib_metadata==8.7.1",
+    "iniconfig==2.1.0",
+    "Jinja2==3.1.6",
+    "Markdown==3.9",
+    "MarkupSafe==3.0.4",
+    "mergedeep==1.3.4",
+    "mkdocs==1.6.1",
+    "mkdocs-get-deps==0.2.2",
+    "mock==5.2.0",
+    "nose==1.3.7",
+    "packaging==26.3",
+    "pathspec==1.1.1",
+    "pip==23.0.1",
+    "platformdirs==4.4.0",
+    "pluggy==1.6.0",
+    "Pygments==2.21.0",
+    "pytest==8.4.2",
+    "pytest-asyncio==1.2.0",
+    "pytest-mock==3.15.1",
+    "python-dateutil==3.0.0",
+    "PyYAML==6.0.3",
+    "pyyaml_env_tag==1.1",
+    "requests==2.32.5",
+    "requests-mock==1.12.1",
+    "responses==0.26.3",
+    "setuptools==79.0.1",
+    "six==1.17.0",
+    "tomli==2.5.0",
+    "typing_extensions==4.16.0",
+    "tzdata==2026.6",
+    "urllib3==2.6.3",
+    "watchdog==6.0.0",
+    "wcmatch==10.1",
+    "wheel==0.45.1",
+    "zipp==3.23.1"
+  ],
+  "reference": {
+    "schema": 1,
+    "advisory": {
+      "id": "PYSEC-2026-1632",
+      "summary": "mkdocs-include-markdown-plugin susceptible to unvalidated input colliding with substitution placeholders ",
+      "details": "### Impact\nCWE-20: Improper Input Validation\nLow impact\n\n### Patches\nPatched in v7.1.8 (commit https://github.com/mondeja/mkdocs-include-markdown-plugin/commit/7466d67aa0de8ffbc427204ad2475fed07678915)\n\n### Workarounds\nNo",
+      "aliases": [
+        "CVE-2025-59940",
+        "GHSA-v39m-5m9j-m9w9"
+      ],
+      "published": "2026-07-07T16:03:06.009053Z",
+      "modified": "2026-07-07T17:47:43.441951207Z",
+      "severity": null,
+      "cwe_ids": [],
+      "affected": [
+        {
+          "package": "mkdocs-include-markdown-plugin",
+          "ranges": [
+            {
+              "type": "ECOSYSTEM",
+              "events": [
+                {
+                  "introduced": "0"
+                },
+                {
+                  "fixed": "7.1.8"
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "references": [
+        {
+          "type": "WEB",
+          "url": "https://github.com/mondeja/mkdocs-include-markdown-plugin/security/advisories/GHSA-v39m-5m9j-m9w9"
+        },
+        {
+          "type": "ADVISORY",
+          "url": "https://nvd.nist.gov/vuln/detail/CVE-2025-59940"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/mondeja/mkdocs-include-markdown-plugin/issues/274"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/mondeja/mkdocs-include-markdown-plugin/pull/277"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/mondeja/mkdocs-include-markdown-plugin/commit/7466d67aa0de8ffbc427204ad2475fed07678915"
+        },
+        {
+          "type": "PACKAGE",
+          "url": "https://github.com/mondeja/mkdocs-include-markdown-plugin"
+        },
+        {
+          "type": "PACKAGE",
+          "url": "https://pypi.org/project/mkdocs-include-markdown-plugin"
+        },
+        {
+          "type": "ADVISORY",
+          "url": "https://github.com/advisories/GHSA-v39m-5m9j-m9w9"
+        }
+      ],
+      "source": "https://api.osv.dev/v1/vulns/PYSEC-2026-1632",
+      "related_advisories": [],
+      "status": "ok"
+    },
+    "fix_commit": {
+      "status": "ok",
+      "sha": "7466d67aa0de8ffbc427204ad2475fed07678915",
+      "authored_at": "2025-09-26T11:09:20+02:00",
+      "committed_at": "2025-09-26T11:09:20+02:00",
+      "message": "Escape placeholders to avoid input collisions (#277)",
+      "url": "https://github.com/mondeja/mkdocs-include-markdown-plugin/commit/7466d67aa0de8ffbc427204ad2475fed07678915"
+    },
+    "pull_requests": [
+      {
+        "status": "ok",
+        "number": 277,
+        "url": "https://github.com/mondeja/mkdocs-include-markdown-plugin/pull/277",
+        "title": "Escape placeholders to avoid input collisions",
+        "body": "Fixes #274",
+        "merged_at": "2025-09-26T09:09:20Z",
+        "merge_commit_sha": "7466d67aa0de8ffbc427204ad2475fed07678915"
+      }
+    ],
+    "pull_requests_status": "ok",
+    "enriched_at": "2026-11-14T09:20:37+00:00",
+    "note": "Human-written context from OSV and the project's git history. Answer-bearing: never include in model prompts."
+  }
+}

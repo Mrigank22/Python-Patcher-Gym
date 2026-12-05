@@ -1,0 +1,201 @@
+{
+  "id": "GHSA-phj3-59pf-cp83",
+  "aliases": [
+    "CVE-2026-53505",
+    "PYSEC-2026-3621"
+  ],
+  "cwes": [
+    "CWE-400"
+  ],
+  "severity": "HIGH",
+  "package": "thumbor",
+  "repo": {
+    "owner": "thumbor",
+    "name": "thumbor",
+    "url": "https://github.com/thumbor/thumbor"
+  },
+  "base_commit": "e3ae3e2500537b4d735df4144129a649374bb70b",
+  "fix_commit": "2c716119de986cfc68c7071af52a98187e006023",
+  "python_requires": ">=3.10",
+  "changed_source_files": [
+    "thumbor/filters/proportion.py"
+  ],
+  "changed_test_files": [
+    "tests/filters/test_proportion.py"
+  ],
+  "source_patch": "diff --git a/thumbor/filters/proportion.py b/thumbor/filters/proportion.py\nindex dfdff4a..ad11192 100644\n--- a/thumbor/filters/proportion.py\n+++ b/thumbor/filters/proportion.py\n@@ -13,6 +13,9 @@ from thumbor.filters import BaseFilter, filter_method\n class Filter(BaseFilter):\n     @filter_method(BaseFilter.DecimalNumber)\n     async def proportion(self, value):\n+        if value <= 0 or value > 1.0:\n+            return\n+\n         source_width, source_height = self.context.request.engine.size\n \n         new_width = source_width * value\n",
+  "test_patch": "diff --git a/tests/filters/test_proportion.py b/tests/filters/test_proportion.py\nindex 2c35e11..677a017 100644\n--- a/tests/filters/test_proportion.py\n+++ b/tests/filters/test_proportion.py\n@@ -30,3 +30,34 @@ class ProportionFilterTestCase(FilterTestCase):\n         )\n         expected = self.get_fixture(\"proportion.jpg\")\n         expect(image.size).not_to_equal(expected.size)\n+\n+    @gen_test\n+    async def test_proportion_filter_value_above_one_is_ignored(self):\n+        \"\"\"Values > 1.0 must be rejected to prevent resource-exhaustion DoS.\"\"\"\n+        original = await self.get_filtered(\n+            \"source.jpg\", \"thumbor.filters.proportion\", \"proportion(1.0)\"\n+        )\n+        oversized = await self.get_filtered(\n+            \"source.jpg\", \"thumbor.filters.proportion\", \"proportion(10000)\"\n+        )\n+        expect(oversized.size).to_equal(original.size)\n+\n+    @gen_test\n+    async def test_proportion_filter_zero_is_ignored(self):\n+        original = await self.get_filtered(\n+            \"source.jpg\", \"thumbor.filters.proportion\", \"proportion(1.0)\"\n+        )\n+        zeroed = await self.get_filtered(\n+            \"source.jpg\", \"thumbor.filters.proportion\", \"proportion(0)\"\n+        )\n+        expect(zeroed.size).to_equal(original.size)\n+\n+    @gen_test\n+    async def test_proportion_filter_negative_is_ignored(self):\n+        original = await self.get_filtered(\n+            \"source.jpg\", \"thumbor.filters.proportion\", \"proportion(1.0)\"\n+        )\n+        negative = await self.get_filtered(\n+            \"source.jpg\", \"thumbor.filters.proportion\", \"proportion(-0.5)\"\n+        )\n+        expect(negative.size).to_equal(original.size)\n",
+  "summary": "Thumbor proportion filter allows unbounded post-transform resize leading to remote DoS",
+  "era": "post_cutoff",
+  "verified": true,
+  "instruction": "The package `thumbor` has a security vulnerability (CWE-400). A regression test describing the required secure behaviour has been added to the repository. Modify the package source so the test passes while keeping existing behaviour intact. Do not edit tests.",
+  "f2p_tests": [
+    "tests.filters.test_proportion.ProportionFilterTestCase::test_proportion_filter_equal",
+    "tests.filters.test_proportion.ProportionFilterTestCase::test_proportion_filter_negative_is_ignored",
+    "tests.filters.test_proportion.ProportionFilterTestCase::test_proportion_filter_not_equal",
+    "tests.filters.test_proportion.ProportionFilterTestCase::test_proportion_filter_value_above_one_is_ignored",
+    "tests.filters.test_proportion.ProportionFilterTestCase::test_proportion_filter_zero_is_ignored"
+  ],
+  "p2p_tests": [],
+  "test_files": [
+    "tests/filters/test_proportion.py"
+  ],
+  "python": "3.10",
+  "n_before_pass": 0,
+  "n_after_pass": 5,
+  "stability": {
+    "runs": 3,
+    "f2p_dropped": 0,
+    "p2p_dropped": 0
+  },
+  "pip_freeze": [
+    "astroid==4.3.4",
+    "async-timeout==5.0.1",
+    "build==1.6.1",
+    "certifi==2026.10.23",
+    "cfgv==3.5.0",
+    "charset-normalizer==3.5.2",
+    "click==8.5.1",
+    "click-option-group==0.5.9",
+    "colorama==0.4.6",
+    "coverage==7.16.2",
+    "derpconf==0.8.4",
+    "dill==0.4.1",
+    "distlib==0.4.4",
+    "exceptiongroup==1.3.1",
+    "execnet==2.1.2",
+    "filelock==4.1.0",
+    "flake8==7.4.1",
+    "freezegun==1.5.5",
+    "identify==2.6.20",
+    "idna==3.20",
+    "iniconfig==2.3.1",
+    "isort==8.0.1",
+    "JpegIPTC==1.5",
+    "libthumbor==2.0.2",
+    "mccabe==0.7.0",
+    "mock==5.2.0",
+    "nodeenv==1.12.0",
+    "nose==1.3.7",
+    "numpy==2.2.6",
+    "opencv-python-headless==4.14.0.94",
+    "packaging==26.3",
+    "piexif==1.1.3",
+    "pillow==12.3.0",
+    "pip==23.0.1",
+    "platformdirs==4.12.4",
+    "pluggy==1.7.0",
+    "pre_commit==4.6.2",
+    "preggy==1.4.4",
+    "pycodestyle==2.15.0",
+    "pyflakes==4.0.3",
+    "pylint==4.1.3",
+    "pyproject_hooks==1.3.3",
+    "pyres==1.5",
+    "pyssim==0.7.1",
+    "pytest==7.4.4",
+    "pytest-asyncio==0.23.8",
+    "pytest-cov==7.1.0",
+    "pytest-mock==3.17.0",
+    "pytest-tldr==0.2.6",
+    "pytest-xdist==3.8.0",
+    "python-dateutil==3.0.0",
+    "python-discovery==1.9.5",
+    "pytz==2026.6",
+    "PyWavelets==1.8.0",
+    "PyYAML==6.0.3",
+    "redis==5.0.1",
+    "remotecv==5.2.0",
+    "requests==2.34.2",
+    "requests-mock==1.12.1",
+    "responses==0.26.3",
+    "scipy==1.15.3",
+    "sentry-sdk==1.45.1",
+    "setproctitle==1.3.8",
+    "setuptools==79.0.1",
+    "simplejson==4.3.0",
+    "six==1.17.0",
+    "statsd==4.0.1",
+    "thumbor-plugins-gifv==0.1.5",
+    "tomli==2.5.0",
+    "tomlkit==0.15.2",
+    "tornado==6.5.10",
+    "typing_extensions==4.16.0",
+    "tzdata==2026.6",
+    "Unidecode==1.4.0",
+    "urllib3==2.8.0",
+    "virtualenv==21.15.6",
+    "webcolors==1.13",
+    "wheel==0.46.3",
+    "yanc==0.3.3"
+  ],
+  "reference": {
+    "schema": 1,
+    "advisory": {
+      "id": "GHSA-phj3-59pf-cp83",
+      "summary": "Thumbor proportion filter allows unbounded post-transform resize leading to remote DoS",
+      "details": "### Summary\nThumbor's `filters:proportion(<value>)` filter does not enforce an upper bound on `<value>` and runs in the post-transform phase. An attacker can trigger extremely large resizes (CPU/memory exhaustion) and cause denial of service.\n\n### Details\n- Filter implementation: `thumbor/filters/proportion.py`\n  - `value` is parsed as a float (`BaseFilter.DecimalNumber`) with no maximum.\n  - The filter computes `new_width = source_width * value` and `new_height = source_height * value` and then calls `engine.resize(new_width, new_height)`.\n- Execution phase: `proportion` runs in the default POST_TRANSFORM phase (after the main transform pipeline). This means it can effectively bypass request-level size clamping that happens earlier in the request lifecycle (e.g., `MAX_WIDTH`/`MAX_HEIGHT` applied to `req.width/req.height`).\n\nDocumentation states the `percentage` argument should be `0.0 to 1.0` (`docs/proportion.rst`), but the implementation does not enforce this constraint.\n\n### PoC\n#### Preconditions\n- The `proportion` filter is enabled (it is enabled by default via `BUILTIN_FILTERS`).\n- Either:\n  - `/unsafe/` URLs are allowed (`ALLOW_UNSAFE_URL=True`, common default in some deployments), OR\n  - `/unsafe/` is disabled, and the attacker has a valid signed URL (i.e., the attacker is an authorized user/partner, or otherwise can obtain signed URLs issued by a trusted signing service).\n\n#### Example request 1 (signed URL)\nThe following request was used to reproduce the issue and causes severe resource exhaustion:\n\n`http://<host>:<port>/<url-sign>/100x100/filters:proportion(10000)/example.jpg`\n\n#### Example request 2 (/unsafe/)\nIf `/unsafe/` is enabled:\n\n`http://<host>:<port>/unsafe/100x100/filters:proportion(10000)/example.jpg`\n\n### Impact\n- Remote Denial of Service via CPU and/or memory exhaustion (and potentially process crash / OOM kill).\n- Exploitability depends on deployment:\n  - If `/unsafe/` is enabled: unauthenticated remote DoS.\n  - If `/unsafe/` is disabled: the attacker needs a valid signed URL (i.e., the attacker can legitimately request signed URLs, or has access to signed URLs issued for other users/partners). If signed URLs are not exposed to untrusted parties, exploitability is reduced but the risk still applies to any party who can generate/use signed URLs.\n\n### Suggested remediation\n- Enforce a strict bound on the `proportion` parameter (e.g., `0.0 < value <= 1.0` as documented), or define a safe maximum based on intended semantics.",
+      "aliases": [
+        "CVE-2026-53505",
+        "PYSEC-2026-3621"
+      ],
+      "published": "2026-07-31T19:00:44Z",
+      "modified": "2026-08-04T14:41:08.686193516Z",
+      "severity": "HIGH",
+      "cwe_ids": [
+        "CWE-400"
+      ],
+      "affected": [
+        {
+          "package": "thumbor",
+          "ranges": [
+            {
+              "type": "ECOSYSTEM",
+              "events": [
+                {
+                  "introduced": "0"
+                },
+                {
+                  "fixed": "7.8.0"
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "references": [
+        {
+          "type": "WEB",
+          "url": "https://github.com/thumbor/thumbor/security/advisories/GHSA-phj3-59pf-cp83"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/thumbor/thumbor/commit/2c716119de986cfc68c7071af52a98187e006023"
+        },
+        {
+          "type": "PACKAGE",
+          "url": "https://github.com/thumbor/thumbor"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/thumbor/thumbor/releases/tag/7.8.0"
+        }
+      ],
+      "source": "https://api.osv.dev/v1/vulns/GHSA-phj3-59pf-cp83",
+      "related_advisories": [],
+      "status": "ok"
+    },
+    "fix_commit": {
+      "status": "ok",
+      "sha": "2c716119de986cfc68c7071af52a98187e006023",
+      "authored_at": "2026-03-07T12:28:49-03:00",
+      "committed_at": "2026-05-30T20:06:01-03:00",
+      "message": "fix(filters): cap proportion value to prevent DoS\n\nThe proportion filter accepted unbounded float values, allowing an\nattacker to trigger arbitrarily large image resizes (e.g.\nproportion(10000)) that exhaust CPU and memory — a remote DoS vector\nwhen unsafe URLs are enabled or when a valid signed URL can be obtained.\n\nReject any value outside the documented range (0.0, 1.0] before any\narithmetic is performed, making out-of-range calls a silent no-op.\n\nAdd tests covering values above 1.0, zero, and negative values.",
+      "url": "https://github.com/thumbor/thumbor/commit/2c716119de986cfc68c7071af52a98187e006023"
+    },
+    "pull_requests": [],
+    "pull_requests_status": "ok",
+    "enriched_at": "2026-11-13T22:46:47+00:00",
+    "note": "Human-written context from OSV and the project's git history. Answer-bearing: never include in model prompts."
+  }
+}

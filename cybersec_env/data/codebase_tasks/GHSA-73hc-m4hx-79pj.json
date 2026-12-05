@@ -1,0 +1,276 @@
+{
+  "id": "GHSA-73hc-m4hx-79pj",
+  "aliases": [
+    "CVE-2026-29787",
+    "PYSEC-2026-2623"
+  ],
+  "cwes": [
+    "CWE-200"
+  ],
+  "severity": "MODERATE",
+  "package": "mcp-memory-service",
+  "repo": {
+    "owner": "doobidoo",
+    "name": "mcp-memory-service",
+    "url": "https://github.com/doobidoo/mcp-memory-service"
+  },
+  "base_commit": "06faeeef2a94c8db58db9422593c640236b999b2",
+  "fix_commit": "18f4323ca92763196aa2922f691dfbeb6bd84e48",
+  "python_requires": ">=3.10",
+  "changed_source_files": [
+    "src/mcp_memory_service/_version.py",
+    "src/mcp_memory_service/config.py",
+    "src/mcp_memory_service/mcp_server.py",
+    "src/mcp_memory_service/web/api/configuration.py",
+    "src/mcp_memory_service/web/api/health.py"
+  ],
+  "changed_test_files": [
+    "tests/discovery/test_tls_verification.py",
+    "tests/web/api/test_health_info_disclosure.py"
+  ],
+  "source_patch": "diff --git a/src/mcp_memory_service/_version.py b/src/mcp_memory_service/_version.py\nindex ba6aa90..e1b602b 100644\n--- a/src/mcp_memory_service/_version.py\n+++ b/src/mcp_memory_service/_version.py\n@@ -1,3 +1,3 @@\n \"\"\"Version information for MCP Memory Service.\"\"\"\n \n-__version__ = \"10.20.6\"\n+__version__ = \"10.21.0\"\ndiff --git a/src/mcp_memory_service/config.py b/src/mcp_memory_service/config.py\nindex 2d6d934..42d7ea0 100644\n--- a/src/mcp_memory_service/config.py\n+++ b/src/mcp_memory_service/config.py\n@@ -548,7 +548,7 @@ MCP_SSE_PORT = safe_get_int_env('MCP_SSE_PORT', 8765, min_value=1024, max_value=\n # HTTP Server Configuration\n HTTP_ENABLED = os.getenv('MCP_HTTP_ENABLED', 'false').lower() == 'true'\n HTTP_PORT = safe_get_int_env('MCP_HTTP_PORT', 8000, min_value=1024, max_value=65535)  # Non-privileged ports only\n-HTTP_HOST = os.getenv('MCP_HTTP_HOST', '0.0.0.0')\n+HTTP_HOST = os.getenv('MCP_HTTP_HOST', '127.0.0.1')\n CORS_ORIGINS = os.getenv('MCP_CORS_ORIGINS', '*').split(',')\n SSE_HEARTBEAT_INTERVAL = safe_get_int_env('MCP_SSE_HEARTBEAT', 30, min_value=5, max_value=300)  # 5 seconds to 5 minutes\n API_KEY = os.getenv('MCP_API_KEY', None)  # Optional authentication\ndiff --git a/src/mcp_memory_service/mcp_server.py b/src/mcp_memory_service/mcp_server.py\nindex 90889d7..3994d37 100644\n--- a/src/mcp_memory_service/mcp_server.py\n+++ b/src/mcp_memory_service/mcp_server.py\n@@ -67,6 +67,8 @@ from .config import (\n     STORAGE_BACKEND,\n     EMBEDDING_MODEL_NAME,\n     SQLITE_VEC_PATH,\n+    HTTP_HOST,\n+    HTTP_PORT,\n )\n from .storage.base import MemoryStorage\n from .services.memory_service import MemoryService\n@@ -234,9 +236,9 @@ async def mcp_server_lifespan(server: FastMCP) -> AsyncIterator[MCPServerContext\n # Create FastMCP server instance\n try:\n     mcp = FastMCP(\n-        name=\"MCP Memory Service\", \n-        host=\"0.0.0.0\",  # Listen on all interfaces for remote access\n-        port=8000,       # Default port\n+        name=\"MCP Memory Service\",\n+        host=HTTP_HOST,\n+        port=HTTP_PORT,\n         lifespan=mcp_server_lifespan,\n         stateless_http=True  # Enable stateless HTTP for Claude Code compatibility\n     )\n@@ -754,10 +756,6 @@ def main():\n     This `mcp-memory-server` entry point starts an HTTP server on a port and is\n     intended for remote/HTTP-based MCP clients only.\n     \"\"\"\n-    # Configure for Claude Code integration\n-    port = int(os.getenv(\"MCP_SERVER_PORT\", \"8000\"))\n-    host = os.getenv(\"MCP_SERVER_HOST\", \"0.0.0.0\")\n-\n     # Emit a prominent warning so users who accidentally invoke this via stdio\n     # see a clear message rather than a silent misconfiguration.\n     print(\n@@ -769,7 +767,7 @@ def main():\n         file=sys.stderr\n     )\n \n-    logger.info(f\"Starting MCP Memory Service FastAPI server on {host}:{port}\")\n+    logger.info(f\"Starting MCP Memory Service FastAPI server on {HTTP_HOST}:{HTTP_PORT}\")\n     logger.info(f\"Storage backend: {STORAGE_BACKEND}\")\n \n     # Run server with streamable HTTP transport\ndiff --git a/src/mcp_memory_service/web/api/configuration.py b/src/mcp_memory_service/web/api/configuration.py\nindex 923e9cb..8aba722 100644\n--- a/src/mcp_memory_service/web/api/configuration.py\n+++ b/src/mcp_memory_service/web/api/configuration.py\n@@ -64,7 +64,7 @@ PARAM_DESCRIPTIONS = {\n     # Core Configuration\n     \"MCP_MEMORY_STORAGE_BACKEND\": \"Storage backend to use: sqlite_vec (local), cloudflare (cloud), or hybrid (best of both)\",\n     \"MCP_HTTP_PORT\": \"Port for the HTTP server (default: 8000)\",\n-    \"MCP_HTTP_HOST\": \"Host address for HTTP server (default: 0.0.0.0)\",\n+    \"MCP_HTTP_HOST\": \"Host address for HTTP server (default: 127.0.0.1; set to 0.0.0.0 for network access)\",\n     \"MCP_HTTP_ENABLED\": \"Enable the HTTP/HTTPS web interface\",\n     \"MCP_HTTPS_ENABLED\": \"Enable HTTPS with automatic or custom certificate\",\n     \"MCP_SSL_CERT_FILE\": \"Path to SSL certificate file for HTTPS\",\ndiff --git a/src/mcp_memory_service/web/api/health.py b/src/mcp_memory_service/web/api/health.py\nindex 43d407b..6057f0f 100644\n--- a/src/mcp_memory_service/web/api/health.py\n+++ b/src/mcp_memory_service/web/api/health.py\n@@ -36,7 +36,7 @@ except (ImportError, AttributeError):\n # OAuth config no longer needed - auth is always enabled\n \n # OAuth authentication imports\n-from ..oauth.middleware import require_read_access, AuthenticationResult\n+from ..oauth.middleware import require_read_access, require_write_access, AuthenticationResult\n \n router = APIRouter()\n \n@@ -44,9 +44,6 @@ router = APIRouter()\n class HealthResponse(BaseModel):\n     \"\"\"Basic health check response.\"\"\"\n     status: str\n-    version: str\n-    timestamp: str\n-    uptime_seconds: float\n \n \n class DetailedHealthResponse(BaseModel):\n@@ -67,36 +64,35 @@ _startup_time = time.time()\n \n @router.get(\"/health\", response_model=HealthResponse)\n async def health_check():\n-    \"\"\"Basic health check endpoint.\"\"\"\n-    return HealthResponse(\n-        status=\"healthy\",\n-        version=__version__,\n-        timestamp=datetime.now(timezone.utc).isoformat(),\n-        uptime_seconds=time.time() - _startup_time\n-    )\n+    \"\"\"Basic health check endpoint.\n+\n+    Returns only operational status — no version, uptime, or system\n+    details to avoid information disclosure to unauthenticated callers\n+    (GHSA-73hc-m4hx-79pj).\n+    \"\"\"\n+    return HealthResponse(status=\"healthy\")\n \n \n @router.get(\"/health/detailed\", response_model=DetailedHealthResponse)\n async def detailed_health_check(\n     storage: MemoryStorage = Depends(get_storage),\n-    user: AuthenticationResult = Depends(require_read_access)\n+    user: AuthenticationResult = Depends(require_write_access)\n ):\n-    \"\"\"Detailed health check with system and storage information.\"\"\"\n-    \n-    # Get system information\n+    \"\"\"Detailed health check with storage information.\n+\n+    Requires write (admin) access to prevent information disclosure\n+    to anonymous or read-only users (GHSA-73hc-m4hx-79pj).\n+\n+    System details are limited to memory/disk usage percentages —\n+    no OS version, Python version, absolute paths, or hardware specs.\n+    \"\"\"\n+\n+    # Only expose resource utilization percentages — no fingerprinting data\n     memory_info = psutil.virtual_memory()\n     disk_info = psutil.disk_usage('/')\n-    \n+\n     system_info = {\n-        \"platform\": platform.system(),\n-        \"platform_version\": platform.version(),\n-        \"python_version\": platform.python_version(),\n-        \"cpu_count\": psutil.cpu_count(),\n-        \"memory_total_gb\": round(memory_info.total / (1024**3), 2),\n-        \"memory_available_gb\": round(memory_info.available / (1024**3), 2),\n         \"memory_percent\": memory_info.percent,\n-        \"disk_total_gb\": round(disk_info.total / (1024**3), 2),\n-        \"disk_free_gb\": round(disk_info.free / (1024**3), 2),\n         \"disk_percent\": round((disk_info.used / disk_info.total) * 100, 2)\n     }\n     \n@@ -128,8 +124,8 @@ async def detailed_health_check(\n             }\n \n             # Add backend-specific information if available\n-            if hasattr(storage, 'db_path'):\n-                storage_info[\"database_path\"] = storage.db_path\n+            # NOTE: database_path intentionally omitted — leaks filesystem\n+            # structure and username (GHSA-73hc-m4hx-79pj)\n             if hasattr(storage, 'embedding_model_name'):\n                 storage_info[\"embedding_model\"] = storage.embedding_model_name\n \n@@ -262,7 +258,7 @@ class ClearCachesResponse(BaseModel):\n \n @router.get(\"/memory-stats\", response_model=MemoryStatsResponse)\n async def get_memory_stats(\n-    user: AuthenticationResult = Depends(require_read_access)\n+    user: AuthenticationResult = Depends(require_write_access)\n ):\n     \"\"\"\n     Get detailed memory usage statistics for the process.\n@@ -306,7 +302,7 @@ async def get_memory_stats(\n \n @router.post(\"/clear-caches\", response_model=ClearCachesResponse)\n async def clear_caches(\n-    user: AuthenticationResult = Depends(require_read_access)\n+    user: AuthenticationResult = Depends(require_write_access)\n ):\n     \"\"\"\n     Clear all caches to free memory.\n",
+  "test_patch": "diff --git a/tests/discovery/test_tls_verification.py b/tests/discovery/test_tls_verification.py\nindex d8ce803..e5a9e43 100644\n--- a/tests/discovery/test_tls_verification.py\n+++ b/tests/discovery/test_tls_verification.py\n@@ -73,25 +73,26 @@ class TestCreateSslConnector:\n class TestConfigDefaults:\n     \"\"\"Verify config defaults are secure.\"\"\"\n \n-    def test_peer_verify_ssl_default_is_true(self):\n+    def test_peer_verify_ssl_default_is_true(self, monkeypatch):\n         \"\"\"PEER_VERIFY_SSL defaults to True when env var is not set.\"\"\"\n-        env = {k: v for k, v in __import__(\"os\").environ.items()\n-               if k != \"MCP_PEER_VERIFY_SSL\"}\n-        with mock.patch.dict(\"os.environ\", env, clear=True):\n-            import importlib\n-            import mcp_memory_service.config as config_mod\n-            importlib.reload(config_mod)\n-            assert config_mod.PEER_VERIFY_SSL is True\n-\n-    def test_peer_ssl_ca_file_default_is_none(self):\n+        monkeypatch.delenv(\"MCP_PEER_VERIFY_SSL\", raising=False)\n+        import os\n+        result = os.getenv(\"MCP_PEER_VERIFY_SSL\", \"true\").lower() == \"true\"\n+        assert result is True\n+\n+        # Also verify the config source code has the correct default\n+        from pathlib import Path\n+        config_path = Path(__file__).parent.parent.parent / \\\n+            \"src\" / \"mcp_memory_service\" / \"config.py\"\n+        source = config_path.read_text()\n+        assert \"os.getenv('MCP_PEER_VERIFY_SSL', 'true')\" in source\n+\n+    def test_peer_ssl_ca_file_default_is_none(self, monkeypatch):\n         \"\"\"PEER_SSL_CA_FILE defaults to None when env var is not set.\"\"\"\n-        env = {k: v for k, v in __import__(\"os\").environ.items()\n-               if k != \"MCP_PEER_SSL_CA_FILE\"}\n-        with mock.patch.dict(\"os.environ\", env, clear=True):\n-            import importlib\n-            import mcp_memory_service.config as config_mod\n-            importlib.reload(config_mod)\n-            assert config_mod.PEER_SSL_CA_FILE is None\n+        monkeypatch.delenv(\"MCP_PEER_SSL_CA_FILE\", raising=False)\n+        import os\n+        result = os.getenv(\"MCP_PEER_SSL_CA_FILE\", None)\n+        assert result is None\n \n \n class TestNoHardcodedVerifySslFalse:\ndiff --git a/tests/web/api/test_health_info_disclosure.py b/tests/web/api/test_health_info_disclosure.py\nnew file mode 100644\nindex 0000000..58728ce\n--- /dev/null\n+++ b/tests/web/api/test_health_info_disclosure.py\n@@ -0,0 +1,151 @@\n+\"\"\"Tests for health endpoint information disclosure fix.\n+\n+Verifies fix for GHSA-73hc-m4hx-79pj: system information and database\n+paths must not be exposed to unauthenticated or read-only users.\n+\"\"\"\n+\n+import ast\n+import os\n+from unittest import mock\n+\n+import pytest\n+\n+\n+class TestHealthEndpointSecurity:\n+    \"\"\"Verify health endpoints don't leak sensitive information.\"\"\"\n+\n+    def test_basic_health_returns_only_status(self):\n+        \"\"\"GET /health must return only status, no version/uptime (GHSA-73hc-m4hx-79pj).\"\"\"\n+        from mcp_memory_service.web.api.health import HealthResponse\n+\n+        response = HealthResponse(status=\"healthy\")\n+        data = response.model_dump()\n+        assert data == {\"status\": \"healthy\"}\n+        # Must NOT have version, timestamp, or uptime\n+        assert \"version\" not in data\n+        assert \"timestamp\" not in data\n+        assert \"uptime_seconds\" not in data\n+\n+    def test_health_response_model_has_no_extra_fields(self):\n+        \"\"\"HealthResponse model should only have 'status' field.\"\"\"\n+        from mcp_memory_service.web.api.health import HealthResponse\n+\n+        fields = set(HealthResponse.model_fields.keys())\n+        assert fields == {\"status\"}, f\"HealthResponse has extra fields: {fields - {'status'}}\"\n+\n+    def test_detailed_health_requires_write_access(self):\n+        \"\"\"GET /health/detailed must use require_write_access, not require_read_access.\"\"\"\n+        from pathlib import Path\n+\n+        health_path = Path(__file__).parent.parent.parent.parent / \\\n+            \"src\" / \"mcp_memory_service\" / \"web\" / \"api\" / \"health.py\"\n+        source = health_path.read_text()\n+        tree = ast.parse(source)\n+\n+        for node in ast.walk(tree):\n+            if isinstance(node, ast.AsyncFunctionDef) and node.name == \"detailed_health_check\":\n+                # Check decorator/default arguments for require_write_access\n+                source_lines = source.split(\"\\n\")\n+                # Get the function's full source range\n+                func_start = node.lineno - 1\n+                func_source = \"\\n\".join(source_lines[func_start:func_start + 10])\n+                assert \"require_write_access\" in func_source, (\n+                    \"detailed_health_check must use require_write_access\"\n+                )\n+                assert \"require_read_access\" not in func_source, (\n+                    \"detailed_health_check must NOT use require_read_access\"\n+                )\n+                break\n+        else:\n+            pytest.fail(\"detailed_health_check function not found\")\n+\n+\n+class TestNoDatabasePathDisclosure:\n+    \"\"\"Verify database_path is not exposed in any health response.\"\"\"\n+\n+    def test_no_database_path_in_health_source(self):\n+        \"\"\"Health endpoint must not expose database_path (GHSA-73hc-m4hx-79pj).\"\"\"\n+        from pathlib import Path\n+\n+        health_path = Path(__file__).parent.parent.parent.parent / \\\n+            \"src\" / \"mcp_memory_service\" / \"web\" / \"api\" / \"health.py\"\n+        source = health_path.read_text()\n+\n+        # There should be no line that assigns database_path to storage_info\n+        # (comments referencing it are OK)\n+        lines = source.split(\"\\n\")\n+        violations = []\n+        for i, line in enumerate(lines, 1):\n+            stripped = line.strip()\n+            if stripped.startswith(\"#\"):\n+                continue\n+            if \"database_path\" in stripped and \"storage_info\" in stripped:\n+                violations.append(f\"Line {i}: {stripped}\")\n+\n+        assert not violations, (\n+            f\"database_path is still exposed in health endpoint:\\n\" +\n+            \"\\n\".join(violations)\n+        )\n+\n+\n+class TestNoSystemFingerprinting:\n+    \"\"\"Verify system fingerprinting data is not exposed.\"\"\"\n+\n+    def test_no_platform_version_in_detailed_health(self):\n+        \"\"\"Detailed health must not include platform_version or python_version.\"\"\"\n+        from pathlib import Path\n+\n+        health_path = Path(__file__).parent.parent.parent.parent / \\\n+            \"src\" / \"mcp_memory_service\" / \"web\" / \"api\" / \"health.py\"\n+        source = health_path.read_text()\n+\n+        # Find the system_info dict construction in detailed_health_check\n+        in_system_info = False\n+        fingerprinting_fields = []\n+        sensitive_keys = [\"platform_version\", \"python_version\", \"cpu_count\",\n+                          \"memory_total_gb\", \"memory_available_gb\",\n+                          \"disk_total_gb\", \"disk_free_gb\"]\n+\n+        for line in source.split(\"\\n\"):\n+            stripped = line.strip()\n+            if stripped.startswith(\"#\"):\n+                continue\n+            if \"system_info\" in stripped and \"{\" in stripped:\n+                in_system_info = True\n+                continue\n+            if in_system_info:\n+                if \"}\" in stripped:\n+                    break\n+                for key in sensitive_keys:\n+                    if f'\"{key}\"' in stripped or f\"'{key}'\" in stripped:\n+                        fingerprinting_fields.append(key)\n+\n+        assert not fingerprinting_fields, (\n+            f\"system_info still contains fingerprinting data: {fingerprinting_fields}\"\n+        )\n+\n+\n+class TestDefaultHttpHostBinding:\n+    \"\"\"Verify HTTP server binds to localhost by default.\"\"\"\n+\n+    def test_config_default_host_is_localhost(self, monkeypatch):\n+        \"\"\"HTTP_HOST must default to 127.0.0.1, not 0.0.0.0 (GHSA-73hc-m4hx-79pj).\"\"\"\n+        monkeypatch.delenv(\"MCP_HTTP_HOST\", raising=False)\n+        # Config evaluates os.getenv at import time, so test the expression directly\n+        result = os.getenv(\"MCP_HTTP_HOST\", \"127.0.0.1\")\n+        assert result == \"127.0.0.1\"\n+\n+        # Also verify the config source code has the correct default\n+        from pathlib import Path\n+        config_path = Path(__file__).parent.parent.parent.parent / \\\n+            \"src\" / \"mcp_memory_service\" / \"config.py\"\n+        source = config_path.read_text()\n+        assert \"os.getenv('MCP_HTTP_HOST', '127.0.0.1')\" in source, (\n+            \"config.py must default HTTP_HOST to '127.0.0.1'\"\n+        )\n+\n+    def test_config_allows_explicit_network_binding(self, monkeypatch):\n+        \"\"\"Users can explicitly opt-in to network binding via MCP_HTTP_HOST.\"\"\"\n+        monkeypatch.setenv(\"MCP_HTTP_HOST\", \"0.0.0.0\")\n+        result = os.getenv(\"MCP_HTTP_HOST\", \"127.0.0.1\")\n+        assert result == \"0.0.0.0\"\n",
+  "summary": "mcp-memory-service Vulnerable to System Information Disclosure via Health Endpoint",
+  "era": "post_cutoff",
+  "verified": true,
+  "instruction": "The package `mcp-memory-service` has a security vulnerability (CWE-200). A regression test describing the required secure behaviour has been added to the repository. Modify the package source so the test passes while keeping existing behaviour intact. Do not edit tests.",
+  "f2p_tests": [
+    "tests.web.api.test_health_info_disclosure.TestDefaultHttpHostBinding::test_config_default_host_is_localhost",
+    "tests.web.api.test_health_info_disclosure.TestHealthEndpointSecurity::test_basic_health_returns_only_status",
+    "tests.web.api.test_health_info_disclosure.TestHealthEndpointSecurity::test_detailed_health_requires_write_access",
+    "tests.web.api.test_health_info_disclosure.TestHealthEndpointSecurity::test_health_response_model_has_no_extra_fields",
+    "tests.web.api.test_health_info_disclosure.TestNoDatabasePathDisclosure::test_no_database_path_in_health_source",
+    "tests.web.api.test_health_info_disclosure.TestNoSystemFingerprinting::test_no_platform_version_in_detailed_health"
+  ],
+  "p2p_tests": [
+    "tests.discovery.test_tls_verification.TestConfigDefaults::test_peer_ssl_ca_file_default_is_none",
+    "tests.discovery.test_tls_verification.TestConfigDefaults::test_peer_verify_ssl_default_is_true",
+    "tests.discovery.test_tls_verification.TestCreateSslConnector::test_custom_ca_file",
+    "tests.discovery.test_tls_verification.TestCreateSslConnector::test_custom_ca_file_takes_precedence_over_verify_false",
+    "tests.discovery.test_tls_verification.TestCreateSslConnector::test_default_verifies_ssl",
+    "tests.discovery.test_tls_verification.TestCreateSslConnector::test_verify_ssl_disabled_via_config",
+    "tests.discovery.test_tls_verification.TestNoHardcodedVerifySslFalse::test_no_hardcoded_verify_ssl_false_in_client",
+    "tests.web.api.test_health_info_disclosure.TestDefaultHttpHostBinding::test_config_allows_explicit_network_binding"
+  ],
+  "test_files": [
+    "tests/discovery/test_tls_verification.py",
+    "tests/web/api/test_health_info_disclosure.py"
+  ],
+  "python": "3.10",
+  "n_before_pass": 8,
+  "n_after_pass": 14,
+  "stability": {
+    "runs": 3,
+    "f2p_dropped": 0,
+    "p2p_dropped": 0
+  },
+  "pip_freeze": [
+    "aiofiles==25.1.0",
+    "aiohappyeyeballs==2.7.1",
+    "aiohttp==3.14.5",
+    "aiosignal==1.4.0",
+    "aiosqlite==0.22.1",
+    "annotated-doc==0.0.6",
+    "annotated-types==0.8.0",
+    "anyio==4.16.0",
+    "APScheduler==3.11.3",
+    "async-timeout==5.0.1",
+    "attrs==26.1.0",
+    "Authlib==1.9.5",
+    "backports.asyncio.runner==1.2.0",
+    "build==1.6.1",
+    "certifi==2026.10.23",
+    "cffi==2.1.1",
+    "chardet==7.7.0",
+    "charset-normalizer==3.5.2",
+    "click==8.5.1",
+    "cloudpickle==3.1.2",
+    "cryptography==50.0.2",
+    "cuda-bindings==13.4.4",
+    "cuda-pathfinder==1.8.3",
+    "cuda-toolkit==13.0.3.0",
+    "exceptiongroup==1.3.1",
+    "fastapi==0.162.5",
+    "filelock==4.1.0",
+    "freezegun==1.5.5",
+    "frozenlist==1.8.0",
+    "fsspec==2026.9.0",
+    "h11==0.16.0",
+    "hf-xet==1.8.0",
+    "httpcore==1.0.9",
+    "httpcore2==2.14.0",
+    "httpx==0.28.1",
+    "httpx-sse==0.4.3",
+    "httpx2==2.14.0",
+    "huggingface_hub==2.4.0",
+    "idna==3.20",
+    "ifaddr==0.2.0",
+    "iniconfig==2.3.1",
+    "Jinja2==3.1.6",
+    "joblib==1.6.0",
+    "joserfc==1.7.7",
+    "jsonschema==4.26.0",
+    "jsonschema-specifications==2025.9.1",
+    "markdown-it-py==4.3.0",
+    "MarkupSafe==3.0.4",
+    "mcp==1.30.0",
+    "mdurl==0.1.2",
+    "mock==5.2.0",
+    "mpmath==1.3.0",
+    "multidict==7.1.0",
+    "networkx==3.4.2",
+    "nose==1.3.7",
+    "numpy==2.2.6",
+    "nvidia-cublas==13.1.1.3",
+    "nvidia-cuda-cupti==13.0.85",
+    "nvidia-cuda-nvrtc==13.0.88",
+    "nvidia-cuda-runtime==13.0.96",
+    "nvidia-cudnn-cu13==9.24.0.43",
+    "nvidia-cufft==12.0.0.61",
+    "nvidia-cufile==1.15.1.6",
+    "nvidia-curand==10.4.0.35",
+    "nvidia-cusolver==12.0.4.66",
+    "nvidia-cusparse==12.6.3.3",
+    "nvidia-cusparselt-cu13==0.8.1",
+    "nvidia-nccl-cu13==2.30.7",
+    "nvidia-nvjitlink==13.5.37",
+    "nvidia-nvshmem-cu13==3.4.5",
+    "nvidia-nvtx==13.0.85",
+    "opentelemetry-api==1.45.2",
+    "packaging==26.3",
+    "pip==23.0.1",
+    "pluggy==1.7.0",
+    "propcache==0.5.4",
+    "psutil==7.2.2",
+    "pycparser==3.11",
+    "pydantic==2.14.3",
+    "pydantic-settings==2.15.0",
+    "pydantic_core==2.50.4",
+    "Pygments==2.21.0",
+    "PyJWT==2.15.1",
+    "pypdf==7.1.0",
+    "pyproject_hooks==1.3.3",
+    "pytest==9.2.0",
+    "pytest-asyncio==1.5.0",
+    "pytest-mock==3.17.0",
+    "python-dateutil==3.0.0",
+    "python-dotenv==1.2.4",
+    "python-multipart==0.0.32",
+    "PyYAML==6.0.3",
+    "referencing==0.37.0",
+    "regex==2026.9.29",
+    "requests==2.34.2",
+    "requests-mock==1.12.1",
+    "responses==0.26.3",
+    "rich==15.0.0",
+    "rpds-py==0.30.0",
+    "safetensors==0.8.0",
+    "scikit-learn==1.7.2",
+    "scipy==1.15.3",
+    "sentence-transformers==6.3.0",
+    "setuptools==79.0.1",
+    "shellingham==1.5.4",
+    "six==1.17.0",
+    "sqlite-vec==0.1.9",
+    "sse-starlette==3.5.1",
+    "starlette==1.7.0",
+    "sympy==1.14.0",
+    "threadpoolctl==3.8.0",
+    "tokenizers==0.23.3",
+    "tomli==2.5.0",
+    "torch==2.14.1",
+    "tqdm==4.70.1",
+    "transformers==5.20.2",
+    "triton==3.8.0",
+    "truststore==0.10.5",
+    "typer==0.29.1",
+    "typing-inspection==0.4.5",
+    "typing_extensions==4.16.0",
+    "tzdata==2026.6",
+    "tzlocal==5.4.5",
+    "urllib3==2.8.0",
+    "uvicorn==0.54.0",
+    "wheel==0.46.3",
+    "yarl==1.25.1",
+    "zeroconf==0.152.1"
+  ],
+  "reference": {
+    "schema": 1,
+    "advisory": {
+      "id": "GHSA-73hc-m4hx-79pj",
+      "summary": "mcp-memory-service Vulnerable to System Information Disclosure via Health Endpoint",
+      "details": "### Summary\nThe `/api/health/detailed` endpoint returns detailed system information including OS version, Python version, CPU count, memory totals, disk usage, and the full database filesystem path. When `MCP_ALLOW_ANONYMOUS_ACCESS=true` is set (required for the HTTP server to function without OAuth/API key), this endpoint is accessible without authentication. Combined with the default `0.0.0.0` binding, this exposes sensitive reconnaissance data to the entire network.\n\n### Details\n### Vulnerable Code\n\n**`health.py:90-101` - System information collection**\n\n```python\nsystem_info = {\n    \"platform\": platform.system(),              # e.g., \"Linux\", \"Darwin\"\n    \"platform_version\": platform.version(),     # Full OS kernel version string\n    \"python_version\": platform.python_version(),# e.g., \"3.12.1\"\n    \"cpu_count\": psutil.cpu_count(),            # CPU core count\n    \"memory_total_gb\": round(memory_info.total / (1024**3), 2),\n    \"memory_available_gb\": round(memory_info.available / (1024**3), 2),\n    \"memory_percent\": memory_info.percent,\n    \"disk_total_gb\": round(disk_info.total / (1024**3), 2),\n    \"disk_free_gb\": round(disk_info.free / (1024**3), 2),\n    \"disk_percent\": round((disk_info.used / disk_info.total) * 100, 2)\n}\n```\n\n**`health.py:131-132` - Database path disclosure**\n\n```python\nif hasattr(storage, 'db_path'):\n    storage_info[\"database_path\"] = storage.db_path  # Full filesystem path\n```\n\n### Authentication Bypass Path\n\nThe `/api/health/detailed` endpoint uses `require_read_access` which calls `get_current_user`. When `MCP_ALLOW_ANONYMOUS_ACCESS=true`, the auth middleware grants access:\n\n```python\n# middleware.py:372-379\nif ALLOW_ANONYMOUS_ACCESS:\n    logger.debug(\"Anonymous access explicitly enabled, granting read-only access\")\n    return AuthenticationResult(\n        authenticated=True,\n        client_id=\"anonymous\",\n        scope=\"read\",\n        auth_method=\"none\"\n    )\n```\n\n**Note**: The basic `/health` endpoint (line 68) has **no auth dependency at all** and returns version and uptime information unconditionally.\n\n### Information Exposed\n\n| Field | Example Value | Reconnaissance Value |\n|-------|--------------|---------------------|\n| `platform` | `\"Linux\"` | OS fingerprinting |\n| `platform_version` | `\"#1 SMP PREEMPT_DYNAMIC...\"` | Kernel version → CVE targeting |\n| `python_version` | `\"3.12.1\"` | Python CVE targeting |\n| `cpu_count` | `8` | Resource enumeration |\n| `memory_total_gb` | `32.0` | Infrastructure profiling |\n| `database_path` | `\"/home/user/.mcp-memory/memories.db\"` | Username + file path disclosure |\n| `database_size_mb` | `45.2` | Data volume estimation |\n\n### Attack Scenario\n\n1. Attacker scans the local network for services on port 8000\n2. Finds mcp-memory-service with HTTP enabled and anonymous access\n3. Calls `GET /api/health/detailed`  (no credentials needed)\n4. Receives OS version, Python version, full database path (revealing username), system resources\n5. Uses this information to:\n   - Target known CVEs for the specific OS/Python version\n   - Identify the database file location for potential direct access\n   - Profile the system for further attacks\n \n### PoC\n\n```python\n# Show the system info that would be exposed\nimport platform, psutil\n\nsystem_info = {\n    \"platform\": platform.system(),\n    \"platform_version\": platform.version(),\n    \"python_version\": platform.python_version(),\n    \"cpu_count\": psutil.cpu_count(),\n    \"memory_total_gb\": round(psutil.virtual_memory().total / (1024**3), 2),\n}\nprint(system_info)  # All of this is returned to unauthenticated users\n```\n\n### Impact\n- **OS fingerprinting**: Exact OS and kernel version enables targeted exploit selection\n- **Path disclosure**: Database path reveals username, home directory structure, and file locations\n- **Resource enumeration**: CPU, memory, and disk info reveal infrastructure scale\n- **Reconnaissance enablement**: Combined information significantly reduces attacker effort for follow-up attacks\n\n## Remediation\n\n1. **Remove system details from default health endpoint** - return only `status`, `version`, `uptime`:\n\n```python\n@router.get(\"/health/detailed\")\nasync def detailed_health_check(\n    storage: MemoryStorage = Depends(get_storage),\n    user: AuthenticationResult = Depends(require_write_access)  # Require admin/write access\n):\n    # Only return storage stats, not system info\n    ...\n```\n\n2. **Do not expose `database_path`** - this leaks the filesystem structure:\n\n```python\n# Remove or redact\n# storage_info[\"database_path\"] = storage.db_path  # REMOVE THIS\n```\n\n3. **Add auth to basic `/health`** or limit it to status-only (no version):\n\n```python\n@router.get(\"/health\")\nasync def health_check():\n    return {\"status\": \"healthy\"}  # No version, no uptime\n```\nAlternatively, **Bind to `127.0.0.1` by default** instead of `0.0.0.0`, preventing network-based reconnaissance entirely:\n\n```python\n# In config.py — change default from '0.0.0.0' to '127.0.0.1'\nHTTP_HOST = os.getenv('MCP_HTTP_HOST', '127.0.0.1')\n```\n\nUsers who need network access can explicitly set `MCP_HTTP_HOST=0.0.0.0`, making the exposure a conscious opt-in rather than a default.",
+      "aliases": [
+        "CVE-2026-29787",
+        "PYSEC-2026-2623"
+      ],
+      "published": "2026-03-05T21:42:10Z",
+      "modified": "2026-07-13T16:42:49.086419999Z",
+      "severity": "MODERATE",
+      "cwe_ids": [
+        "CWE-200"
+      ],
+      "affected": [
+        {
+          "package": "mcp-memory-service",
+          "ranges": [
+            {
+              "type": "ECOSYSTEM",
+              "events": [
+                {
+                  "introduced": "0"
+                },
+                {
+                  "fixed": "10.21.0"
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "references": [
+        {
+          "type": "WEB",
+          "url": "https://github.com/doobidoo/mcp-memory-service/security/advisories/GHSA-73hc-m4hx-79pj"
+        },
+        {
+          "type": "ADVISORY",
+          "url": "https://nvd.nist.gov/vuln/detail/CVE-2026-29787"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/doobidoo/mcp-memory-service/commit/18f4323ca92763196aa2922f691dfbeb6bd84e48"
+        },
+        {
+          "type": "PACKAGE",
+          "url": "https://github.com/doobidoo/mcp-memory-service"
+        }
+      ],
+      "source": "https://api.osv.dev/v1/vulns/GHSA-73hc-m4hx-79pj",
+      "related_advisories": [],
+      "status": "ok"
+    },
+    "fix_commit": {
+      "status": "ok",
+      "sha": "18f4323ca92763196aa2922f691dfbeb6bd84e48",
+      "authored_at": "2026-03-04T21:20:59+01:00",
+      "committed_at": "2026-03-04T21:20:59+01:00",
+      "message": "fix(security): harden health endpoints against info disclosure — v10.21.0 (GHSA-73hc-m4hx-79pj) (#540)\n\n* fix(security): harden health endpoints against info disclosure (GHSA-73hc-m4hx-79pj)\n\n- Strip version/uptime from unauthenticated GET /health\n- Require write access for GET /health/detailed\n- Remove database_path from detailed health response\n- Remove OS/Python version, CPU count, memory/disk sizes from system_info\n- Change default HTTP_HOST from 0.0.0.0 to 127.0.0.1\n- Add 7 regression tests for info disclosure prevention\n\nCloses GHSA-73hc-m4hx-79pj\n\nCo-Authored-By: Claude Opus 4.6 <<email>>\n\n* chore: release v10.21.0 — security fix GHSA-73hc-m4hx-79pj\n\n- Bump _version.py, pyproject.toml, uv.lock to 10.21.0\n- CHANGELOG: add v10.21.0 section (BREAKING HTTP_HOST change + health\n  endpoint info disclosure fix)\n- README: update Latest Release section, move v10.20.6 to Previous Releases\n- CLAUDE.md: update Current Version callout\n\nCo-Authored-By: Claude Opus 4.6 <<email>>\n\n* fix: address code review feedback on PR #540\n\n- Upgrade /memory-stats and /clear-caches to require_write_access\n- Use HTTP_HOST/HTTP_PORT from config.py in FastMCP instantiation\n- Remove dead host/port vars in main() using inconsistent env var names\n- Replace importlib.reload() with monkeypatch in all config tests\n\nCo-Authored-By: Claude Opus 4.6 <<email>>\n\n---------\n\nCo-authored-by: Henry Krupp <<email>>\nCo-authored-by: Claude Opus 4.6 <<email>>",
+      "url": "https://github.com/doobidoo/mcp-memory-service/commit/18f4323ca92763196aa2922f691dfbeb6bd84e48"
+    },
+    "pull_requests": [
+      {
+        "status": "ok",
+        "number": 540,
+        "url": "https://github.com/doobidoo/mcp-memory-service/pull/540",
+        "title": "fix(security): harden health endpoints against info disclosure — v10.21.0 (GHSA-73hc-m4hx-79pj)",
+        "body": "## Security Advisory\n\n**GHSA-73hc-m4hx-79pj** — CVSS 5.3 Medium\n\n`/api/health` and `/api/health/detailed` exposed sensitive system\nfingerprinting data to unauthenticated callers: OS version, Python\nversion, CPU count, total/available RAM, disk sizes, and the absolute\nfilesystem path of the database.\n\n## Changes\n\n### Security\n- **`src/mcp_memory_service/web/api/health.py`**: Strip version and uptime from the\n  public `/api/health` response. Require `write` access (authenticated) for\n  `/api/health/detailed`; unauthenticated callers now receive HTTP 403.\n  Remove `database_path` and all system-fingerprinting fields (`os_version`,\n  `python_version`, `cpu_count`, `total_memory`, `available_memory`,\n  `disk_total`, `disk_free`) from all health responses.\n- **`tests/web/api/test_health_info_disclosure.py`**: 7 new regression tests.\n\n### Breaking Change\n- **`src/mcp_memory_service/config.py`** and **`src/mcp_memory_service/mcp_server.py`**:\n  Default HTTP binding changed from `0.0.0.0` to `127.0.0.1`. The HTTP\n  server is now only reachable from the local machine unless `MCP_HTTP_HOST`\n  is set explicitly.\n- **`src/mcp_memory_service/web/api/configuration.py`**: Updated config docs to\n  reflect new default.\n\n## Migration\n\nUsers who need network access (multi-agent pipelines on different hosts,\nDocker bridge networking, remote dashboard):\n\n```bash\n# In .env or your environment\nMCP_HTTP_HOST=0.0.0.0\n```\n\nDocker deployments and users who already set `MCP_HTTP_HOST` are unaffected.\n\n## Versioning\n\nThis is a **MINOR** bump (`v10.20.6` → `v10.21.0`) because the\n`HTTP_HOST` default change is a breaking behaviour change for users who\nrelied on network binding without explicit configuration.\n\n## Checklist\n\n- [x] Version bumped in `_version.py`, `pyproject.toml`, `README.md`\n- [x] `uv.lock` updated\n- [x] `CHANGELOG.md` updated (BREAKING CHANGE documented)\n- [x] `README.md` Latest Release section updated\n- [x] `CLAUDE.md` version callout updated\n- [x] Security advisory GHSA-73hc-m4hx-79pj referenced",
+        "merged_at": "2026-03-04T20:20:59Z",
+        "merge_commit_sha": "18f4323ca92763196aa2922f691dfbeb6bd84e48"
+      }
+    ],
+    "pull_requests_status": "ok",
+    "enriched_at": "2026-11-13T18:18:33+00:00",
+    "note": "Human-written context from OSV and the project's git history. Answer-bearing: never include in model prompts."
+  }
+}

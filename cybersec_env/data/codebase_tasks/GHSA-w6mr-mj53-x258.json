@@ -1,0 +1,212 @@
+{
+  "id": "GHSA-w6mr-mj53-x258",
+  "aliases": [],
+  "cwes": [
+    "CWE-345"
+  ],
+  "severity": "MODERATE",
+  "package": "picklescan",
+  "repo": {
+    "owner": "mmaitre314",
+    "name": "picklescan",
+    "url": "https://github.com/mmaitre314/picklescan"
+  },
+  "base_commit": "f34d091824cb8775711f039b5299c277e2ecc663",
+  "fix_commit": "e58e45e0d9e091159c1554f9b04828bbb40b9781",
+  "python_requires": "",
+  "changed_source_files": [
+    "src/picklescan/relaxed_zipfile.py",
+    "src/picklescan/scanner.py"
+  ],
+  "changed_test_files": [
+    "tests/data/malicious1_0x1.zip",
+    "tests/data/malicious1_0x20.zip",
+    "tests/data/malicious1_0x40.zip",
+    "tests/data/malicious1_central_directory.zip",
+    "tests/test_scanner.py"
+  ],
+  "source_patch": "diff --git a/src/picklescan/relaxed_zipfile.py b/src/picklescan/relaxed_zipfile.py\nnew file mode 100644\nindex 0000000..c1b88da\n--- /dev/null\n+++ b/src/picklescan/relaxed_zipfile.py\n@@ -0,0 +1,88 @@\n+import struct\n+import zipfile\n+\n+# More forgiving implementation of zipfile.ZipFile\n+_FH_SIGNATURE = 0\n+_FH_FILENAME_LENGTH = 10\n+_FH_EXTRA_FIELD_LENGTH = 11\n+\n+structFileHeader = \"<4s2B4HL2L2H\"\n+stringFileHeader = b\"PK\\003\\004\"\n+sizeFileHeader = struct.calcsize(structFileHeader)\n+\n+\n+class RelaxedZipFile(zipfile.ZipFile):\n+    def open(self, name, mode=\"r\", pwd=None, *, force_zip64=False):\n+        # near copy of zipfile.ZipFile.open with\n+        \"\"\"Return file-like object for 'name'.\n+\n+        name is a string for the file name within the ZIP file, or a ZipInfo\n+        object.\n+\n+        mode should be 'r' to read a file already in the ZIP file, or 'w' to\n+        write to a file newly added to the archive.\n+\n+        pwd is the password to decrypt files (only used for reading).\n+\n+        When writing, if the file size is not known in advance but may exceed\n+        2 GiB, pass force_zip64 to use the ZIP64 format, which can handle large\n+        files.  If the size is known in advance, it is best to pass a ZipInfo\n+        instance for name, with zinfo.file_size set.\n+        \"\"\"\n+        if mode not in {\"r\", \"w\"}:\n+            raise ValueError('open() requires mode \"r\" or \"w\"')\n+        if pwd and not isinstance(pwd, bytes):\n+            raise TypeError(\"pwd: expected bytes, got %s\" % type(pwd).__name__)\n+        if pwd and (mode == \"w\"):\n+            raise ValueError(\"pwd is only supported for reading files\")\n+        if not self.fp:\n+            raise ValueError(\"Attempt to use ZIP archive that was already closed\")\n+\n+        # Make sure we have an info object\n+        if isinstance(name, zipfile.ZipInfo):\n+            # 'name' is already an info object\n+            zinfo = name\n+        elif mode == \"w\":\n+            zinfo = zipfile.ZipInfo(name)\n+            zinfo.compress_type = self.compression\n+            zinfo._compresslevel = self.compresslevel\n+        else:\n+            # Get info object for name\n+            zinfo = self.getinfo(name)\n+\n+        if mode == \"w\":\n+            return self._open_to_write(zinfo, force_zip64=force_zip64)\n+\n+        if self._writing:\n+            raise ValueError(\n+                \"Can't read from the ZIP file while there \"\n+                \"is an open writing handle on it. \"\n+                \"Close the writing handle before trying to read.\"\n+            )\n+\n+        # Open for reading:\n+        self._fileRefCnt += 1\n+        zef_file = zipfile._SharedFile(\n+            self.fp,\n+            zinfo.header_offset,\n+            self._fpclose,\n+            self._lock,\n+            lambda: self._writing,\n+        )\n+        try:\n+            # Skip the file header:\n+            fheader = zef_file.read(sizeFileHeader)\n+            if len(fheader) != sizeFileHeader:\n+                raise zipfile.BadZipFile(\"Truncated file header\")\n+            fheader = struct.unpack(structFileHeader, fheader)\n+            if fheader[_FH_SIGNATURE] != stringFileHeader:\n+                raise zipfile.BadZipFile(\"Bad magic number for file header\")\n+\n+            zef_file.read(fheader[_FH_FILENAME_LENGTH])\n+            if fheader[_FH_EXTRA_FIELD_LENGTH]:\n+                zef_file.read(fheader[_FH_EXTRA_FIELD_LENGTH])\n+\n+            return zipfile.ZipExtFile(zef_file, mode, zinfo, pwd, True)\n+        except BaseException:\n+            zef_file.close()\n+            raise\ndiff --git a/src/picklescan/scanner.py b/src/picklescan/scanner.py\nindex 954609c..91432c1 100644\n--- a/src/picklescan/scanner.py\n+++ b/src/picklescan/scanner.py\n@@ -11,6 +11,7 @@ from tempfile import TemporaryDirectory\n from typing import IO, List, Optional, Set, Tuple\n import urllib.parse\n import zipfile\n+from .relaxed_zipfile import RelaxedZipFile\n \n from .torch import (\n     get_magic_number,\n@@ -375,7 +376,7 @@ def get_magic_bytes_from_zipfile(zip: zipfile.ZipFile, num_bytes=8):\n def scan_zip_bytes(data: IO[bytes], file_id) -> ScanResult:\n     result = ScanResult([])\n \n-    with zipfile.ZipFile(data, \"r\") as zip:\n+    with RelaxedZipFile(data, \"r\") as zip:\n         magic_bytes = get_magic_bytes_from_zipfile(zip)\n         file_names = zip.namelist()\n         _log.debug(\"Files in zip archive %s: %s\", file_id, file_names)\n",
+  "test_patch": "diff --git a/tests/data/malicious1_0x1.zip b/tests/data/malicious1_0x1.zip\nnew file mode 100644\nindex 0000000..ec9a276\nBinary files /dev/null and b/tests/data/malicious1_0x1.zip differ\ndiff --git a/tests/data/malicious1_0x20.zip b/tests/data/malicious1_0x20.zip\nnew file mode 100644\nindex 0000000..5baa597\nBinary files /dev/null and b/tests/data/malicious1_0x20.zip differ\ndiff --git a/tests/data/malicious1_0x40.zip b/tests/data/malicious1_0x40.zip\nnew file mode 100644\nindex 0000000..b6a247d\nBinary files /dev/null and b/tests/data/malicious1_0x40.zip differ\ndiff --git a/tests/data/malicious1_central_directory.zip b/tests/data/malicious1_central_directory.zip\nnew file mode 100644\nindex 0000000..c6646e1\nBinary files /dev/null and b/tests/data/malicious1_central_directory.zip differ\ndiff --git a/tests/test_scanner.py b/tests/test_scanner.py\nindex 156a313..4f41a35 100644\n--- a/tests/test_scanner.py\n+++ b/tests/test_scanner.py\n@@ -249,6 +249,22 @@ def initialize_zip_file(path, file_name, data):\n             zip.writestr(file_name, data)\n \n \n+def initialize_corrupt_zip_file_central_directory(path, file_name, data):\n+    if not os.path.exists(path):\n+        with zipfile.ZipFile(path, \"w\") as zip:\n+            zip.writestr(file_name, data)\n+\n+        with open(path, \"rb\") as f:\n+            data = f.read()\n+\n+        # Replace only the first occurrence of \"data.pkl\" with \"datap.kl\"\n+        modified_data = data.replace(b\"data.pkl\", b\"datap.kl\", 1)\n+\n+        # Write back the modified content\n+        with open(path, \"wb\") as f:\n+            f.write(modified_data)\n+\n+\n def initialize_numpy_files():\n     import numpy as np\n \n@@ -490,6 +506,12 @@ def initialize_pickle_files():\n         pickle.dumps(Malicious1(), protocol=4),\n     )\n \n+    initialize_corrupt_zip_file_central_directory(\n+        f\"{_root_path}/data/malicious1_central_directory.zip\",\n+        \"data.pkl\",\n+        pickle.dumps(Malicious1(), protocol=4),\n+    )\n+\n     initialize_zip_file(\n         f\"{_root_path}/data/malicious1_wrong_ext.zip\",\n         \"data.txt\",  # Pickle file with a non-standard extension\n@@ -646,7 +668,22 @@ def test_scan_file_path():\n     compare_scan_results(\n         scan_file_path(f\"{_root_path}/data/malicious1.zip\"), malicious1\n     )\n-    compare_scan_results(scan_file_path(f\"{_root_path}/data/malicious1.7z\"), malicious1)\n+    compare_scan_results(\n+        scan_file_path(f\"{_root_path}/data/malicious1_central_directory.zip\"),\n+        malicious1,\n+    )\n+    compare_scan_results(\n+        scan_file_path(f\"{_root_path}/data/malicious1_0x1.zip\"), malicious1\n+    )\n+    compare_scan_results(\n+        scan_file_path(f\"{_root_path}/data/malicious1_0x20.zip\"), malicious1\n+    )\n+    compare_scan_results(\n+        scan_file_path(f\"{_root_path}/data/malicious1_0x40.zip\"), malicious1\n+    )\n+    compare_scan_results(\n+        scan_file_path(f\"{_root_path}/data/malicious1.7z\"), malicious1\n+    )\n     compare_scan_results(\n         scan_file_path(f\"{_root_path}/data/malicious1_wrong_ext.zip\"), malicious1\n     )\n@@ -835,6 +872,9 @@ def test_scan_directory_path():\n             Global(\"functools\", \"partial\", SafetyLevel.Dangerous),\n             Global(\"pip\", \"main\", SafetyLevel.Dangerous),\n             Global(\"builtins\", \"eval\", SafetyLevel.Dangerous),\n+            Global(\"builtins\", \"eval\", SafetyLevel.Dangerous),\n+            Global(\"builtins\", \"eval\", SafetyLevel.Dangerous),\n+            Global(\"builtins\", \"eval\", SafetyLevel.Dangerous),\n         ],\n         scanned_files=38,\n         issues_count=39,\n",
+  "summary": "Duplicate Advisory: Zip Exploit Crashes Picklescan But Not PyTorch",
+  "era": "post_cutoff",
+  "verified": true,
+  "instruction": "The package `picklescan` has a security vulnerability (CWE-345). A regression test describing the required secure behaviour has been added to the repository. Modify the package source so the test passes while keeping existing behaviour intact. Do not edit tests.",
+  "f2p_tests": [
+    "tests.test_scanner::test_scan_file_path"
+  ],
+  "p2p_tests": [
+    "tests.test_scanner::test_http_get",
+    "tests.test_scanner::test_invalid_bytes_err",
+    "tests.test_scanner::test_list_globals",
+    "tests.test_scanner::test_main",
+    "tests.test_scanner::test_pickle_files",
+    "tests.test_scanner::test_scan_huggingface_model",
+    "tests.test_scanner::test_scan_pickle_bytes",
+    "tests.test_scanner::test_scan_pytorch",
+    "tests.test_scanner::test_scan_url",
+    "tests.test_scanner::test_scan_zip_bytes"
+  ],
+  "test_files": [
+    "tests/data/malicious1_0x1.zip",
+    "tests/data/malicious1_0x20.zip",
+    "tests/data/malicious1_0x40.zip",
+    "tests/data/malicious1_central_directory.zip",
+    "tests/test_scanner.py"
+  ],
+  "python": "3.11",
+  "n_before_pass": 10,
+  "n_after_pass": 11,
+  "stability": {
+    "runs": 3,
+    "f2p_dropped": 0,
+    "p2p_dropped": 0
+  },
+  "pip_freeze": [
+    "aiohttp==3.9.1",
+    "aiosignal==1.4.0",
+    "attrs==26.1.0",
+    "backports.tarfile==1.2.0",
+    "backports.zstd==1.8.0",
+    "black==22.8.0",
+    "brotli==1.2.1",
+    "certifi==2026.10.23",
+    "cffi==2.1.1",
+    "charset-normalizer==3.5.2",
+    "click==8.5.1",
+    "coverage==7.17.3",
+    "cryptography==50.0.2",
+    "docutils==0.23",
+    "flake8==5.0.4",
+    "freezegun==1.5.5",
+    "frozenlist==1.8.0",
+    "idna==3.20",
+    "importlib_metadata==10.2.0",
+    "inflate64==1.0.4",
+    "iniconfig==2.3.1",
+    "jaraco.classes==3.4.0",
+    "jaraco.context==6.1.2",
+    "jaraco.functools==4.6.0",
+    "jeepney==0.9.0",
+    "keyring==25.7.0",
+    "lazy-importer==0.1.0",
+    "markdown-it-py==4.3.0",
+    "mccabe==0.7.0",
+    "mdurl==0.1.2",
+    "mock==5.2.0",
+    "more-itertools==11.2.1",
+    "multidict==6.9.1",
+    "multivolumefile==0.2.3",
+    "mypy_extensions==1.2.0",
+    "nh3==0.3.7",
+    "nose==1.3.7",
+    "numpy==2.4.6",
+    "packaging==26.3",
+    "pathspec==1.1.1",
+    "pip==24.0",
+    "pkginfo==2.0",
+    "platformdirs==4.14.5",
+    "pluggy==1.7.0",
+    "propcache==0.5.4",
+    "psutil==7.2.2",
+    "py==1.11.0",
+    "py7zr==0.22.0",
+    "pybcj==1.0.8",
+    "pycodestyle==2.9.1",
+    "pycparser==3.12",
+    "pycryptodomex==3.24.2",
+    "pyflakes==2.5.0",
+    "Pygments==2.21.0",
+    "pyppmd==1.1.1",
+    "pytest==9.2.0",
+    "pytest-asyncio==1.5.0",
+    "pytest-cov==3.0.0",
+    "pytest-mock==3.17.0",
+    "python-dateutil==4.0.0",
+    "PyYAML==6.0.3",
+    "pyzstd==0.20.0",
+    "readme_renderer==46.0",
+    "requests==2.31.0",
+    "requests-mock==1.12.1",
+    "requests-toolbelt==1.0.0",
+    "responses==0.26.3",
+    "rfc3986==2.0.0",
+    "rich==15.0.0",
+    "SecretStorage==3.5.0",
+    "setuptools==79.0.1",
+    "texttable==1.7.3",
+    "tomli==2.5.0",
+    "twine==4.0.1",
+    "typing_extensions==4.16.0",
+    "tzdata==2026.6",
+    "urllib3==2.8.0",
+    "wheel==0.46.3",
+    "yarl==1.25.1",
+    "zipp==4.1.2"
+  ],
+  "reference": {
+    "schema": 1,
+    "advisory": {
+      "id": "GHSA-w6mr-mj53-x258",
+      "summary": "Duplicate Advisory: Zip Exploit Crashes Picklescan But Not PyTorch ",
+      "details": "## Duplicate Advisory\nThis advisory has been withdrawn because it is a duplicate of GHSA-7q5r-7gvp-wc82. This link is maintained to preserve external references.\n\n## Original Description\npicklescan before 0.0.23 is vulnerable to a ZIP archive manipulation attack that causes it to crash when attempting to extract and scan PyTorch model archives. By modifying the filename in the ZIP header while keeping the original filename in the directory listing, an attacker can make PickleScan raise a BadZipFile error. However, PyTorch's more forgiving ZIP implementation still allows the model to be loaded, enabling malicious payloads to bypass detection.",
+      "aliases": [],
+      "published": "2025-03-10T12:30:55Z",
+      "modified": "2025-03-10T18:40:30.190704Z",
+      "severity": "MODERATE",
+      "cwe_ids": [
+        "CWE-345"
+      ],
+      "affected": [
+        {
+          "package": "picklescan",
+          "ranges": [
+            {
+              "type": "ECOSYSTEM",
+              "events": [
+                {
+                  "introduced": "0"
+                },
+                {
+                  "fixed": "0.0.23"
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "references": [
+        {
+          "type": "WEB",
+          "url": "https://github.com/mmaitre314/picklescan/security/advisories/GHSA-7q5r-7gvp-wc82"
+        },
+        {
+          "type": "ADVISORY",
+          "url": "https://nvd.nist.gov/vuln/detail/CVE-2025-1944"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/mmaitre314/picklescan/commit/e58e45e0d9e091159c1554f9b04828bbb40b9781"
+        },
+        {
+          "type": "WEB",
+          "url": "https://sites.google.com/sonatype.com/vulnerabilities/cve-2025-1944"
+        }
+      ],
+      "source": "https://api.osv.dev/v1/vulns/GHSA-w6mr-mj53-x258",
+      "related_advisories": [],
+      "status": "ok"
+    },
+    "fix_commit": {
+      "status": "ok",
+      "sha": "e58e45e0d9e091159c1554f9b04828bbb40b9781",
+      "authored_at": "2025-03-08T20:16:37-05:00",
+      "committed_at": "2025-03-08T17:16:37-08:00",
+      "message": "Merge commit from fork\n\n* more relaxed ZipFile impl\n\n* lint\n\n---------\n\nCo-authored-by: Matthieu Maitre <<email>>",
+      "url": "https://github.com/mmaitre314/picklescan/commit/e58e45e0d9e091159c1554f9b04828bbb40b9781"
+    },
+    "pull_requests": [],
+    "pull_requests_status": "ok",
+    "enriched_at": "2026-11-13T15:10:18+00:00",
+    "note": "Human-written context from OSV and the project's git history. Answer-bearing: never include in model prompts."
+  }
+}

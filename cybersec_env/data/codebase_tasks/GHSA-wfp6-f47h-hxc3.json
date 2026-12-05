@@ -1,0 +1,230 @@
+{
+  "id": "GHSA-wfp6-f47h-hxc3",
+  "aliases": [
+    "CVE-2026-13769",
+    "PYSEC-2026-3548"
+  ],
+  "cwes": [
+    "CWE-732"
+  ],
+  "severity": "MODERATE",
+  "package": "awscli",
+  "repo": {
+    "owner": "aws",
+    "name": "aws-cli",
+    "url": "https://github.com/aws/aws-cli"
+  },
+  "base_commit": "e0799fde3c5e3138163e488e42bd3df7a0aa158f",
+  "fix_commit": "68811b5ad5cd74d06e944e073ee17bf889babf13",
+  "python_requires": ">= 3.9",
+  "changed_source_files": [
+    "awscli/customizations/iamvirtmfa.py"
+  ],
+  "changed_test_files": [
+    "tests/functional/iam/test_create_virtual_mfa_device.py"
+  ],
+  "source_patch": "diff --git a/awscli/customizations/iamvirtmfa.py b/awscli/customizations/iamvirtmfa.py\nindex c0ee358..6ecd9c2 100644\n--- a/awscli/customizations/iamvirtmfa.py\n+++ b/awscli/customizations/iamvirtmfa.py\n@@ -22,22 +22,29 @@ pull the appropriate data field out of the response and write it\n to the specified file.  It will also remove the two bootstrap data\n fields from the response.\n \"\"\"\n-import base64\n \n-from awscli.customizations.arguments import StatefulArgument\n-from awscli.customizations.arguments import resolve_given_outfile_path\n-from awscli.customizations.arguments import is_parsed_result_successful\n+import base64\n+import os\n \n+from awscli.compat import compat_open\n+from awscli.customizations.arguments import (\n+    StatefulArgument,\n+    is_parsed_result_successful,\n+    resolve_given_outfile_path,\n+)\n \n CHOICES = ('QRCodePNG', 'Base32StringSeed')\n-OUTPUT_HELP = ('The output path and file name where the bootstrap '\n-               'information will be stored.')\n-BOOTSTRAP_HELP = ('Method to use to seed the virtual MFA.  '\n-                  'Valid values are: %s | %s' % CHOICES)\n+OUTPUT_HELP = (\n+    'The output path and file name where the bootstrap '\n+    'information will be stored.'\n+)\n+BOOTSTRAP_HELP = (\n+    'Method to use to seed the virtual MFA.  '\n+    'Valid values are: %s | %s' % CHOICES\n+)\n \n \n class FileArgument(StatefulArgument):\n-\n     def add_to_params(self, parameters, value):\n         # Validate the file here so we can raise an error prior\n         # calling the service.\n@@ -45,20 +52,25 @@ class FileArgument(StatefulArgument):\n         super(FileArgument, self).add_to_params(parameters, value)\n \n \n-class IAMVMFAWrapper(object):\n-\n+class IAMVMFAWrapper:\n     def __init__(self, event_handler):\n         self._event_handler = event_handler\n         self._outfile = FileArgument(\n-            'outfile', help_text=OUTPUT_HELP, required=True)\n+            'outfile', help_text=OUTPUT_HELP, required=True\n+        )\n         self._method = StatefulArgument(\n-            'bootstrap-method', help_text=BOOTSTRAP_HELP,\n-            choices=CHOICES, required=True)\n+            'bootstrap-method',\n+            help_text=BOOTSTRAP_HELP,\n+            choices=CHOICES,\n+            required=True,\n+        )\n         self._event_handler.register(\n             'building-argument-table.iam.create-virtual-mfa-device',\n-            self._add_options)\n+            self._add_options,\n+        )\n         self._event_handler.register(\n-            'after-call.iam.CreateVirtualMFADevice', self._save_file)\n+            'after-call.iam.CreateVirtualMFADevice', self._save_file\n+        )\n \n     def _add_options(self, argument_table, **kwargs):\n         argument_table['outfile'] = self._outfile\n@@ -71,7 +83,9 @@ class IAMVMFAWrapper(object):\n         outfile = self._outfile.value\n         if method in parsed['VirtualMFADevice']:\n             body = parsed['VirtualMFADevice'][method]\n-            with open(outfile, 'wb') as fp:\n+            with compat_open(outfile, 'wb', access_permissions=0o600) as fp:\n+                if hasattr(os, 'fchmod'):\n+                    os.fchmod(fp.fileno(), 0o600)\n                 fp.write(base64.b64decode(body))\n             for choice in CHOICES:\n                 if choice in parsed['VirtualMFADevice']:\n",
+  "test_patch": "diff --git a/tests/functional/iam/test_create_virtual_mfa_device.py b/tests/functional/iam/test_create_virtual_mfa_device.py\nindex debb617..32136e8 100644\n--- a/tests/functional/iam/test_create_virtual_mfa_device.py\n+++ b/tests/functional/iam/test_create_virtual_mfa_device.py\n@@ -11,12 +11,12 @@\n # distributed on an \"AS IS\" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF\n # ANY KIND, either express or implied. See the License for the specific\n # language governing permissions and limitations under the License.\n-from awscli.testutils import BaseAWSCommandParamsTest\n import os\n \n+from awscli.testutils import BaseAWSCommandParamsTest, skip_if_windows\n \n-class TestCreateVirtualMFADevice(BaseAWSCommandParamsTest):\n \n+class TestCreateVirtualMFADevice(BaseAWSCommandParamsTest):\n     prefix = 'iam create-virtual-mfa-device'\n \n     def setUp(self):\n@@ -24,12 +24,13 @@ class TestCreateVirtualMFADevice(BaseAWSCommandParamsTest):\n         self.parsed_response = {\n             'ResponseMetadata': {\n                 'HTTPStatusCode': 200,\n-                'RequestId': 'requset-id'\n+                'RequestId': 'requset-id',\n             },\n             \"VirtualMFADevice\": {\n                 \"Base32StringSeed\": (\n                     \"VFpYTVc2V1lIUFlFRFczSVhLUlpRUTJRVFdUSFRNRDNTQ0c3\"\n-                    \"TkZDUVdQWDVETlNWM0IyUENaQVpWTEpQTlBOTA==\"),\n+                    \"TkZDUVdQWDVETlNWM0IyUENaQVpWTEpQTlBOTA==\"\n+                ),\n                 \"SerialNumber\": \"arn:aws:iam::419278470775:mfa/fiebaz\",\n                 \"QRCodePNG\": (\n                     \"iVBORw0KGgoAAAANSUhEUgAAAPoAAAD6CAIAAAAHjs1qAAAFi\"\n@@ -74,12 +75,13 @@ class TestCreateVirtualMFADevice(BaseAWSCommandParamsTest):\n                     \"R3EVwF8FdBHcR3EVwF8Fd5F/+AgASajf850wfAAAAAElFTkSu\"\n                     \"QmCC\"\n                 ),\n-            }\n+            },\n         }\n \n     def getpath(self, filename):\n-        return os.path.join(os.path.abspath(os.path.dirname(__file__)),\n-                            filename)\n+        return os.path.join(\n+            os.path.abspath(os.path.dirname(__file__)), filename\n+        )\n \n     def remove_file_if_exists(self, filename):\n         if os.path.isfile(filename):\n@@ -91,7 +93,8 @@ class TestCreateVirtualMFADevice(BaseAWSCommandParamsTest):\n         cmdline = self.prefix\n         cmdline += ' --virtual-mfa-device-name fiebaz'\n         cmdline += (\n-            ' --outfile %s --bootstrap-method Base32StringSeed' % outfile)\n+            ' --outfile %s --bootstrap-method Base32StringSeed' % outfile\n+        )\n         result = {\"VirtualMFADeviceName\": 'fiebaz'}\n         self.assert_params_for_cmd(cmdline, result)\n         self.assertTrue(os.path.exists(outfile))\n@@ -145,7 +148,8 @@ class TestCreateVirtualMFADevice(BaseAWSCommandParamsTest):\n             },\n             'ResponseMetadata': {\n                 'HTTPStatusCode': 409,\n-                'RequestId': 'requset-id'}\n+                'RequestId': 'requset-id',\n+            },\n         }\n         self.http_response.status_code = 409\n         cmdline = self.prefix\n@@ -155,4 +159,34 @@ class TestCreateVirtualMFADevice(BaseAWSCommandParamsTest):\n         self.assert_params_for_cmd(\n             cmdline,\n             stderr_contains=self.parsed_response['Error']['Message'],\n-            expected_rc=255)\n+            expected_rc=255,\n+        )\n+\n+    @skip_if_windows(\"Permissions test not valid on Windows.\")\n+    def test_output_file_permissions(self):\n+        outfile = self.getpath('fiebaz_perms.b32')\n+        self.addCleanup(self.remove_file_if_exists, outfile)\n+        cmdline = self.prefix\n+        cmdline += ' --virtual-mfa-device-name fiebaz'\n+        cmdline += (\n+            ' --outfile %s --bootstrap-method Base32StringSeed' % outfile\n+        )\n+        result = {\"VirtualMFADeviceName\": 'fiebaz'}\n+        self.assert_params_for_cmd(cmdline, result)\n+        self.assertEqual(os.stat(outfile).st_mode & 0xFFF, 0o600)\n+\n+    @skip_if_windows(\"Permissions test not valid on Windows.\")\n+    def test_output_file_permissions_existing_file(self):\n+        outfile = self.getpath('fiebaz_perms_existing.b32')\n+        self.addCleanup(self.remove_file_if_exists, outfile)\n+        with open(outfile, 'wb') as f:\n+            f.write(b'existing')\n+        os.chmod(outfile, 0o644)\n+        cmdline = self.prefix\n+        cmdline += ' --virtual-mfa-device-name fiebaz'\n+        cmdline += (\n+            ' --outfile %s --bootstrap-method Base32StringSeed' % outfile\n+        )\n+        result = {\"VirtualMFADeviceName\": 'fiebaz'}\n+        self.assert_params_for_cmd(cmdline, result)\n+        self.assertEqual(os.stat(outfile).st_mode & 0xFFF, 0o600)\n",
+  "summary": "AWS CLI: Overly permissive File Permissions",
+  "era": "post_cutoff",
+  "verified": true,
+  "instruction": "The package `awscli` has a security vulnerability (CWE-732). A regression test describing the required secure behaviour has been added to the repository. Modify the package source so the test passes while keeping existing behaviour intact. Do not edit tests.",
+  "f2p_tests": [
+    "tests.functional.iam.test_create_virtual_mfa_device.TestCreateVirtualMFADevice::test_output_file_permissions",
+    "tests.functional.iam.test_create_virtual_mfa_device.TestCreateVirtualMFADevice::test_output_file_permissions_existing_file"
+  ],
+  "p2p_tests": [
+    "tests.functional.iam.test_create_virtual_mfa_device.TestCreateVirtualMFADevice::test_bad_filename",
+    "tests.functional.iam.test_create_virtual_mfa_device.TestCreateVirtualMFADevice::test_bad_relative_filename",
+    "tests.functional.iam.test_create_virtual_mfa_device.TestCreateVirtualMFADevice::test_bad_response",
+    "tests.functional.iam.test_create_virtual_mfa_device.TestCreateVirtualMFADevice::test_base32",
+    "tests.functional.iam.test_create_virtual_mfa_device.TestCreateVirtualMFADevice::test_qrcode",
+    "tests.functional.iam.test_create_virtual_mfa_device.TestCreateVirtualMFADevice::test_relative_filename"
+  ],
+  "test_files": [
+    "tests/functional/iam/test_create_virtual_mfa_device.py"
+  ],
+  "python": "3.9",
+  "n_before_pass": 6,
+  "n_after_pass": 8,
+  "stability": {
+    "runs": 3,
+    "f2p_dropped": 0,
+    "p2p_dropped": 0
+  },
+  "pip_freeze": [
+    "atomicwrites==1.4.1",
+    "backports.asyncio.runner==1.2.0",
+    "botocore==1.42.85",
+    "certifi==2026.10.23",
+    "charset-normalizer==3.5.2",
+    "colorama==0.4.6",
+    "coverage==7.2.7",
+    "docutils==0.19",
+    "exceptiongroup==1.3.1",
+    "freezegun==1.5.5",
+    "idna==3.20",
+    "iniconfig==2.1.0",
+    "jmespath==1.1.0",
+    "mock==5.2.0",
+    "nose==1.3.7",
+    "packaging==24.1",
+    "pip==23.0.1",
+    "pluggy==1.6.0",
+    "pyasn1==0.6.5",
+    "Pygments==2.21.0",
+    "pytest==8.4.2",
+    "pytest-asyncio==1.2.0",
+    "pytest-cov==5.0.0",
+    "pytest-mock==3.15.1",
+    "python-dateutil==2.9.0.post0",
+    "PyYAML==6.0.3",
+    "requests==2.32.5",
+    "requests-mock==1.12.1",
+    "responses==0.26.3",
+    "rsa==4.7.2",
+    "s3transfer==0.16.1",
+    "setuptools==79.0.1",
+    "six==1.17.0",
+    "tomli==2.5.0",
+    "typing_extensions==4.16.0",
+    "urllib3==1.26.20",
+    "wheel==0.46.3"
+  ],
+  "reference": {
+    "schema": 1,
+    "advisory": {
+      "id": "GHSA-wfp6-f47h-hxc3",
+      "summary": "AWS CLI: Overly permissive File Permissions",
+      "details": "### Summary\nThe AWS Command Line Interface (AWS CLI) is a unified tool for managing AWS services from the command line. Certain CLI subcommands wrote credential and configuration files with world-readable permissions on Unix-like systems with a default umask, allowing other local users on the same host to read credentials. \n\n### Impact\nOn Unix-like systems with a default umask, the following AWS CLI subcommands wrote credential or configuration files with world-readable permissions (0644) instead of owner-only (0600): \n- aws codeartifact login \n\n- aws iam create-virtual-mfa-device  \n\n- aws deploy register \n\nAny other local user on the same host could read these files and obtain the credentials.  \n\nImpacted versions: <=1.44.77 (v1) AND <=2.34.28 (v2)\n\n### Patches\nThis issue has been addressed in AWS CLI v1 version 1.44.78 and AWS CLI v2 version 2.34.29. We recommend upgrading to the latest version and ensuring any forked or derivative code is patched to incorporate the new fixes. \n\nIf you have any questions or comments about this advisory, we ask that you contact AWS Security via our vulnerability reporting page or directly via email to [<email>](mailto:<email>). Please do not create a public GitHub issue.",
+      "aliases": [
+        "CVE-2026-13769",
+        "PYSEC-2026-3548"
+      ],
+      "published": "2026-07-24T15:49:54Z",
+      "modified": "2026-09-10T03:51:12.464785831Z",
+      "severity": "MODERATE",
+      "cwe_ids": [
+        "CWE-732"
+      ],
+      "affected": [
+        {
+          "package": "awscli",
+          "ranges": [
+            {
+              "type": "ECOSYSTEM",
+              "events": [
+                {
+                  "introduced": "0"
+                },
+                {
+                  "fixed": "1.44.78"
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "references": [
+        {
+          "type": "WEB",
+          "url": "https://github.com/aws/aws-cli/security/advisories/GHSA-wfp6-f47h-hxc3"
+        },
+        {
+          "type": "ADVISORY",
+          "url": "https://nvd.nist.gov/vuln/detail/CVE-2026-13769"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/aws/aws-cli/pull/10191"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/aws/aws-cli/pull/10194"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/aws/aws-cli/pull/10206"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/aws/aws-cli/commit/68811b5ad5cd74d06e944e073ee17bf889babf13"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/aws/aws-cli/commit/84f0ec6afda03f8a26ff8dea403d02b1b31ee610"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/aws/aws-cli/commit/e0799fde3c5e3138163e488e42bd3df7a0aa158f"
+        },
+        {
+          "type": "WEB",
+          "url": "https://aws.amazon.com/security/security-bulletins/2026-049-aws"
+        },
+        {
+          "type": "PACKAGE",
+          "url": "https://github.com/aws/aws-cli"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/aws/aws-cli/releases/tag/1.44.78"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/aws/aws-cli/releases/tag/2.34.29"
+        }
+      ],
+      "source": "https://api.osv.dev/v1/vulns/GHSA-wfp6-f47h-hxc3",
+      "related_advisories": [
+        {
+          "id": "PYSEC-2026-3548",
+          "summary": "AWS CLI: Overly permissive File Permissions",
+          "details": "### Summary\nThe AWS Command Line Interface (AWS CLI) is a unified tool for managing AWS services from the command line. Certain CLI subcommands wrote credential and configuration files with world-readable permissions on Unix-like systems with a default umask, allowing other local users on the same host to read credentials. \n\n### Impact\nOn Unix-like systems with a default umask, the following AWS CLI subcommands wrote credential or configuration files with world-readable permissions (0644) instead of owner-only (0600): \n- aws codeartifact login \n\n- aws iam create-virtual-mfa-device  \n\n- aws deploy register \n\nAny other local user on the same host could read these files and obtain the credentials.  \n\nImpacted versions: <=1.44.77 (v1) AND <=2.34.28 (v2)\n\n### Patches\nThis issue has been addressed in AWS CLI v1 version 1.44.78 and AWS CLI v2 version 2.34.29. We recommend upgrading to the latest version and ensuring any forked or derivative code is patched to incorporate the new fixes. \n\nIf you have any questions or comments about this advisory, we ask that you contact AWS Security via our vulnerability reporting page or directly via email to [<email>](mailto:<email>). Please do not create a public GitHub issue.",
+          "source": "https://api.osv.dev/v1/vulns/PYSEC-2026-3548"
+        }
+      ],
+      "status": "ok"
+    },
+    "fix_commit": {
+      "status": "ok",
+      "sha": "68811b5ad5cd74d06e944e073ee17bf889babf13",
+      "authored_at": "2026-04-08T06:53:08-07:00",
+      "committed_at": "2026-04-08T09:53:08-04:00",
+      "message": "Tighten file permissions for virtual MFA bootstrap output (#10194)\n\nRestrict MFA seed files to 0600 (owner-only) to prevent other local users from reading the bootstrap data.",
+      "url": "https://github.com/aws/aws-cli/commit/68811b5ad5cd74d06e944e073ee17bf889babf13"
+    },
+    "pull_requests": [
+      {
+        "status": "ok",
+        "number": 10191,
+        "url": "https://github.com/aws/aws-cli/pull/10191",
+        "title": "Tighten file permissions when writing credentials in CodeArtifac…",
+        "body": "*Description of changes:*\r\nThis change updates the CodeArtifact login credential file operations to use secure file permissions (0o600) by replacing standard open() calls with os.open() and os.fdopen(). This prevents credentials in .netrc and .pypirc files from being created with default permissions that could expose them to unauthorized users on the system.\r\n\r\nBy submitting this pull request, I confirm that you can use, modify, copy, and redistribute this contribution, under the terms of your choice.",
+        "merged_at": "2026-04-08T13:37:20Z",
+        "merge_commit_sha": "e0799fde3c5e3138163e488e42bd3df7a0aa158f"
+      },
+      {
+        "status": "ok",
+        "number": 10194,
+        "url": "https://github.com/aws/aws-cli/pull/10194",
+        "title": "Tighten file permissions for virtual MFA bootstrap output",
+        "body": "*Description of changes:*\r\n\r\nBy submitting this pull request, I confirm that you can use, modify, copy, and redistribute this contribution, under the terms of your choice.",
+        "merged_at": "2026-04-08T13:53:08Z",
+        "merge_commit_sha": "68811b5ad5cd74d06e944e073ee17bf889babf13"
+      },
+      {
+        "status": "ok",
+        "number": 10206,
+        "url": "https://github.com/aws/aws-cli/pull/10206",
+        "title": "Tighten CodeDeploy config file permissions",
+        "body": "Changed the CodeDeploy on-premises instance configuration file creation to use os.open() with explicit permissions (0o600) instead of the default open() function. This ensures the configuration file is created with owner-only read/write permissions, improving security by preventing other users on the system from accessing potentially sensitive configuration data.\r\n\r\nBy submitting this pull request, I confirm that you can use, modify, copy, and redistribute this contribution, under the terms of your choice.\r\n",
+        "merged_at": "2026-04-10T13:30:35Z",
+        "merge_commit_sha": "84f0ec6afda03f8a26ff8dea403d02b1b31ee610"
+      }
+    ],
+    "pull_requests_status": "ok",
+    "enriched_at": "2026-11-13T22:25:46+00:00",
+    "note": "Human-written context from OSV and the project's git history. Answer-bearing: never include in model prompts."
+  }
+}

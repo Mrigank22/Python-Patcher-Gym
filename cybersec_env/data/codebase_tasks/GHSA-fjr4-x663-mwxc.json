@@ -1,0 +1,203 @@
+{
+  "id": "GHSA-fjr4-x663-mwxc",
+  "aliases": [
+    "CVE-2026-73624",
+    "PYSEC-2026-3995"
+  ],
+  "cwes": [
+    "CWE-88"
+  ],
+  "severity": "HIGH",
+  "package": "gitpython",
+  "repo": {
+    "owner": "gitpython-developers",
+    "name": "GitPython",
+    "url": "https://github.com/gitpython-developers/GitPython"
+  },
+  "base_commit": "ffcb5359e87619f4fe4a70a4aff5f08c5580ba97",
+  "fix_commit": "1d51b891d7f236044a6aa17498ec682b63dad6e6",
+  "python_requires": ">=3.7",
+  "changed_source_files": [
+    "git/diff.py",
+    "git/index/base.py"
+  ],
+  "changed_test_files": [
+    "test/test_diff.py"
+  ],
+  "source_patch": "diff --git a/git/diff.py b/git/diff.py\nindex 5af53e5..24f7968 100644\n--- a/git/diff.py\n+++ b/git/diff.py\n@@ -9,7 +9,7 @@ import enum\n import re\n import warnings\n \n-from git.cmd import handle_process_output\n+from git.cmd import Git, handle_process_output\n from git.compat import defenc\n from git.objects.blob import Blob\n from git.objects.util import mode_str_to_int\n@@ -35,7 +35,6 @@ from git.types import PathLike, Literal\n if TYPE_CHECKING:\n     from subprocess import Popen\n \n-    from git.cmd import Git\n     from git.objects.base import IndexObject\n     from git.objects.commit import Commit\n     from git.objects.tree import Tree\n@@ -190,6 +189,7 @@ class Diffable:\n         other: Union[DiffConstants, \"Tree\", \"Commit\", str, None] = INDEX,\n         paths: Union[PathLike, List[PathLike], Tuple[PathLike, ...], None] = None,\n         create_patch: bool = False,\n+        allow_unsafe_options: bool = False,\n         **kwargs: Any,\n     ) -> \"DiffIndex[Diff]\":\n         \"\"\"Create diffs between two items being trees, trees and index or an index and\n@@ -219,6 +219,10 @@ class Diffable:\n             applied makes the self to other. Patches are somewhat costly as blobs have\n             to be read and diffed.\n \n+        :param allow_unsafe_options:\n+            If ``True``, allow options such as ``--output`` that can write to arbitrary\n+            filesystem paths.\n+\n         :param kwargs:\n             Additional arguments passed to :manpage:`git-diff(1)`, such as ``R=True`` to\n             swap both sides of the diff.\n@@ -231,6 +235,12 @@ class Diffable:\n             an instance of :class:`~git.objects.tree.Tree` or\n             :class:`~git.objects.commit.Commit`, or a git command error will occur.\n         \"\"\"\n+        if not allow_unsafe_options:\n+            Git.check_unsafe_options(\n+                options=Git._option_candidates([other], kwargs),\n+                unsafe_options=self.repo.unsafe_git_revision_options,\n+            )\n+\n         args: List[Union[PathLike, Diffable]] = []\n         args.append(\"--abbrev=40\")  # We need full shas.\n         args.append(\"--full-index\")  # Get full index paths, not only filenames.\ndiff --git a/git/index/base.py b/git/index/base.py\nindex f03b452..8d7dbfc 100644\n--- a/git/index/base.py\n+++ b/git/index/base.py\n@@ -23,6 +23,7 @@ from gitdb.base import IStream\n from gitdb.db import MemoryDB\n \n from git.compat import defenc, force_bytes\n+from git.cmd import Git\n import git.diff as git_diff\n from git.exc import CheckoutError, GitCommandError, GitError, InvalidGitRepositoryError\n from git.objects import Blob, Commit, Object, Submodule, Tree\n@@ -1492,6 +1493,7 @@ class IndexFile(LazyMixin, git_diff.Diffable, Serializable):\n         ] = git_diff.INDEX,\n         paths: Union[PathLike, List[PathLike], Tuple[PathLike, ...], None] = None,\n         create_patch: bool = False,\n+        allow_unsafe_options: bool = False,\n         **kwargs: Any,\n     ) -> git_diff.DiffIndex[git_diff.Diff]:\n         \"\"\"Diff this index against the working copy or a :class:`~git.objects.tree.Tree`\n@@ -1504,6 +1506,12 @@ class IndexFile(LazyMixin, git_diff.Diffable, Serializable):\n             Will only work with indices that represent the default git index as they\n             have not been initialized with a stream.\n         \"\"\"\n+        if not allow_unsafe_options:\n+            Git.check_unsafe_options(\n+                options=Git._option_candidates([other], kwargs),\n+                unsafe_options=self.repo.unsafe_git_revision_options,\n+            )\n+\n         # Only run if we are the default repository index.\n         if self._file_path != self._index_path():\n             raise AssertionError(\"Cannot call %r on indices that do not represent the default git index\" % self.diff())\n@@ -1560,7 +1568,13 @@ class IndexFile(LazyMixin, git_diff.Diffable, Serializable):\n             # Invert the existing R flag.\n             cur_val = kwargs.get(\"R\", False)\n             kwargs[\"R\"] = not cur_val\n-            return other.diff(self.INDEX, paths, create_patch, **kwargs)\n+            return other.diff(\n+                self.INDEX,\n+                paths,\n+                create_patch,\n+                allow_unsafe_options=allow_unsafe_options,\n+                **kwargs,\n+            )\n         # END diff against other item handling\n \n         # If other is not None here, something is wrong.\n@@ -1568,4 +1582,4 @@ class IndexFile(LazyMixin, git_diff.Diffable, Serializable):\n             raise ValueError(\"other must be None, Diffable.INDEX, a Tree or Commit, was %r\" % other)\n \n         # Diff against working copy - can be handled by superclass natively.\n-        return super().diff(other, paths, create_patch, **kwargs)\n+        return super().diff(other, paths, create_patch, allow_unsafe_options=allow_unsafe_options, **kwargs)\n",
+  "test_patch": "diff --git a/test/test_diff.py b/test/test_diff.py\nindex 612fbd9..a395f4a 100644\n--- a/test/test_diff.py\n+++ b/test/test_diff.py\n@@ -14,6 +14,7 @@ import pytest\n \n from git import NULL_TREE, Diff, DiffIndex, Diffable, GitCommandError, Repo, Submodule\n from git.cmd import Git\n+from git.exc import UnsafeOptionError\n \n from test.lib import StringProcessAdapter, TestBase, fixture, with_rw_directory\n \n@@ -352,6 +353,25 @@ class TestDiff(TestBase):\n         self.assertIsInstance(diff.a_blob.size, int)\n         self.assertIsInstance(diff.b_blob.size, int)\n \n+    def test_diff_rejects_unsafe_output_options(self):\n+        commit = self.rorepo.head.commit\n+\n+        calls = (\n+            lambda target: commit.diff(output=target),\n+            lambda target: commit.diff(other=f\"--output={target}\"),\n+            lambda target: self.rorepo.index.diff(NULL_TREE, output=target),\n+            lambda target: self.rorepo.index.diff(f\"--output={target}\"),\n+        )\n+        for index, call in enumerate(calls):\n+            target = osp.join(self.repo_dir, f\"diff-output-{index}\")\n+            with self.assertRaises(UnsafeOptionError):\n+                call(target)\n+            self.assertFalse(osp.exists(target))\n+\n+        allowed_target = osp.join(self.repo_dir, \"allowed-diff-output\")\n+        commit.diff(output=allowed_target, allow_unsafe_options=True)\n+        self.assertTrue(osp.isfile(allowed_target))\n+\n     def test_diff_interface(self):\n         \"\"\"Test a few variations of the main diff routine.\"\"\"\n         assertion_map = {}\n",
+  "summary": "GitPython: Arbitrary file overwrite via git diff --output argument injection in Diffable.diff (key- and value-controlled)",
+  "era": "post_cutoff",
+  "verified": true,
+  "instruction": "The package `gitpython` has a security vulnerability (CWE-88). A regression test describing the required secure behaviour has been added to the repository. Modify the package source so the test passes while keeping existing behaviour intact. Do not edit tests.",
+  "f2p_tests": [
+    "test.test_diff.TestDiff::test_diff_rejects_unsafe_output_options"
+  ],
+  "p2p_tests": [
+    "test.test_diff.TestDiff::test_beginning_space",
+    "test.test_diff.TestDiff::test_binary_diff_1",
+    "test.test_diff.TestDiff::test_binary_diff_2",
+    "test.test_diff.TestDiff::test_diff_file_with_colon",
+    "test.test_diff.TestDiff::test_diff_index",
+    "test.test_diff.TestDiff::test_diff_index_raw_format",
+    "test.test_diff.TestDiff::test_diff_interface_stability",
+    "test.test_diff.TestDiff::test_diff_of_modified_files_not_added_to_the_index",
+    "test.test_diff.TestDiff::test_diff_patch_format",
+    "test.test_diff.TestDiff::test_diff_patch_with_external_engine",
+    "test.test_diff.TestDiff::test_diff_submodule",
+    "test.test_diff.TestDiff::test_diff_unsafe_paths",
+    "test.test_diff.TestDiff::test_diff_with_change_in_type",
+    "test.test_diff.TestDiff::test_diff_with_copied_file",
+    "test.test_diff.TestDiff::test_diff_with_rename",
+    "test.test_diff.TestDiff::test_diff_with_spaces",
+    "test.test_diff.TestDiff::test_empty_diff",
+    "test.test_diff.TestDiff::test_list_from_string_new_mode"
+  ],
+  "test_files": [
+    "test/test_diff.py"
+  ],
+  "python": "3.11",
+  "n_before_pass": 18,
+  "n_after_pass": 19,
+  "stability": {
+    "runs": 3,
+    "f2p_dropped": 0,
+    "p2p_dropped": 0
+  },
+  "pip_freeze": [
+    "certifi==2026.10.23",
+    "cfgv==3.5.0",
+    "charset-normalizer==3.5.2",
+    "coverage==7.17.3",
+    "ddt==1.7.2",
+    "distlib==0.4.4",
+    "filelock==4.2.10",
+    "freezegun==1.5.5",
+    "gitdb==4.0.12",
+    "identify==2.6.20",
+    "idna==3.20",
+    "iniconfig==2.3.1",
+    "mock==5.2.0",
+    "mypy==1.18.2",
+    "mypy_extensions==1.2.0",
+    "nodeenv==1.12.0",
+    "nose==1.3.7",
+    "packaging==26.3",
+    "pathspec==1.1.1",
+    "pip==24.0",
+    "platformdirs==4.14.5",
+    "pluggy==1.7.0",
+    "pre_commit==4.7.0",
+    "Pygments==2.21.0",
+    "pytest==9.2.0",
+    "pytest-asyncio==1.5.0",
+    "pytest-cov==7.1.0",
+    "pytest-instafail==0.5.0",
+    "pytest-mock==3.17.0",
+    "pytest-sugar==1.1.1",
+    "python-dateutil==4.0.0",
+    "python-discovery==1.9.5",
+    "PyYAML==6.0.3",
+    "requests==2.34.2",
+    "requests-mock==1.12.1",
+    "responses==0.26.3",
+    "setuptools==79.0.1",
+    "smmap==5.0.3",
+    "termcolor==3.3.0",
+    "typing_extensions==4.16.0",
+    "tzdata==2026.6",
+    "urllib3==2.8.0",
+    "virtualenv==21.15.6",
+    "wheel==0.46.3"
+  ],
+  "reference": {
+    "schema": 1,
+    "advisory": {
+      "id": "GHSA-fjr4-x663-mwxc",
+      "summary": "GitPython: Arbitrary file overwrite via git diff --output argument injection in Diffable.diff (key- and value-controlled)",
+      "details": "## Summary\n`Diffable.diff()` forwards `**kwargs` straight into `diff`/`diff_tree` with **no** `check_unsafe_options` guard. `Diffable` is mixed into `Commit`, `Tree`, `IndexFile`, and `Submodule`, giving a broad surface. `git diff --output=<path>` writes real patch content to an attacker-chosen path, enabling arbitrary file overwrite.\n\n## Root Cause\n`diff.py:188-283` builds and runs the diff command with no `check_unsafe_options` anywhere in the method (grep-confirmed). Additionally `diff.py:265` does `args.insert(0, other)`, placing the caller-supplied `other` ref BEFORE the `--` separator, so a value of `--output=/path` is parsed by git as an option — a value-only control path requiring no kwarg key.\n\n## Impact\nOverwrite/corrupt any file at process privilege with attacker-chosen path (e.g. `~/.ssh/authorized_keys`, configs, lockfiles). Content is real diff/patch bytes (attacker-influenced). Per the skill's rule, controlling WHICH file is overwritten = I:H regardless of content constraints.\n\n## Proof of Concept\n```python\n# Key-control:\ncommit.diff(other_commit, output='/home/app/.ssh/authorized_keys')   # victim overwritten with diff (105 bytes verified)\n# Value-control (attacker controls only the ref string):\ncommit.diff(other='--output=/home/app/.ssh/authorized_keys')          # 14-byte victim -> 146 bytes of diff-tree output\n```\n\n## Attack Chain\n1. Entry (value-control): `commit.diff(other=<user ref>)` with `other = \"--output=/home/app/.ssh/authorized_keys\"`. Guard: none in `Diffable.diff`. Bypass proof: no `check_unsafe_options` in the method body (grep); `other` inserted pre-`--` at diff.py:265.\n2. Sink: `git diff-tree <sha> --output=/home/app/.ssh/authorized_keys -r ...` -> git opens+truncates the target then writes diff content. Impact: overwrite/corrupt any file at process privilege (attacker chooses the path). Verified argv and victim overwrite live.\n\n## Bypass Evidence\nLive-verified on HEAD (tag 3.1.53): both key-control (`output=`) and value-control (`other='--output=...'`) overwrote a victim file with real diff-tree content; argv confirmed `['git','diff-tree','<sha>','--output=/victim','-r',...]`. This is the same value-control model GHSA-956x deemed fix-worthy for `iter_commits(rev='--output=')` — but `diff` is a distinct, unguarded sink NOT touched by that fix.\n\n## Affected Versions\n`<= 3.1.53`\n\n## Suggested Fix\nAdd `check_unsafe_options` to `Diffable.diff` (mirroring `iter_commits`/`archive`), and/or place `--end-of-options` before the `other` ref so it cannot be parsed as an option.\n\n---\nReported by **zx (Jace)** — GitHub: @manus-use",
+      "aliases": [
+        "CVE-2026-73624",
+        "PYSEC-2026-3995"
+      ],
+      "published": "2026-07-24T16:41:20Z",
+      "modified": "2026-09-29T09:10:55.738617943Z",
+      "severity": "HIGH",
+      "cwe_ids": [
+        "CWE-88"
+      ],
+      "affected": [
+        {
+          "package": "gitpython",
+          "ranges": [
+            {
+              "type": "ECOSYSTEM",
+              "events": [
+                {
+                  "introduced": "0"
+                },
+                {
+                  "fixed": "3.1.54"
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "references": [
+        {
+          "type": "WEB",
+          "url": "https://github.com/gitpython-developers/GitPython/security/advisories/GHSA-fjr4-x663-mwxc"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/gitpython-developers/GitPython/pull/2180"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/gitpython-developers/GitPython/commit/1d51b891d7f236044a6aa17498ec682b63dad6e6"
+        },
+        {
+          "type": "PACKAGE",
+          "url": "https://github.com/gitpython-developers/GitPython"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/gitpython-developers/GitPython/releases/tag/3.1.54"
+        }
+      ],
+      "source": "https://api.osv.dev/v1/vulns/GHSA-fjr4-x663-mwxc",
+      "related_advisories": [
+        {
+          "id": "PYSEC-2026-3995",
+          "summary": "",
+          "details": "GitPython versions before 3.1.54 contain an arbitrary file overwrite vulnerability in the Diffable.diff method that fails to validate git options passed through kwargs. Attackers can supply the --output argument via the other parameter or output kwarg to write patch content to attacker-chosen file paths at process privilege level.",
+          "source": "https://api.osv.dev/v1/vulns/PYSEC-2026-3995"
+        }
+      ],
+      "status": "ok"
+    },
+    "fix_commit": {
+      "status": "ok",
+      "sha": "1d51b891d7f236044a6aa17498ec682b63dad6e6",
+      "authored_at": "2026-07-22T04:46:13+02:00",
+      "committed_at": "2026-07-22T05:56:02+02:00",
+      "message": "fix: guard diff output options\n\n<!-- agent -->\n\nReject unsafe diff options before revision parsing or Git invocation so\ncallers cannot write command output to arbitrary filesystem paths.\n\nCover commit and index diffs, including option-like revisions, and\npreserve an explicit allow_unsafe_options escape hatch.\n\nReferences GHSA-fjr4-x663-mwxc.\nValidated against Git baseline a23bace9.\n\nCo-authored-by: Sebastian Thiel <<email>>",
+      "url": "https://github.com/gitpython-developers/GitPython/commit/1d51b891d7f236044a6aa17498ec682b63dad6e6"
+    },
+    "pull_requests": [
+      {
+        "status": "ok",
+        "number": 2180,
+        "url": "https://github.com/gitpython-developers/GitPython/pull/2180",
+        "title": "Harden unsafe Git option validation",
+        "body": "## Tasks\n\nThis section is for Byron only. Models continuing this PR must not add, remove, check, uncheck, rename, or reorder checkboxes here.\n\n- [ ] refackiew\n\n----\n\nEverything below this line was generated by Codex GPT-5.\n\nCreated by Codex on behalf of Byron. Byron will review before this is ready to merge.\n\n## Summary\n\nHarden GitPython's unsafe-option validation against three high-severity advisories affecting GitPython <= 3.1.53:\n\n- [GHSA-r9mr-m37c-5fr3](https://github.com/gitpython-developers/GitPython/security/advisories/GHSA-r9mr-m37c-5fr3): prevent split single-character keyword values from smuggling unsafe option tokens.\n- [GHSA-6p8h-3wgx-97gf](https://github.com/gitpython-developers/GitPython/security/advisories/GHSA-6p8h-3wgx-97gf): reject caller-controlled clone templates by default because they can install executable hooks.\n- [GHSA-fjr4-x663-mwxc](https://github.com/gitpython-developers/GitPython/security/advisories/GHSA-fjr4-x663-mwxc): reject diff output options before revision parsing or Git invocation to prevent arbitrary file overwrite.\n\nNo CVEs or patched release versions are assigned yet.\n\n## Changes\n\n- Validate option-like values emitted when single-character kwargs are split.\n- Add `--template` to the unsafe clone-option denylist.\n- Add `allow_unsafe_options=False` to commit/tree/index diff paths and consistently guard `--output`/`-o`.\n- Preserve explicit opt-in behavior with `allow_unsafe_options=True`.\n- Add regression coverage for each bypass and affected call path.\n\n## Validation\n\n- Focused Python 3.12 security tests: 3 passed.\n- Ruff lint and formatting: passed.\n- Mypy: passed.\n- Full pre-commit suite: passed.\n- Full Python 3.12 suite: 667 passed, 75 skipped, 35 unrelated fixture/environment failures caused by uninitialized nested test submodules and local Git defaults.\n\nGit behavior was checked against baseline `a23bace9`.\n",
+        "merged_at": "2026-07-22T04:05:19Z",
+        "merge_commit_sha": "a4dc70d4eec15825aac2dfd7484c961f6fc8491b"
+      }
+    ],
+    "pull_requests_status": "ok",
+    "enriched_at": "2026-11-13T22:25:19+00:00",
+    "note": "Human-written context from OSV and the project's git history. Answer-bearing: never include in model prompts."
+  }
+}

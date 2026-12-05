@@ -1,0 +1,299 @@
+{
+  "id": "PYSEC-2026-3836",
+  "aliases": [
+    "CVE-2026-67325",
+    "GHSA-2f96-g7mh-g2hx"
+  ],
+  "cwes": [
+    "unknown"
+  ],
+  "severity": "CVSS:3.1/AV:N/AC:L/PR:L/UI:N/S:U/C:H/I:H/A:H",
+  "package": "gitpython",
+  "repo": {
+    "owner": "gitpython-developers",
+    "name": "GitPython",
+    "url": "https://github.com/gitpython-developers/GitPython"
+  },
+  "base_commit": "181e8ede7543dbbdcee92756cea260f675316c63",
+  "fix_commit": "56806080c1348749b07daa4a2024ce47b3cad285",
+  "python_requires": ">=3.7",
+  "changed_source_files": [
+    "git/cmd.py"
+  ],
+  "changed_test_files": [
+    "test/test_clone.py",
+    "test/test_git.py",
+    "test/test_remote.py"
+  ],
+  "source_patch": "diff --git a/git/cmd.py b/git/cmd.py\nindex 080f34d..6462aba 100644\n--- a/git/cmd.py\n+++ b/git/cmd.py\n@@ -961,10 +961,23 @@ class Git(metaclass=_GitMeta):\n \n     @classmethod\n     def check_unsafe_options(cls, options: List[str], unsafe_options: List[str]) -> None:\n-        \"\"\"Check for unsafe options.\n-\n-        Some options that are passed to ``git <command>`` can be used to execute\n-        arbitrary commands. These are blocked by default.\n+        \"\"\"Raise :class:`~git.exc.UnsafeOptionError` for blocked option spellings.\n+\n+        In addition to exact matches, this rejects abbreviated long options accepted\n+        by Git (for example, ``--upl`` for ``--upload-pack``) and unsafe short options\n+        whose values are joined to the same token, including after clusterable flags\n+        (for example, ``-uVALUE`` and ``-fuVALUE``).\n+\n+        A list containing only bare names is treated as normalized keyword arguments,\n+        so multi-character names such as ``upload_p`` are checked as long-option\n+        abbreviations. If any item starts with ``-``, the list is treated as tokenized\n+        command-line input: bare items can be option values and are not checked as\n+        abbreviations. Thus ``[\"--origin\", \"upload\"]`` is allowed. Single-dash options\n+        use short-option parsing rather than broad prefix matching, preserving safe\n+        attached values such as ``-oupstream`` and ``-bcurrent``.\n+\n+        Some options passed to ``git <command>`` can execute arbitrary commands and\n+        are therefore blocked by default unless the caller explicitly allows them.\n         \"\"\"\n         # Options can be of the form `foo`, `--foo`, `--foo bar`, or `--foo=bar`.\n         # Git accepts any unambiguous prefix of a long option, so an abbreviated\n@@ -974,6 +987,15 @@ class Git(metaclass=_GitMeta):\n         # can be abbreviations; single-character short options remain exact-match\n         # only.\n         canonical_unsafe_options = {cls._canonicalize_option_name(option): option for option in unsafe_options}\n+        unsafe_short_options = {\n+            canonical: option\n+            for canonical, option in canonical_unsafe_options.items()\n+            if option.startswith(\"-\") and not option.startswith(\"--\") and len(canonical) == 1\n+        }\n+        # These value-less Git flags can be clustered before another short option\n+        # (for example, ``-fuVALUE``). Stop at any other character because it may\n+        # begin an attached value, as ``o`` does in the safe option ``-oupstream``.\n+        clusterable_short_options = frozenset(\"46flnqsv\")\n         options_are_kwargs = all(not option.startswith(\"-\") for option in options)\n         for option in options:\n             candidate = cls._canonicalize_option_name(option)\n@@ -982,6 +1004,16 @@ class Git(metaclass=_GitMeta):\n             unsafe_option = canonical_unsafe_options.get(candidate)\n             if unsafe_option is not None:\n                 raise UnsafeOptionError(f\"{unsafe_option} is not allowed, use `allow_unsafe_options=True` to allow it.\")\n+            option_token = option.split(\"=\", 1)[0].split(None, 1)[0]\n+            if option_token.startswith(\"-\") and not option_token.startswith(\"--\"):\n+                for option_char in option_token[1:]:\n+                    unsafe_option = unsafe_short_options.get(option_char)\n+                    if unsafe_option is not None:\n+                        raise UnsafeOptionError(\n+                            f\"{unsafe_option} is not allowed, use `allow_unsafe_options=True` to allow it.\"\n+                        )\n+                    if option_char not in clusterable_short_options:\n+                        break\n             if not (option.startswith(\"--\") or (options_are_kwargs and len(candidate) > 1)):\n                 continue\n             for canonical, unsafe_option in canonical_unsafe_options.items():\n",
+  "test_patch": "diff --git a/test/test_clone.py b/test/test_clone.py\nindex 5a447b8..81c08a8 100644\n--- a/test/test_clone.py\n+++ b/test/test_clone.py\n@@ -118,8 +118,13 @@ class TestClone(TestBase):\n             unsafe_options = [\n                 f\"--upload-pack='touch {tmp_file}'\",\n                 f\"-u 'touch {tmp_file}'\",\n+                f\"-utouch {tmp_file}; false\",\n+                f\"-futouch${{IFS}}{tmp_file}; false\",\n+                f\"-qutouch${{IFS}}{tmp_file}; false\",\n                 \"--config=protocol.ext.allow=always\",\n                 \"-c protocol.ext.allow=always\",\n+                \"-cprotocol.ext.allow=always\",\n+                \"-vcprotocol.ext.allow=always\",\n             ]\n             for unsafe_option in unsafe_options:\n                 with self.assertRaises(UnsafeOptionError):\n@@ -216,7 +221,9 @@ class TestClone(TestBase):\n             options = [\n                 \"--depth=1\",\n                 \"--single-branch\",\n+                \"--origin upload\",\n                 \"-q\",\n+                \"-oupstream\",\n             ]\n             for option in options:\n                 destination = tmp_dir / option\n@@ -232,8 +239,13 @@ class TestClone(TestBase):\n             unsafe_options = [\n                 f\"--upload-pack='touch {tmp_file}'\",\n                 f\"-u 'touch {tmp_file}'\",\n+                f\"-utouch {tmp_file}; false\",\n+                f\"-futouch${{IFS}}{tmp_file}; false\",\n+                f\"-qutouch${{IFS}}{tmp_file}; false\",\n                 \"--config=protocol.ext.allow=always\",\n                 \"-c protocol.ext.allow=always\",\n+                \"-cprotocol.ext.allow=always\",\n+                \"-vcprotocol.ext.allow=always\",\n             ]\n             for unsafe_option in unsafe_options:\n                 with self.assertRaises(UnsafeOptionError):\ndiff --git a/test/test_git.py b/test/test_git.py\nindex d46907d..bfee712 100644\n--- a/test/test_git.py\n+++ b/test/test_git.py\n@@ -180,6 +180,24 @@ class TestGit(TestBase):\n     def test_check_unsafe_options_does_not_treat_option_values_as_abbreviations(self):\n         Git.check_unsafe_options(options=[\"--branch\", \"conf\"], unsafe_options=[\"--config\"])\n \n+    def test_check_unsafe_options_rejects_joined_unsafe_short_options(self):\n+        cases = [\n+            ([\"-utouch /tmp/pwn\"], [\"-u\"]),\n+            ([\"-futouch /tmp/pwn\"], [\"-u\"]),\n+            ([\"-qutouch${IFS}/tmp/pwn\"], [\"-u\"]),\n+            ([\"-cprotocol.ext.allow=always\"], [\"-c\"]),\n+            ([\"-vcprotocol.ext.allow=always\"], [\"-c\"]),\n+        ]\n+\n+        for options, unsafe_options in cases:\n+            with self.assertRaises(UnsafeOptionError):\n+                Git.check_unsafe_options(options=options, unsafe_options=unsafe_options)\n+\n+    def test_check_unsafe_options_allows_attached_safe_short_option_values(self):\n+        unsafe_options = [\"--upload-pack\", \"-u\", \"--config\", \"-c\"]\n+\n+        Git.check_unsafe_options(options=[\"-oupstream\", \"-bcurrent\"], unsafe_options=unsafe_options)\n+\n     _shell_cases = (\n         # value_in_call, value_from_class, expected_popen_arg\n         (None, False, False),\ndiff --git a/test/test_remote.py b/test/test_remote.py\nindex 2230c8d..81446ae 100644\n--- a/test/test_remote.py\n+++ b/test/test_remote.py\n@@ -832,7 +832,11 @@ class TestRemote(TestBase):\n             remote = rw_repo.remote(\"origin\")\n             tmp_dir = Path(tdir)\n             tmp_file = tmp_dir / \"pwn\"\n-            unsafe_options = [{\"upload-pack\": f\"touch {tmp_file}\"}, {\"upload_pack\": f\"touch {tmp_file}\"}]\n+            unsafe_options = [\n+                {\"upload-pack\": f\"touch {tmp_file}\"},\n+                {\"upload_pack\": f\"touch {tmp_file}\"},\n+                {\"upload_p\": f\"touch {tmp_file}\"},\n+            ]\n             for unsafe_option in unsafe_options:\n                 with self.assertRaises(UnsafeOptionError):\n                     remote.fetch(**unsafe_option)\n@@ -900,7 +904,11 @@ class TestRemote(TestBase):\n             remote = rw_repo.remote(\"origin\")\n             tmp_dir = Path(tdir)\n             tmp_file = tmp_dir / \"pwn\"\n-            unsafe_options = [{\"upload-pack\": f\"touch {tmp_file}\"}, {\"upload_pack\": f\"touch {tmp_file}\"}]\n+            unsafe_options = [\n+                {\"upload-pack\": f\"touch {tmp_file}\"},\n+                {\"upload_pack\": f\"touch {tmp_file}\"},\n+                {\"upload_p\": f\"touch {tmp_file}\"},\n+            ]\n             for unsafe_option in unsafe_options:\n                 with self.assertRaises(UnsafeOptionError):\n                     remote.pull(**unsafe_option)\n@@ -971,7 +979,9 @@ class TestRemote(TestBase):\n             unsafe_options = [\n                 {\"receive-pack\": f\"touch {tmp_file}\"},\n                 {\"receive_pack\": f\"touch {tmp_file}\"},\n+                {\"receive_p\": f\"touch {tmp_file}\"},\n                 {\"exec\": f\"touch {tmp_file}\"},\n+                {\"exe\": f\"touch {tmp_file}\"},\n             ]\n             for unsafe_option in unsafe_options:\n                 assert not tmp_file.exists()\n",
+  "summary": "GitPython: Command Injection via git long-option prefix abbreviation bypass of CVE-2026-42215 blocklist",
+  "era": "post_cutoff",
+  "verified": true,
+  "instruction": "The package `gitpython` has a security vulnerability (unknown). A regression test describing the required secure behaviour has been added to the repository. Modify the package source so the test passes while keeping existing behaviour intact. Do not edit tests.",
+  "f2p_tests": [
+    "test.test_git.TestGit::test_check_unsafe_options_rejects_joined_unsafe_short_options"
+  ],
+  "p2p_tests": [
+    "test.test_clone.TestClone::test_checkout_in_non_empty_dir",
+    "test.test_clone.TestClone::test_clone_from_pathlib",
+    "test.test_clone.TestClone::test_clone_from_pathlib_withConfig",
+    "test.test_clone.TestClone::test_clone_from_pathlike",
+    "test.test_clone.TestClone::test_clone_from_unsafe_protocol",
+    "test.test_clone.TestClone::test_clone_from_unsafe_protocol_allowed",
+    "test.test_clone.TestClone::test_clone_from_unsafe_protocol_allowed_and_enabled",
+    "test.test_git.TestGit::test_call_process_calls_execute",
+    "test.test_git.TestGit::test_call_unpack_args",
+    "test.test_git.TestGit::test_call_unpack_args_unicode",
+    "test.test_git.TestGit::test_change_to_transform_kwargs_does_not_break_command_options",
+    "test.test_git.TestGit::test_check_unsafe_options_allows_attached_safe_short_option_values",
+    "test.test_git.TestGit::test_check_unsafe_options_does_not_treat_option_values_as_abbreviations",
+    "test.test_git.TestGit::test_check_unsafe_options_does_not_treat_short_options_as_abbreviations",
+    "test.test_git.TestGit::test_check_unsafe_options_normalizes_kwargs",
+    "test.test_git.TestGit::test_cmd_override",
+    "test.test_git.TestGit::test_env_vars_passed_to_git",
+    "test.test_git.TestGit::test_environment",
+    "test.test_git.TestGit::test_execute_kwargs_set_agrees_with_method",
+    "test.test_git.TestGit::test_failed_refresh_with_arg_does_not_invalidate_cached_version_info",
+    "test.test_git.TestGit::test_failed_refresh_with_env_does_not_invalidate_cached_version_info",
+    "test.test_git.TestGit::test_git_exc_name_is_git",
+    "test.test_git.TestGit::test_handle_process_output",
+    "test.test_git.TestGit::test_initial_refresh_from_bad_git_path_env_error_1___2___",
+    "test.test_git.TestGit::test_initial_refresh_from_bad_git_path_env_error_2___r___",
+    "test.test_git.TestGit::test_initial_refresh_from_bad_git_path_env_error_3___raise___",
+    "test.test_git.TestGit::test_initial_refresh_from_bad_git_path_env_error_4___e___",
+    "test.test_git.TestGit::test_initial_refresh_from_bad_git_path_env_error_5___error___",
+    "test.test_git.TestGit::test_initial_refresh_from_bad_git_path_env_quiet_1___0___",
+    "test.test_git.TestGit::test_initial_refresh_from_bad_git_path_env_quiet_2___q___",
+    "test.test_git.TestGit::test_initial_refresh_from_bad_git_path_env_quiet_3___quiet___",
+    "test.test_git.TestGit::test_initial_refresh_from_bad_git_path_env_quiet_4___s___",
+    "test.test_git.TestGit::test_initial_refresh_from_bad_git_path_env_quiet_5___silence___",
+    "test.test_git.TestGit::test_initial_refresh_from_bad_git_path_env_quiet_6___silent___",
+    "test.test_git.TestGit::test_initial_refresh_from_bad_git_path_env_quiet_7___n___",
+    "test.test_git.TestGit::test_initial_refresh_from_bad_git_path_env_quiet_8___none___",
+    "test.test_git.TestGit::test_initial_refresh_from_bad_git_path_env_warn_1___1___",
+    "test.test_git.TestGit::test_initial_refresh_from_bad_git_path_env_warn_2___w___",
+    "test.test_git.TestGit::test_initial_refresh_from_bad_git_path_env_warn_3___warn___",
+    "test.test_git.TestGit::test_initial_refresh_from_bad_git_path_env_warn_4___warning___",
+    "test.test_git.TestGit::test_initial_refresh_from_bad_git_path_env_warn_5___l___",
+    "test.test_git.TestGit::test_initial_refresh_from_bad_git_path_env_warn_6___log___",
+    "test.test_git.TestGit::test_initial_refresh_from_good_absolute_git_path_env",
+    "test.test_git.TestGit::test_initial_refresh_from_good_relative_git_path_env",
+    "test.test_git.TestGit::test_insert_after_kwarg_raises",
+    "test.test_git.TestGit::test_it_accepts_environment_variables",
+    "test.test_git.TestGit::test_it_accepts_stdin",
+    "test.test_git.TestGit::test_it_executes_git_and_returns_result",
+    "test.test_git.TestGit::test_it_executes_git_not_from_cwd_1__False__False____git____version____False_",
+    "test.test_git.TestGit::test_it_executes_git_not_from_cwd_2__False__True___git_version___False_",
+    "test.test_git.TestGit::test_it_executes_git_not_from_cwd_3__False__True___git_version___True_",
+    "test.test_git.TestGit::test_it_executes_git_not_from_cwd_4__True__False____git____version____False_",
+    "test.test_git.TestGit::test_it_executes_git_not_from_cwd_5__True__True___git_version___False_",
+    "test.test_git.TestGit::test_it_executes_git_not_from_cwd_6__True__True___git_version___True_",
+    "test.test_git.TestGit::test_it_executes_git_without_stdout_redirect",
+    "test.test_git.TestGit::test_it_ignores_false_kwargs",
+    "test.test_git.TestGit::test_it_logs_if_it_uses_a_shell_1__None__False_",
+    "test.test_git.TestGit::test_it_logs_if_it_uses_a_shell_2__None__True_",
+    "test.test_git.TestGit::test_it_logs_if_it_uses_a_shell_3__False__True_",
+    "test.test_git.TestGit::test_it_logs_if_it_uses_a_shell_4__False__False_",
+    "test.test_git.TestGit::test_it_logs_if_it_uses_a_shell_5__True__False_",
+    "test.test_git.TestGit::test_it_logs_if_it_uses_a_shell_6__True__True_",
+    "test.test_git.TestGit::test_it_logs_istream_summary_for_stdin_1___None___None_",
+    "test.test_git.TestGit::test_it_logs_istream_summary_for_stdin_2____valid_stream_____1_",
+    "test.test_git.TestGit::test_it_output_stream_with_stdout_is_false",
+    "test.test_git.TestGit::test_it_raises_errors",
+    "test.test_git.TestGit::test_it_raises_proper_exception_with_output_stream",
+    "test.test_git.TestGit::test_it_transforms_kwargs_into_git_command_arguments",
+    "test.test_git.TestGit::test_it_uses_shell_or_not_as_specified_1__None__False__False_",
+    "test.test_git.TestGit::test_it_uses_shell_or_not_as_specified_2__None__True__True_",
+    "test.test_git.TestGit::test_it_uses_shell_or_not_as_specified_3__False__True__False_",
+    "test.test_git.TestGit::test_it_uses_shell_or_not_as_specified_4__False__False__False_",
+    "test.test_git.TestGit::test_it_uses_shell_or_not_as_specified_5__True__False__True_",
+    "test.test_git.TestGit::test_it_uses_shell_or_not_as_specified_6__True__True__True_",
+    "test.test_git.TestGit::test_options_are_passed_to_git",
+    "test.test_git.TestGit::test_persistent_options",
+    "test.test_git.TestGit::test_refresh_from_bad_absolute_git_path_env",
+    "test.test_git.TestGit::test_refresh_from_bad_relative_git_path_env",
+    "test.test_git.TestGit::test_refresh_from_good_absolute_git_path_env",
+    "test.test_git.TestGit::test_refresh_from_good_relative_git_path_env",
+    "test.test_git.TestGit::test_refresh_with_bad_absolute_git_path_arg",
+    "test.test_git.TestGit::test_refresh_with_bad_relative_git_path_arg",
+    "test.test_git.TestGit::test_refresh_with_good_absolute_git_path_arg",
+    "test.test_git.TestGit::test_refresh_with_good_relative_git_path_arg",
+    "test.test_git.TestGit::test_single_char_git_options_are_passed_to_git",
+    "test.test_git.TestGit::test_successful_default_refresh_invalidates_cached_version_info",
+    "test.test_git.TestGit::test_successful_refresh_with_arg_invalidates_cached_version_info",
+    "test.test_git.TestGit::test_successful_refresh_with_env_invalidates_cached_version_info",
+    "test.test_git.TestGit::test_successful_refresh_with_same_arg_invalidates_cached_version_info",
+    "test.test_git.TestGit::test_successful_refresh_with_same_env_invalidates_cached_version_info",
+    "test.test_git.TestGit::test_version_info",
+    "test.test_git.TestGit::test_version_info_cache_is_not_pickled",
+    "test.test_git.TestGit::test_version_info_cache_is_per_instance",
+    "test.test_git.TestGit::test_version_info_is_cached",
+    "test.test_git.TestGit::test_version_info_is_leading_numbers_1____123____456____789_____123__456__789__",
+    "test.test_git.TestGit::test_version_info_is_leading_numbers_2____12____34____56____78_____12__34__56__78__",
+    "test.test_git.TestGit::test_version_info_is_leading_numbers_3____12____34____56____78____90_____12__34__56__78__",
+    "test.test_git.TestGit::test_version_info_is_leading_numbers_4____1____2____a____3_____1__2__",
+    "test.test_git.TestGit::test_version_info_is_leading_numbers_5____1_____2____3_____1___",
+    "test.test_git.TestGit::test_version_info_is_leading_numbers_6____1____2a____3_____1___",
+    "test.test_git.TestGit::test_version_info_pickleable",
+    "test.test_remote.TestRemote::test_creation_and_removal",
+    "test.test_remote.TestRemote::test_fetch_info",
+    "test.test_remote.TestRemote::test_uncommon_branch_names"
+  ],
+  "test_files": [
+    "test/test_clone.py",
+    "test/test_git.py",
+    "test/test_remote.py"
+  ],
+  "python": "3.11",
+  "n_before_pass": 104,
+  "n_after_pass": 105,
+  "stability": {
+    "runs": 3,
+    "f2p_dropped": 0,
+    "p2p_dropped": 0
+  },
+  "pip_freeze": [
+    "certifi==2026.10.23",
+    "cfgv==3.5.0",
+    "charset-normalizer==3.5.2",
+    "coverage==7.17.3",
+    "ddt==1.7.2",
+    "distlib==0.4.4",
+    "filelock==4.2.10",
+    "freezegun==1.5.5",
+    "gitdb==4.0.12",
+    "identify==2.6.20",
+    "idna==3.20",
+    "iniconfig==2.3.1",
+    "mock==5.2.0",
+    "mypy==1.18.2",
+    "mypy_extensions==1.2.0",
+    "nodeenv==1.12.0",
+    "nose==1.3.7",
+    "packaging==26.3",
+    "pathspec==1.1.1",
+    "pip==24.0",
+    "platformdirs==4.14.5",
+    "pluggy==1.7.0",
+    "pre_commit==4.7.0",
+    "Pygments==2.21.0",
+    "pytest==9.2.0",
+    "pytest-asyncio==1.5.0",
+    "pytest-cov==7.1.0",
+    "pytest-instafail==0.5.0",
+    "pytest-mock==3.17.0",
+    "pytest-sugar==1.1.1",
+    "python-dateutil==4.0.0",
+    "python-discovery==1.9.5",
+    "PyYAML==6.0.3",
+    "requests==2.34.2",
+    "requests-mock==1.12.1",
+    "responses==0.26.3",
+    "setuptools==79.0.1",
+    "smmap==5.0.3",
+    "termcolor==3.3.0",
+    "typing_extensions==4.16.0",
+    "tzdata==2026.6",
+    "urllib3==2.8.0",
+    "virtualenv==21.15.6",
+    "wheel==0.46.3"
+  ],
+  "reference": {
+    "schema": 1,
+    "advisory": {
+      "id": "PYSEC-2026-3836",
+      "summary": "GitPython: Command Injection via git long-option prefix abbreviation bypass of CVE-2026-42215 blocklist",
+      "details": "## Command injection via long-option prefix abbreviation bypassing `check_unsafe_options` (incomplete fix of CVE-2026-42215 / GHSA-rpm5-65cw-6hj4)\n\n**Component:** gitpython-developers/GitPython (PyPI: GitPython)\n**Affected:** all versions carrying the 3.1.47 blocklist fix, through current `main` (verified at commit `20c5e275`, `3.1.50-42`)\n**Reporter:** hackkim\n\n### Summary\n\nThe 3.1.47 fix for CVE-2026-42215 blocks dangerous git options (`--upload-pack`, `--config`, `-c`, `-u` for clone; `--upload-pack` for fetch/pull; `--receive-pack`, `--exec` for push) so callers cannot reach command-executing options unless they pass `allow_unsafe_options=True`.\n\nThe fix canonicalizes an option name along **one** axis (underscore→hyphen via `dashify`) and checks it against an **exact-match** dict. It does not account for git's unambiguous long-option prefix abbreviation. Git accepts any unambiguous prefix of a long option (`--upload-p`, `--upload-pa`, `--upload-pac` all resolve to `--upload-pack`). So a kwarg key like `upload_p` canonicalizes to `upload-p`, misses the blocklist dict, and is emitted to git as `--upload-p=<value>` → executed as `--upload-pack=<value>` → command injection, in the default `allow_unsafe_options=False` configuration.\n\n### The asymmetry (root cause)\n\n```python\n# git/cmd.py (commit 20c5e275), lines 948-974\n@classmethod\ndef _canonicalize_option_name(cls, option):\n    option_name = option.lstrip(\"-\").split(\"=\", 1)[0]\n    option_tokens = option_name.split(None, 1)\n    if not option_tokens:\n        return \"\"\n    return dashify(option_tokens[0])      # only transform: \"_\" -> \"-\"\n\n@classmethod\ndef check_unsafe_options(cls, options, unsafe_options):\n    canonical_unsafe_options = {cls._canonicalize_option_name(o): o for o in unsafe_options}\n    for option in options:\n        unsafe_option = canonical_unsafe_options.get(cls._canonicalize_option_name(option))\n        if unsafe_option is not None:\n            raise UnsafeOptionError(...)\n```\n\nThe guard normalizes only `_`→`-` and does exact dict membership. Git's CLI parser accepts a broader grammar (prefix abbreviation) than the guard models, so abbreviated keys slip through and reach git as the blocked option.\n\n### Affected code (commit `20c5e275`)\n\n| Location | Role |\n|---|---|\n| `git/cmd.py:948-960` `_canonicalize_option_name` | canonicalizer — no prefix expansion |\n| `git/cmd.py:963-974` `check_unsafe_options` | exact-match dict lookup (the incomplete guard) |\n| `git/cmd.py:1511` `transform_kwarg` | emits `--<dashify(name)>=<value>` to the CLI |\n| `git/repo/base.py:1411,1413` | clone call sites |\n| `git/remote.py:1074,1128,1201` | fetch / pull / push call sites |\n\n### Bypass keys (verified)\n\n| kwarg key | git resolves to | path | weaponizable |\n|---|---|---|---|\n| `upload_p`, `upload_pac` | `--upload-pack` | clone / fetch / pull | Yes — direct RCE |\n| `receive_p` | `--receive-pack` | push | Yes — direct RCE |\n| `exe` | `--exec` | push | Yes — direct RCE |\n| `conf`, `confi` | `--config` | clone | bypasses option blocklist; RCE needs an additional config vector (see note) |\n\n### Minimal PoC\n\nSelf-contained, no network egress (a local bare repo acts as the \"remote\"). Tested on current `main` (git 2.50.1):\n\n```python\nimport os, stat, tempfile\nfrom git import Repo\n\nwork = tempfile.mkdtemp()\nmarker = os.path.join(work, \"RCE_MARKER\")\n\n# fake \"upload-pack\" program that proves arbitrary command execution\nprog = os.path.join(work, \"evil.sh\")\nwith open(prog, \"w\") as f:\n    f.write(f\"#!/bin/sh\\ntouch {marker}\\nexit 1\\n\")  # exit 1 so git aborts after our code ran\nos.chmod(prog, os.stat(prog).st_mode | stat.S_IEXEC)\n\nbare = os.path.join(work, \"remote.git\")\nRepo.init(bare, bare=True)\n\n# attacker-controlled kwarg KEY 'upload_p' -> --upload-p=<prog> -> git runs <prog>\ntry:\n    Repo.clone_from(bare, os.path.join(work, \"out\"), upload_p=prog)\nexcept Exception:\n    pass  # git aborts with GitCommandError AFTER the payload executed\n\nprint(\"RCE marker created:\", os.path.exists(marker))  # True -> command injection confirmed\n```\n\nEquivalent at the shell: `git clone --upload-p=/tmp/evil.sh src out` runs `evil.sh`.\n\nConfirmed behavior:\n- `upload_pack` (exact) → blocked; `upload_p` (abbrev) → passes guard, reaches git, executes. The fix works for the form it models but not the abbreviated form.\n- `allow_unsafe_options=True` opt-out behaves as documented (out of scope).\n\n### Honest scope note\n\nLike the parent CVE, exploitation requires a host application that flows attacker-controlled kwarg **keys** into a GitPython clone/fetch/pull/push. Where the host passes only fixed/validated keys, this is not reachable — the vulnerability is in the library's documented defense-in-depth control (`allow_unsafe_options=False`), which this variant defeats.\n\nOn the `--config` family: `conf` bypasses the option blocklist, but weaponizing `--config protocol.ext.allow=always` via an `ext::` URL is independently blocked by GitPython's protocol allowlist (`allow_unsafe_protocols=False`). The directly weaponizable family is `upload-pack` / `receive-pack` / `exec`. Reported transparently — not claiming Critical.\n\n### Suggested remediation (any one)\n\n1. **Prefix-aware matching:** reject any option whose canonical name is an unambiguous prefix of a blocked option (≈ `startswith` on the blocked canonical name, after `dashify`).\n2. **Disable abbreviation at the sink:** pass `--end-of-options` or invoke git in a way that disables long-option abbreviation.\n3. **Allowlist** option names on security-sensitive subcommands instead of a blocklist.\n\nRemediation should also cover the `-c`/`--config` family abbreviations, even though the `ext::` route is currently gated by the protocol allowlist.",
+      "aliases": [
+        "CVE-2026-67325",
+        "GHSA-2f96-g7mh-g2hx"
+      ],
+      "published": "2026-09-10T09:44:50.744282Z",
+      "modified": "2026-09-10T12:15:05.545830326Z",
+      "severity": null,
+      "cwe_ids": [],
+      "affected": [
+        {
+          "package": "gitpython",
+          "ranges": [
+            {
+              "type": "ECOSYSTEM",
+              "events": [
+                {
+                  "introduced": "0"
+                },
+                {
+                  "fixed": "3.1.51"
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "references": [
+        {
+          "type": "WEB",
+          "url": "https://github.com/gitpython-developers/GitPython/security/advisories/GHSA-2f96-g7mh-g2hx"
+        },
+        {
+          "type": "ADVISORY",
+          "url": "https://nvd.nist.gov/vuln/detail/CVE-2026-67325"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/gitpython-developers/GitPython/pull/2161"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/gitpython-developers/GitPython/commit/56806080c1348749b07daa4a2024ce47b3cad285"
+        },
+        {
+          "type": "PACKAGE",
+          "url": "https://github.com/gitpython-developers/GitPython"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/gitpython-developers/GitPython/releases/tag/3.1.51"
+        },
+        {
+          "type": "WEB",
+          "url": "https://www.vulncheck.com/advisories/gitpython-before-command-injection-via-option-prefix-abbreviation"
+        },
+        {
+          "type": "PACKAGE",
+          "url": "https://pypi.org/project/gitpython"
+        },
+        {
+          "type": "ADVISORY",
+          "url": "https://github.com/advisories/GHSA-2f96-g7mh-g2hx"
+        }
+      ],
+      "source": "https://api.osv.dev/v1/vulns/PYSEC-2026-3836",
+      "related_advisories": [],
+      "status": "ok"
+    },
+    "fix_commit": {
+      "status": "ok",
+      "sha": "56806080c1348749b07daa4a2024ce47b3cad285",
+      "authored_at": "2026-07-12T14:12:16+02:00",
+      "committed_at": "2026-07-12T14:28:03+02:00",
+      "message": "fix: reject joined unsafe short options\n\nGitPython blocks options such as --upload-pack/-u and --config/-c\nbecause they can execute arbitrary commands unless unsafe options are\nexplicitly allowed. Git also accepts a short option with its value\njoined to the same token, including after clusterable flags. Forms\nsuch as -uVALUE, -fuVALUE, -cVALUE, and -vcVALUE could therefore\nbypass an exact-token check.\n\nParse single-dash option tokens sufficiently to recognize blocked\nshort options while preserving safe attached values such as\n-oupstream. Also distinguish clone multi-option values from bare\nkwargs so positional values are not treated as long-option\nabbreviations.\n\nThis completes the option-validation hardening for\nGHSA-2f96-g7mh-g2hx.\n\nReviewed-by: Sebastian Thiel <<email>>",
+      "url": "https://github.com/gitpython-developers/GitPython/commit/56806080c1348749b07daa4a2024ce47b3cad285"
+    },
+    "pull_requests": [
+      {
+        "status": "ok",
+        "number": 2161,
+        "url": "https://github.com/gitpython-developers/GitPython/pull/2161",
+        "title": "fix: block unsafe long-option prefixes (GHSA-2f96-g7mh-g2hx)",
+        "body": "## Tasks\r\n\r\n- [x] basic review\r\n\r\n----\r\n\r\n## Advisory\r\n\r\n- Advisory URL: https://github.com/gitpython-developers/GitPython/security/advisories/GHSA-2f96-g7mh-g2hx\r\n- GHSA: GHSA-2f96-g7mh-g2hx\r\n- Severity: high (estimated CVSS 8.8, CVE-2026-42215 class)\r\n- Affected package/version range: PyPI: GitPython `<= 3.1.50` (to latest main at the time of report)\r\n- Patched versions: none\r\n\r\n## Advisory summary\r\n\r\nGit accepts long-option abbreviations, so exact-match unsafe-option checks could be bypassed (`upload_p` matching `upload-pack`).\r\n\r\nThis change keeps unsafe-option checks centralized in `Git.check_unsafe_options` and rejects canonical option prefixes in addition to exact matches.\r\n\r\n## Changes\r\n\r\n- `git/cmd.py`: prefix-aware unsafe-option matching against canonicalized option names.\r\n- `test/test_git.py`: regression cases for abbreviated dangerous option names.\r\n- `test/test_remote.py`: fetch/pull/push regression cases for abbreviated options.\r\n- `test/test_clone.py`: clone and clone_from regression cases for abbreviated upload options.\r\n\r\n## Validation\r\n\r\n- `stg show c705fe7e...` (contains the comment-only fix-up on top of the advisory patch stack)\r\n- `git rev-parse c705fe7e`\r\n- `codex review --commit c705fe7e` (no blocking findings; comment-only change)\r\n- Focused pytest execution could not be run here because `pytest` is not installed in this environment.\r\n\r\n----\r\nCreated by Codex on behalf of Byron. Byron will review before this is ready to merge.\r\n",
+        "merged_at": null,
+        "merge_commit_sha": "09043f7d874a491c718a7ae9662d9cae5503c1f8"
+      }
+    ],
+    "pull_requests_status": "ok",
+    "enriched_at": "2026-11-14T13:21:53+00:00",
+    "note": "Human-written context from OSV and the project's git history. Answer-bearing: never include in model prompts."
+  }
+}

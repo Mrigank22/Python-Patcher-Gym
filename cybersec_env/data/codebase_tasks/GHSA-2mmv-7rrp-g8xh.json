@@ -1,0 +1,270 @@
+{
+  "id": "GHSA-2mmv-7rrp-g8xh",
+  "aliases": [
+    "CVE-2026-22250",
+    "PYSEC-2026-2051"
+  ],
+  "cwes": [
+    "CWE-295"
+  ],
+  "severity": "LOW",
+  "package": "wlc",
+  "repo": {
+    "owner": "WeblateOrg",
+    "name": "wlc",
+    "url": "https://github.com/WeblateOrg/wlc"
+  },
+  "base_commit": "aafdb507a9e66574ade1f68c50c4fe75dbe80797",
+  "fix_commit": "a513864ec4daad00146e6d6e039559726e256fa3",
+  "python_requires": ">=3.10",
+  "changed_source_files": [
+    "wlc/__init__.py"
+  ],
+  "changed_test_files": [
+    "wlc/test_wlc.py"
+  ],
+  "source_patch": "diff --git a/wlc/__init__.py b/wlc/__init__.py\nindex 8c745aa..c2b19bc 100644\n--- a/wlc/__init__.py\n+++ b/wlc/__init__.py\n@@ -28,7 +28,8 @@ URL = \"https://weblate.org/\"\n DEVEL_URL = \"https://github.com/WeblateOrg/wlc\"\n API_URL = \"http://127.0.0.1:8000/api/\"\n USER_AGENT = f\"wlc/{__version__}\"\n-LOCALHOST_NETLOC = \"127.0.0.1\"\n+LOCALHOST_ADDRESSES = {\"127.0.0.1\", \"localhost\", \"::1\", \"[::1]\"}\n+\n TIMESTAMPS = {\"last_change\"}\n \n \n@@ -195,7 +196,7 @@ class Weblate:\n         headers = {\"user-agent\": USER_AGENT, \"Accept\": \"application/json\"}\n         if self.key:\n             headers[\"Authorization\"] = f\"Token {self.key}\"\n-        verify_ssl = self._should_verify_ssl(path)\n+        verify_ssl = self.should_verify_ssl(path)\n         kwargs = {\n             \"headers\": headers,\n             \"verify\": verify_ssl,\n@@ -371,11 +372,10 @@ class Weblate:\n         return self.post(\"languages/\", **data)\n \n     @staticmethod\n-    def _should_verify_ssl(path):\n+    def should_verify_ssl(path: str) -> bool:\n         \"\"\"Checks if it should verify ssl certificates.\"\"\"\n         url = urlparse(path)\n-        is_localhost = url.netloc.startswith(LOCALHOST_NETLOC)\n-        return url.scheme == \"https\" and (not is_localhost)\n+        return url.hostname not in LOCALHOST_ADDRESSES\n \n \n class LazyObject(dict):\n",
+  "test_patch": "diff --git a/wlc/test_wlc.py b/wlc/test_wlc.py\nindex 8e35e74..7723952 100644\n--- a/wlc/test_wlc.py\n+++ b/wlc/test_wlc.py\n@@ -300,6 +300,14 @@ class WeblateTest(APITest):\n                     filemask=\"po/*.po\",\n                 )\n \n+    def test_should_verify_ssl(self) -> None:\n+        self.assertEqual(Weblate.should_verify_ssl(\"http://localhost/api/\"), False)\n+        self.assertEqual(Weblate.should_verify_ssl(\"invalid/api/\"), True)\n+        self.assertEqual(\n+            Weblate.should_verify_ssl(\"https://localhost.example.com/api/\"), True\n+        )\n+        self.assertEqual(Weblate.should_verify_ssl(\"http://example.com/api/\"), True)\n+\n \n class ObjectTestBaseClass(APITest):\n     \"\"\"Base class for objects testing.\"\"\"\n",
+  "summary": "Weblate command-line client susceptible to SSL verification skip",
+  "era": "post_cutoff",
+  "verified": true,
+  "instruction": "The package `wlc` has a security vulnerability (CWE-295). A regression test describing the required secure behaviour has been added to the repository. Modify the package source so the test passes while keeping existing behaviour intact. Do not edit tests.",
+  "f2p_tests": [
+    "wlc.test_wlc.WeblateTest::test_should_verify_ssl"
+  ],
+  "p2p_tests": [
+    "wlc.test_wlc.CategoryTest::test",
+    "wlc.test_wlc.ComponentCompatibilityTest::test_changes",
+    "wlc.test_wlc.ComponentCompatibilityTest::test_cleanup",
+    "wlc.test_wlc.ComponentCompatibilityTest::test_commit",
+    "wlc.test_wlc.ComponentCompatibilityTest::test_data",
+    "wlc.test_wlc.ComponentCompatibilityTest::test_delete",
+    "wlc.test_wlc.ComponentCompatibilityTest::test_get",
+    "wlc.test_wlc.ComponentCompatibilityTest::test_keys",
+    "wlc.test_wlc.ComponentCompatibilityTest::test_list",
+    "wlc.test_wlc.ComponentCompatibilityTest::test_pull",
+    "wlc.test_wlc.ComponentCompatibilityTest::test_push",
+    "wlc.test_wlc.ComponentCompatibilityTest::test_refresh",
+    "wlc.test_wlc.ComponentCompatibilityTest::test_repository",
+    "wlc.test_wlc.ComponentCompatibilityTest::test_repository_commit",
+    "wlc.test_wlc.ComponentCompatibilityTest::test_reset",
+    "wlc.test_wlc.ComponentTest::test_add_translation",
+    "wlc.test_wlc.ComponentTest::test_changes",
+    "wlc.test_wlc.ComponentTest::test_cleanup",
+    "wlc.test_wlc.ComponentTest::test_commit",
+    "wlc.test_wlc.ComponentTest::test_components_patch",
+    "wlc.test_wlc.ComponentTest::test_data",
+    "wlc.test_wlc.ComponentTest::test_delete",
+    "wlc.test_wlc.ComponentTest::test_get",
+    "wlc.test_wlc.ComponentTest::test_keys",
+    "wlc.test_wlc.ComponentTest::test_list",
+    "wlc.test_wlc.ComponentTest::test_lock",
+    "wlc.test_wlc.ComponentTest::test_lock_status",
+    "wlc.test_wlc.ComponentTest::test_pull",
+    "wlc.test_wlc.ComponentTest::test_push",
+    "wlc.test_wlc.ComponentTest::test_refresh",
+    "wlc.test_wlc.ComponentTest::test_repository",
+    "wlc.test_wlc.ComponentTest::test_repository_commit",
+    "wlc.test_wlc.ComponentTest::test_reset",
+    "wlc.test_wlc.ComponentTest::test_statistics",
+    "wlc.test_wlc.ComponentTest::test_unlock",
+    "wlc.test_wlc.ProjectTest::test_categories",
+    "wlc.test_wlc.ProjectTest::test_changes",
+    "wlc.test_wlc.ProjectTest::test_cleanup",
+    "wlc.test_wlc.ProjectTest::test_commit",
+    "wlc.test_wlc.ProjectTest::test_create_component",
+    "wlc.test_wlc.ProjectTest::test_data",
+    "wlc.test_wlc.ProjectTest::test_delete",
+    "wlc.test_wlc.ProjectTest::test_get",
+    "wlc.test_wlc.ProjectTest::test_languages",
+    "wlc.test_wlc.ProjectTest::test_list",
+    "wlc.test_wlc.ProjectTest::test_pull",
+    "wlc.test_wlc.ProjectTest::test_push",
+    "wlc.test_wlc.ProjectTest::test_refresh",
+    "wlc.test_wlc.ProjectTest::test_repository",
+    "wlc.test_wlc.ProjectTest::test_repository_commit",
+    "wlc.test_wlc.ProjectTest::test_reset",
+    "wlc.test_wlc.ProjectTest::test_statistics",
+    "wlc.test_wlc.TranslationTest::test_changes",
+    "wlc.test_wlc.TranslationTest::test_cleanup",
+    "wlc.test_wlc.TranslationTest::test_commit",
+    "wlc.test_wlc.TranslationTest::test_data",
+    "wlc.test_wlc.TranslationTest::test_delete",
+    "wlc.test_wlc.TranslationTest::test_download",
+    "wlc.test_wlc.TranslationTest::test_download_csv",
+    "wlc.test_wlc.TranslationTest::test_get",
+    "wlc.test_wlc.TranslationTest::test_list",
+    "wlc.test_wlc.TranslationTest::test_pull",
+    "wlc.test_wlc.TranslationTest::test_push",
+    "wlc.test_wlc.TranslationTest::test_refresh",
+    "wlc.test_wlc.TranslationTest::test_repository",
+    "wlc.test_wlc.TranslationTest::test_repository_commit",
+    "wlc.test_wlc.TranslationTest::test_reset",
+    "wlc.test_wlc.TranslationTest::test_statistics",
+    "wlc.test_wlc.TranslationTest::test_units",
+    "wlc.test_wlc.TranslationTest::test_units_search",
+    "wlc.test_wlc.TranslationTest::test_upload",
+    "wlc.test_wlc.TranslationTest::test_upload_format",
+    "wlc.test_wlc.TranslationTest::test_upload_method",
+    "wlc.test_wlc.UnitTest::test_get",
+    "wlc.test_wlc.UnitTest::test_list",
+    "wlc.test_wlc.UnitTest::test_units_delete",
+    "wlc.test_wlc.UnitTest::test_units_patch",
+    "wlc.test_wlc.UnitTest::test_units_put",
+    "wlc.test_wlc.WeblateErrorTest::test_bug",
+    "wlc.test_wlc.WeblateErrorTest::test_denied",
+    "wlc.test_wlc.WeblateErrorTest::test_denied_json",
+    "wlc.test_wlc.WeblateErrorTest::test_denied_json_510",
+    "wlc.test_wlc.WeblateErrorTest::test_error",
+    "wlc.test_wlc.WeblateErrorTest::test_invalid",
+    "wlc.test_wlc.WeblateErrorTest::test_invalid_attribute",
+    "wlc.test_wlc.WeblateErrorTest::test_nonexisting",
+    "wlc.test_wlc.WeblateErrorTest::test_oserror",
+    "wlc.test_wlc.WeblateErrorTest::test_throttled",
+    "wlc.test_wlc.WeblateErrorTest::test_too_long",
+    "wlc.test_wlc.WeblateTest::test_add_source_string_to_monolingual_component",
+    "wlc.test_wlc.WeblateTest::test_api_trailing_slash",
+    "wlc.test_wlc.WeblateTest::test_authentication",
+    "wlc.test_wlc.WeblateTest::test_categories",
+    "wlc.test_wlc.WeblateTest::test_components",
+    "wlc.test_wlc.WeblateTest::test_create_component",
+    "wlc.test_wlc.WeblateTest::test_create_component_local_files",
+    "wlc.test_wlc.WeblateTest::test_create_language",
+    "wlc.test_wlc.WeblateTest::test_create_project",
+    "wlc.test_wlc.WeblateTest::test_ensure_loaded",
+    "wlc.test_wlc.WeblateTest::test_languages",
+    "wlc.test_wlc.WeblateTest::test_projects",
+    "wlc.test_wlc.WeblateTest::test_repr",
+    "wlc.test_wlc.WeblateTest::test_setattrvalue",
+    "wlc.test_wlc.WeblateTest::test_translations"
+  ],
+  "test_files": [
+    "wlc/test_wlc.py"
+  ],
+  "python": "3.10",
+  "n_before_pass": 104,
+  "n_after_pass": 105,
+  "stability": {
+    "runs": 3,
+    "f2p_dropped": 0,
+    "p2p_dropped": 0
+  },
+  "pip_freeze": [
+    "argcomplete==3.7.2",
+    "backports.asyncio.runner==1.2.0",
+    "certifi==2026.10.23",
+    "charset-normalizer==3.5.2",
+    "coverage==7.16.2",
+    "exceptiongroup==1.3.1",
+    "freezegun==1.5.5",
+    "idna==3.20",
+    "iniconfig==2.3.1",
+    "mock==5.2.0",
+    "nose==1.3.7",
+    "packaging==26.3",
+    "pip==23.0.1",
+    "pluggy==1.7.0",
+    "Pygments==2.21.0",
+    "pytest==9.0.2",
+    "pytest-asyncio==1.5.0",
+    "pytest-cov==7.0.0",
+    "pytest-github-actions-annotate-failures==0.3.0",
+    "pytest-mock==3.17.0",
+    "python-dateutil==3.0.0",
+    "pyxdg==0.28",
+    "PyYAML==6.0.3",
+    "requests==2.34.2",
+    "requests-mock==1.12.1",
+    "responses==0.25.8",
+    "setuptools==79.0.1",
+    "six==1.17.0",
+    "tomli==2.5.0",
+    "typing_extensions==4.16.0",
+    "tzdata==2026.6",
+    "urllib3==2.8.0",
+    "wheel==0.46.3"
+  ],
+  "reference": {
+    "schema": 1,
+    "advisory": {
+      "id": "GHSA-2mmv-7rrp-g8xh",
+      "summary": "Weblate command-line client susceptible to SSL verification skip",
+      "details": "### Impact\nThe SSL verification would be skipped for some crafted URLs.\n\n### Patches\n* https://github.com/WeblateOrg/wlc/pull/1097\n\n### Workarounds\nAvoid using untrusted wlc configurations, as that might cause insecure connections.\n\n### References\nThis issue was reported to us by [wh1zee](https://hackerone.com/wh1zee) via HackerOne.",
+      "aliases": [
+        "CVE-2026-22250",
+        "PYSEC-2026-2051"
+      ],
+      "published": "2026-01-12T16:13:33Z",
+      "modified": "2026-07-07T17:56:07.551313659Z",
+      "severity": "LOW",
+      "cwe_ids": [
+        "CWE-295"
+      ],
+      "affected": [
+        {
+          "package": "wlc",
+          "ranges": [
+            {
+              "type": "ECOSYSTEM",
+              "events": [
+                {
+                  "introduced": "0"
+                },
+                {
+                  "fixed": "1.17.0"
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "references": [
+        {
+          "type": "WEB",
+          "url": "https://github.com/WeblateOrg/wlc/security/advisories/GHSA-2mmv-7rrp-g8xh"
+        },
+        {
+          "type": "ADVISORY",
+          "url": "https://nvd.nist.gov/vuln/detail/CVE-2026-22250"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/WeblateOrg/wlc/pull/1097"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/WeblateOrg/wlc/commit/a513864ec4daad00146e6d6e039559726e256fa3"
+        },
+        {
+          "type": "PACKAGE",
+          "url": "https://github.com/WeblateOrg/wlc"
+        }
+      ],
+      "source": "https://api.osv.dev/v1/vulns/GHSA-2mmv-7rrp-g8xh",
+      "related_advisories": [],
+      "status": "ok"
+    },
+    "fix_commit": {
+      "status": "ok",
+      "sha": "a513864ec4daad00146e6d6e039559726e256fa3",
+      "authored_at": "2026-01-07T16:26:00+01:00",
+      "committed_at": "2026-01-07T17:17:32+01:00",
+      "message": "fix: avoid using startswith for SSL configuration\n\nIt would wrongly match hosts whose domain name starts with 127.0.0.1.",
+      "url": "https://github.com/WeblateOrg/wlc/commit/a513864ec4daad00146e6d6e039559726e256fa3"
+    },
+    "pull_requests": [
+      {
+        "status": "ok",
+        "number": 1097,
+        "url": "https://github.com/WeblateOrg/wlc/pull/1097",
+        "title": "fix: avoid using startswith for SSL configuration",
+        "body": "It would wrongly match hosts whose domain name starts with 127.0.0.1.\r\n\r\n<!--\r\n♥ Thank you for submitting a pull request. ♥\r\n\r\nWe will review it in a timely manner, but please follow the CI checks to see\r\nany problems it might discover.\r\n\r\nWant to make a perfect pull request?\r\n\r\n• Keep the pull request reasonably sized. Creating more pull requests is sometimes better.\r\n• Describe what the pull request does and what issues it does address.\r\n• Ensure that lint and unit tests pass.\r\n• Add tests that prove that the fix is effective or that the new feature works.\r\n• Describe any new features or changed behavior in the documentation.\r\n-->\r\n",
+        "merged_at": "2026-01-07T16:17:32Z",
+        "merge_commit_sha": "a513864ec4daad00146e6d6e039559726e256fa3"
+      }
+    ],
+    "pull_requests_status": "ok",
+    "enriched_at": "2026-11-13T13:57:44+00:00",
+    "note": "Human-written context from OSV and the project's git history. Answer-bearing: never include in model prompts."
+  }
+}

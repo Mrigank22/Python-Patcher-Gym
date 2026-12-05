@@ -1,0 +1,282 @@
+{
+  "id": "GHSA-4f3f-g24h-fr8m",
+  "aliases": [
+    "CVE-2026-1462",
+    "PYSEC-2026-2547"
+  ],
+  "cwes": [
+    "CWE-502"
+  ],
+  "severity": "HIGH",
+  "package": "keras",
+  "repo": {
+    "owner": "keras-team",
+    "name": "keras",
+    "url": "https://github.com/keras-team/keras"
+  },
+  "base_commit": "38687a6a7364894cd096afe6c76198ccae4af99d",
+  "fix_commit": "b6773d3decaef1b05d8e794458e148cb362f163f",
+  "python_requires": ">=3.11",
+  "changed_source_files": [
+    "keras/src/export/tfsm_layer.py"
+  ],
+  "changed_test_files": [
+    "keras/src/export/tfsm_layer_test.py"
+  ],
+  "source_patch": "diff --git a/keras/src/export/tfsm_layer.py b/keras/src/export/tfsm_layer.py\nindex 71e97c3..4a91bda 100644\n--- a/keras/src/export/tfsm_layer.py\n+++ b/keras/src/export/tfsm_layer.py\n@@ -2,6 +2,7 @@ from keras.src import backend\n from keras.src import layers\n from keras.src.api_export import keras_export\n from keras.src.export.saved_model import _list_variables_used_by_fns\n+from keras.src.saving import serialization_lib\n from keras.src.utils.module_utils import tensorflow as tf\n \n \n@@ -146,3 +147,36 @@ class TFSMLayer(layers.Layer):\n             \"call_training_endpoint\": self.call_training_endpoint,\n         }\n         return {**base_config, **config}\n+\n+    @classmethod\n+    def from_config(cls, config, custom_objects=None, safe_mode=None):\n+        \"\"\"Creates a TFSMLayer from its config.\n+        Args:\n+            config: A Python dictionary, typically the output of `get_config`.\n+            custom_objects: Optional dictionary mapping names to custom objects.\n+            safe_mode: Boolean, whether to disallow loading TFSMLayer.\n+                When `safe_mode=True`, loading is disallowed because TFSMLayer\n+                loads external SavedModels that may contain attacker-controlled\n+                executable graph code. Defaults to `True`.\n+        Returns:\n+            A TFSMLayer instance.\n+        \"\"\"\n+        # Follow the same pattern as Lambda layer for safe_mode handling\n+        effective_safe_mode = (\n+            safe_mode\n+            if safe_mode is not None\n+            else serialization_lib.in_safe_mode()\n+        )\n+\n+        if effective_safe_mode is not False:\n+            raise ValueError(\n+                \"Requested the deserialization of a `TFSMLayer`, which \"\n+                \"loads an external SavedModel. This carries a potential risk \"\n+                \"of arbitrary code execution and thus it is disallowed by \"\n+                \"default. If you trust the source of the artifact, you can \"\n+                \"override this error by passing `safe_mode=False` to the \"\n+                \"loading function, or calling \"\n+                \"`keras.config.enable_unsafe_deserialization().\"\n+            )\n+\n+        return cls(**config)\n",
+  "test_patch": "diff --git a/keras/src/export/tfsm_layer_test.py b/keras/src/export/tfsm_layer_test.py\nindex 887ed10..5bf0819 100644\n--- a/keras/src/export/tfsm_layer_test.py\n+++ b/keras/src/export/tfsm_layer_test.py\n@@ -114,7 +114,9 @@ class TestTFSMLayer(testing.TestCase):\n \n         # Test reinstantiation from config\n         config = reloaded_layer.get_config()\n-        rereloaded_layer = tfsm_layer.TFSMLayer.from_config(config)\n+        rereloaded_layer = tfsm_layer.TFSMLayer.from_config(\n+            config, safe_mode=False\n+        )\n         self.assertAllClose(rereloaded_layer(ref_input), ref_output, atol=1e-7)\n \n         # Test whole model saving with reloaded layer inside\n@@ -122,11 +124,38 @@ class TestTFSMLayer(testing.TestCase):\n         temp_model_filepath = os.path.join(self.get_temp_dir(), \"m.keras\")\n         model.save(temp_model_filepath, save_format=\"keras_v3\")\n         reloaded_model = saving_lib.load_model(\n-            temp_model_filepath,\n-            custom_objects={\"TFSMLayer\": tfsm_layer.TFSMLayer},\n+            temp_model_filepath, safe_mode=False\n         )\n         self.assertAllClose(reloaded_model(ref_input), ref_output, atol=1e-7)\n \n+    def test_safe_mode_blocks_model_loading(self):\n+        temp_filepath = os.path.join(self.get_temp_dir(), \"exported_model\")\n+\n+        # Create and export a model\n+        model = get_model()\n+        model(tf.random.normal((1, 10)))\n+        saved_model.export_saved_model(model, temp_filepath)\n+\n+        # Wrap SavedModel in TFSMLayer and save as .keras\n+        reloaded_layer = tfsm_layer.TFSMLayer(temp_filepath)\n+        wrapper_model = models.Sequential([reloaded_layer])\n+\n+        model_path = os.path.join(self.get_temp_dir(), \"tfsm_model.keras\")\n+        wrapper_model.save(model_path)\n+\n+        # Default safe_mode=True should block loading\n+        with self.assertRaisesRegex(\n+            ValueError,\n+            \"arbitrary code execution\",\n+        ):\n+            saving_lib.load_model(model_path)\n+\n+        # Explicit opt-out should allow loading\n+        loaded_model = saving_lib.load_model(model_path, safe_mode=False)\n+\n+        x = tf.random.normal((2, 10))\n+        self.assertAllClose(loaded_model(x), wrapper_model(x))\n+\n     def test_errors(self):\n         # Test missing call endpoint\n         temp_filepath = os.path.join(self.get_temp_dir(), \"exported_model\")\n",
+  "summary": "Keras has an untrusted deserialization vulnerability",
+  "era": "post_cutoff",
+  "verified": true,
+  "instruction": "The package `keras` has a security vulnerability (CWE-502). A regression test describing the required secure behaviour has been added to the repository. Modify the package source so the test passes while keeping existing behaviour intact. Do not edit tests.",
+  "f2p_tests": [
+    "keras.src.export.tfsm_layer_test.TestTFSMLayer::test_safe_mode_blocks_model_loading",
+    "keras.src.export.tfsm_layer_test.TestTFSMLayer::test_serialization"
+  ],
+  "p2p_tests": [
+    "keras.src.export.tfsm_layer_test.TestTFSMLayer::test_call_training",
+    "keras.src.export.tfsm_layer_test.TestTFSMLayer::test_errors",
+    "keras.src.export.tfsm_layer_test.TestTFSMLayer::test_reloading_default_saved_model",
+    "keras.src.export.tfsm_layer_test.TestTFSMLayer::test_reloading_export_archive"
+  ],
+  "test_files": [
+    "keras/src/export/tfsm_layer_test.py"
+  ],
+  "python": "3.11",
+  "n_before_pass": 4,
+  "n_after_pass": 6,
+  "stability": {
+    "runs": 3,
+    "f2p_dropped": 0,
+    "p2p_dropped": 0
+  },
+  "pip_freeze": [
+    "absl-py==2.5.1",
+    "ai-edge-litert==1.3.0",
+    "aiofiles==25.1.0",
+    "aiohappyeyeballs==2.7.1",
+    "aiohttp==3.14.5",
+    "aiosignal==1.4.0",
+    "array_record==0.8.6",
+    "astunparse==1.6.3",
+    "attrs==26.1.0",
+    "backports.strenum==1.2.8",
+    "build==1.6.1",
+    "certifi==2026.10.23",
+    "cffi==2.1.1",
+    "cfgv==3.5.0",
+    "charset-normalizer==3.5.2",
+    "cheroot==11.1.2",
+    "cloudpickle==3.1.2",
+    "coverage==7.17.3",
+    "cryptography==50.0.2",
+    "decorator==5.3.1",
+    "distlib==0.4.4",
+    "dm-tree==0.1.10",
+    "duckdb==2.0.0",
+    "etils==1.15.0",
+    "filelock==4.2.10",
+    "fire==0.7.1",
+    "flatbuffers==25.12.19",
+    "flax==0.12.8",
+    "freezegun==1.5.5",
+    "frozenlist==1.8.0",
+    "fsspec==2026.9.0",
+    "gast==0.7.0",
+    "gcsfs==2026.10.1",
+    "google-api-core==2.44.0",
+    "google-auth==2.62.2",
+    "google-auth-oauthlib==1.5.0",
+    "google-cloud-core==2.8.0",
+    "google-cloud-storage==3.17.1",
+    "google-cloud-storage-control==1.17.0",
+    "google-crc32c==1.9.0",
+    "google-pasta==0.2.0",
+    "google-resumable-media==2.11.0",
+    "googleapis-common-protos==1.76.0",
+    "grain==0.2.19",
+    "grpc-google-iam-v1==0.14.6",
+    "grpcio==1.85.1",
+    "grpcio-status==1.85.1",
+    "gviz-api==1.10.0",
+    "h5py==3.14.0",
+    "humanize==4.17.0",
+    "identify==2.6.20",
+    "idna==3.20",
+    "iniconfig==2.3.1",
+    "jaraco.functools==4.6.0",
+    "jax==0.10.2",
+    "jaxlib==0.10.2",
+    "Jinja2==3.1.6",
+    "joblib==1.6.0",
+    "libclang==18.1.1",
+    "markdown-it-py==4.3.0",
+    "MarkupSafe==3.0.4",
+    "mdurl==0.1.2",
+    "ml_dtypes==0.6.0",
+    "mock==5.2.0",
+    "more-itertools==11.2.1",
+    "mpmath==1.3.0",
+    "msgpack==1.2.4",
+    "multidict==7.2.1",
+    "namex==0.1.0",
+    "narwhals==2.28.0",
+    "networkx==3.6.1",
+    "nodeenv==1.12.0",
+    "nose==1.3.7",
+    "numpy==2.4.6",
+    "oauthlib==4.0.1",
+    "onnx==1.23.2",
+    "onnx-ir==1.1.0",
+    "onnxruntime==1.32.0",
+    "onnxscript==0.7.2",
+    "opentelemetry-api==1.45.2",
+    "openvino==2026.4.1",
+    "openvino-telemetry==2025.2.0",
+    "opt_einsum==3.4.0",
+    "optax==0.2.9",
+    "optree==0.20.0",
+    "orbax-checkpoint==0.12.10",
+    "packaging==26.3",
+    "pandas==3.1.1",
+    "pillow==13.0.0",
+    "pip==24.0",
+    "platformdirs==4.14.5",
+    "pluggy==1.7.0",
+    "portpicker==1.6.0",
+    "pre_commit==4.7.0",
+    "prometheus_client==0.26.0",
+    "propcache==0.5.4",
+    "proto-plus==1.29.0",
+    "protobuf==7.36.2",
+    "psutil==7.2.2",
+    "pyasn1==0.6.5",
+    "pyasn1_modules==0.4.2",
+    "pycparser==3.12",
+    "Pygments==2.21.0",
+    "pyproject_hooks==1.3.3",
+    "pytest==9.2.0",
+    "pytest-asyncio==1.5.0",
+    "pytest-cov==7.1.0",
+    "pytest-mock==3.17.0",
+    "python-dateutil==4.0.0",
+    "python-discovery==1.9.5",
+    "PyYAML==6.0.3",
+    "requests==2.34.2",
+    "requests-mock==1.12.1",
+    "requests-oauthlib==2.0.0",
+    "responses==0.26.3",
+    "rich==15.0.0",
+    "ruff==0.17.5",
+    "scikit-learn==1.9.1",
+    "scipy==1.17.1",
+    "setuptools==79.0.1",
+    "simplejson==4.3.0",
+    "six==1.17.0",
+    "sympy==1.14.0",
+    "tensorboard_plugin_profile==2.24.2",
+    "tensorflow_cpu==2.21.0",
+    "tensorstore==0.1.86",
+    "termcolor==3.3.0",
+    "tf2onnx==1.17.0",
+    "threadpoolctl==3.8.0",
+    "torch==2.15.0+cpu",
+    "torch-xla==2.9.0",
+    "tqdm==4.70.1",
+    "treescope==0.1.11",
+    "typing_extensions==4.16.0",
+    "tzdata==2026.6",
+    "urllib3==2.8.0",
+    "uvloop==0.23.0",
+    "virtualenv==21.15.6",
+    "Werkzeug==3.1.9",
+    "wheel==0.46.3",
+    "wrapt==2.5.2",
+    "xprof==2.24.2",
+    "yarl==1.25.1",
+    "zipp==4.1.2"
+  ],
+  "reference": {
+    "schema": 1,
+    "advisory": {
+      "id": "GHSA-4f3f-g24h-fr8m",
+      "summary": "Keras has an untrusted deserialization vulnerability",
+      "details": "A vulnerability in the `TFSMLayer` class of the `keras` package, version 3.13.0, allows attacker-controlled TensorFlow SavedModels to be loaded during deserialization of `.keras` models, even when `safe_mode=True`. This bypasses the security guarantees of `safe_mode` and enables arbitrary attacker-controlled code execution during model inference under the victim's privileges. The issue arises due to the unconditional loading of external SavedModels, serialization of attacker-controlled file paths, and the lack of validation in the `from_config()` method.",
+      "aliases": [
+        "CVE-2026-1462",
+        "PYSEC-2026-2547"
+      ],
+      "published": "2026-04-13T15:31:42Z",
+      "modified": "2026-09-10T03:51:00.954524193Z",
+      "severity": "HIGH",
+      "cwe_ids": [
+        "CWE-502"
+      ],
+      "affected": [
+        {
+          "package": "keras",
+          "ranges": [
+            {
+              "type": "ECOSYSTEM",
+              "events": [
+                {
+                  "introduced": "0"
+                },
+                {
+                  "fixed": "3.13.2"
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "references": [
+        {
+          "type": "ADVISORY",
+          "url": "https://nvd.nist.gov/vuln/detail/CVE-2026-1462"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/keras-team/keras/pull/22035"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/keras-team/keras/commit/b6773d3decaef1b05d8e794458e148cb362f163f"
+        },
+        {
+          "type": "PACKAGE",
+          "url": "https://github.com/keras-team/keras"
+        },
+        {
+          "type": "WEB",
+          "url": "https://huntr.com/bounties/7e78d6f1-6977-4300-b595-e81bdbda331c"
+        }
+      ],
+      "source": "https://api.osv.dev/v1/vulns/GHSA-4f3f-g24h-fr8m",
+      "related_advisories": [],
+      "status": "ok"
+    },
+    "fix_commit": {
+      "status": "ok",
+      "sha": "b6773d3decaef1b05d8e794458e148cb362f163f",
+      "authored_at": "2026-01-30T04:37:28+05:30",
+      "committed_at": "2026-01-29T15:07:28-08:00",
+      "message": "Disallow TFSMLayer deserialization in safe_mode to prevent external SavedModel execution (#22035)\n\n* Implement safe mode checks in TFSMLayer\n\nAdded safe mode checks for loading TFSMLayer from external SavedModels.\n\n* Update keras/src/export/tfsm_layer.py\n\nCo-authored-by: gemini-code-assist[bot] <176961590+gemini-code-assist[bot]@users.noreply.github.com>\n\n* Align logic with __init__ method for robust checks\n\nCo-authored-by: gemini-code-assist[bot] <176961590+gemini-code-assist[bot]@users.noreply.github.com>\n\n* Fix indentation and formatting in tfsm_layer.py\n\n* Add setup method to enable unsafe deserialization\n\nEnable unsafe deserialization for TFSM Layer tests.\n\n* Update TFSMLayer initialization in tests\n\n* Fix import for TFSMLayer in tfsm_layer_test.py\n\n* Remove safe_mode check from TFSMLayer.__init__()\n\nThe safe_mode check should only be in from_config(), not __init__().\n\nDirect instantiation (TFSMLayer(filepath=...)) is a legitimate use case\nwhere the user explicitly creates the layer. The security concern is\nonly during deserialization of untrusted .keras files, which goes\nthrough from_config().\n\nThis allows attackers to create malicious .keras files while still\nblocking victims from loading them with safe_mode=True.\n\n* Implement tests for TFSMLayer safe mode functionality\n\nAdd comprehensive tests for TFSMLayer safe_mode behavior:\n- test_safe_mode_direct_instantiation_allowed: Verifies direct\n  TFSMLayer instantiation works as expected\n- test_safe_mode_from_config_blocked: Verifies from_config() raises\n  ValueError when safe_mode=True\n- test_safe_mode_from_config_allowed_when_disabled: Verifies\n  from_config() works with safe_mode=False\n- test_safe_mode_model_loading_blocked: Tests the full attack scenario\n  where loading a .keras file with safe_mode=True is blocked\n\n* Clarify test docstrings in tfsm_layer_test.py\n\nUpdated test docstrings for clarity on instantiation and loading behavior.\n\n* Invoke model with random input in tfsm_layer tests\n\nAdded model invocation with random input to tests for TFSMLayer.\n\n* Set safe_mode default to True in from_config method\n\n* Update tfsm_layer_test.py\n\n* Update tfsm_layer_test.py\n\n* Update tfsm_layer_test.py to original\n\n* New test case tfsm_layer_test.py\n\n* Update Comments tfsm_layer.py\n\n* Update tfsm_layer_test.py\n\n* Update tfsm_layer.py\n\n* Update tfsm_layer.py to remove ruff errors\n\n* Update tfsm_layer.py\n\n* Update tfsm_layer_test.py\n\n* Update tfsm_layer.py\n\n* Update tfsm_layer.py\n\n* Update tfsm_layer_test.py\n\n* Update tfsm_layer.py format fix\n\nChanges in format\n\n* Update tfsm_layer.py\n\n* Update tfsm_layer_test.py\n\n* Update tfsm_layer.py\n\n* Update tfsm_layer_test.py\n\n* Fixes unnecessary changes tfsm_layer.py\n\n* Added new test case tfsm_layer_test.py\n\n* Set `safe_mode=None` in `from_config`, which fixes the unit tests.\n\nAlso re-added empty lines.\n\n* Remove unneeded `custom_objects` in unit tests.\n\n---------\n\nCo-authored-by: gemini-code-assist[bot] <176961590+gemini-code-assist[bot]@users.noreply.github.com>\nCo-authored-by: Fabien Hertschuh <<email>>",
+      "url": "https://github.com/keras-team/keras/commit/b6773d3decaef1b05d8e794458e148cb362f163f"
+    },
+    "pull_requests": [
+      {
+        "status": "ok",
+        "number": 22035,
+        "url": "https://github.com/keras-team/keras/pull/22035",
+        "title": "Disallow TFSMLayer deserialization in safe_mode to prevent external SavedModel execution",
+        "body": "TFSMLayer currently loads external TensorFlow SavedModels during deserialization\r\nwithout respecting Keras `safe_mode`. Although TensorFlow does not execute\r\nSavedModel functions at load time, the attacker-controlled graph is registered\r\nduring deserialization and executed during normal model invocation, violating\r\nthe security guarantees of `safe_mode=True`.\r\n\r\nThis change disallows instantiation of `TFSMLayer` when `safe_mode` is enabled,\r\nboth during direct construction and during deserialization via `from_config()`.\r\nThis matches the existing security model used by other potentially unsafe Keras\r\ncomponents (e.g. Lambda layers) and prevents loading of untrusted executable\r\ngraph artifacts without explicit user opt-in.\r\n\r\nSpecifically:\r\n- Add a `safe_mode` check in `TFSMLayer.__init__` to prevent loading external\r\n  SavedModels when unsafe deserialization is not explicitly enabled.\r\n- Override `from_config()` to block deserialization of `TFSMLayer` when\r\n  `safe_mode=True`, preventing config-based gadget abuse.\r\n- Provide clear error messages guiding users to explicitly opt out via\r\n  `safe_mode=False` or `keras.config.enable_unsafe_deserialization()` when the\r\n  source is trusted.\r\n\r\nThis change preserves backward compatibility for trusted workflows while\r\nclosing a safe_mode bypass that could otherwise lead to attacker-controlled\r\ngraph execution during inference.\r\n\r\nSecurity report:\r\nhttps://huntr.com/bounties/7e78d6f1-6977-4300-b595-e81bdbda331c",
+        "merged_at": "2026-01-29T23:07:29Z",
+        "merge_commit_sha": "b6773d3decaef1b05d8e794458e148cb362f163f"
+      }
+    ],
+    "pull_requests_status": "ok",
+    "enriched_at": "2026-11-13T20:11:05+00:00",
+    "note": "Human-written context from OSV and the project's git history. Answer-bearing: never include in model prompts."
+  }
+}

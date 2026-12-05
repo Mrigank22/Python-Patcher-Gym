@@ -1,0 +1,197 @@
+{
+  "id": "GHSA-q5qq-mvfm-j35x",
+  "aliases": [
+    "CVE-2026-22609",
+    "PYSEC-2026-1372"
+  ],
+  "cwes": [
+    "CWE-184",
+    "CWE-502"
+  ],
+  "severity": "HIGH",
+  "package": "fickling",
+  "repo": {
+    "owner": "trailofbits",
+    "name": "fickling",
+    "url": "https://github.com/trailofbits/fickling"
+  },
+  "base_commit": "eb299b453342f1931c787bcb3bc33f3a03a173f9",
+  "fix_commit": "29d5545e74b07766892c1f0461b801afccee4f91",
+  "python_requires": ">=3.9",
+  "changed_source_files": [
+    "fickling/fickle.py"
+  ],
+  "changed_test_files": [
+    "test/test_bypasses.py"
+  ],
+  "source_patch": "diff --git a/fickling/fickle.py b/fickling/fickle.py\nindex c0269c8..d87c380 100644\n--- a/fickling/fickle.py\n+++ b/fickling/fickle.py\n@@ -882,6 +882,9 @@ on the Pickled object instead\"\"\"\n                 \"cProfile\",\n                 \"ctypes\",\n                 \"pydoc\",\n+                \"importlib\",\n+                \"code\",\n+                \"multiprocessing\",\n             ):\n                 yield node\n             elif \"eval\" in (n.name for n in node.names):\n",
+  "test_patch": "diff --git a/test/test_bypasses.py b/test/test_bypasses.py\nindex 8d3d6a5..614bd2a 100644\n--- a/test/test_bypasses.py\n+++ b/test/test_bypasses.py\n@@ -222,3 +222,129 @@ class TestBypasses(TestCase):\n             res.detailed_results()[\"AnalysisResult\"].get(\"UnsafeImports\"),\n             \"from pydoc import locate\",\n         )\n+\n+    # https://github.com/trailofbits/fickling/security/advisories/GHSA-q5qq-mvfm-j35x\n+    def test_missing_importlib(self):\n+        pickled = Pickled(\n+            [\n+                op.Proto.create(5),\n+                op.ShortBinUnicode(\"builtins\"),\n+                op.Memoize(),\n+                op.ShortBinUnicode(\"getattr\"),\n+                op.Memoize(),\n+                op.StackGlobal(),\n+                op.Memoize(),\n+                op.ShortBinUnicode(\"importlib\"),\n+                op.Memoize(),\n+                op.ShortBinUnicode(\"import_module\"),\n+                op.Memoize(),\n+                op.StackGlobal(),\n+                op.Memoize(),\n+                op.ShortBinUnicode(\"os\"),\n+                op.Memoize(),\n+                op.TupleOne(),\n+                op.Memoize(),\n+                op.Reduce(),\n+                op.Memoize(),\n+                op.ShortBinUnicode(\"system\"),\n+                op.Memoize(),\n+                op.TupleTwo(),\n+                op.Memoize(),\n+                op.Reduce(),\n+                op.Memoize(),\n+                op.ShortBinUnicode(\"id\"),\n+                op.Memoize(),\n+                op.TupleOne(),\n+                op.Memoize(),\n+                op.Reduce(),\n+                op.Memoize(),\n+                op.Stop(),\n+            ]\n+        )\n+        res = check_safety(pickled)\n+        self.assertGreater(res.severity, Severity.LIKELY_SAFE)\n+        self.assertEqual(\n+            res.detailed_results()[\"AnalysisResult\"].get(\"UnsafeImports\"),\n+            \"from importlib import import_module\",\n+        )\n+\n+    # https://github.com/trailofbits/fickling/security/advisories/GHSA-q5qq-mvfm-j35x\n+    def test_missing_code(self):\n+        pickled = Pickled(\n+            [\n+                op.Proto.create(5),\n+                op.ShortBinUnicode(\"builtins\"),\n+                op.Memoize(),\n+                op.ShortBinUnicode(\"getattr\"),\n+                op.Memoize(),\n+                op.StackGlobal(),\n+                op.Memoize(),\n+                op.ShortBinUnicode(\"code\"),\n+                op.Memoize(),\n+                op.ShortBinUnicode(\"InteractiveInterpreter\"),\n+                op.Memoize(),\n+                op.StackGlobal(),\n+                op.Memoize(),\n+                op.EmptyTuple(),\n+                op.Memoize(),\n+                op.Reduce(),\n+                op.Memoize(),\n+                op.ShortBinUnicode(\"runsource\"),\n+                op.Memoize(),\n+                op.TupleTwo(),\n+                op.Memoize(),\n+                op.Reduce(),\n+                op.Memoize(),\n+                op.ShortBinUnicode('import os; os.system(\"id\")'),\n+                op.Memoize(),\n+                op.TupleOne(),\n+                op.Memoize(),\n+                op.Reduce(),\n+                op.Memoize(),\n+                op.Stop(),\n+            ]\n+        )\n+        res = check_safety(pickled)\n+        self.assertGreater(res.severity, Severity.LIKELY_SAFE)\n+        self.assertEqual(\n+            res.detailed_results()[\"AnalysisResult\"].get(\"UnsafeImports\"),\n+            \"from code import InteractiveInterpreter\",\n+        )\n+\n+    # https://github.com/trailofbits/fickling/security/advisories/GHSA-q5qq-mvfm-j35x\n+    def test_missing_multiprocessing(self):\n+        pickled = Pickled(\n+            [\n+                op.Proto.create(5),\n+                op.Frame(74),\n+                op.ShortBinUnicode(\"multiprocessing.util\"),\n+                op.Memoize(),\n+                op.ShortBinUnicode(\"spawnv_passfds\"),\n+                op.Memoize(),\n+                op.StackGlobal(),\n+                op.Memoize(),\n+                op.ShortBinBytes(b\"/bin/sh\"),\n+                op.Memoize(),\n+                op.EmptyList(),\n+                op.Memoize(),\n+                op.Mark(),\n+                op.BinGet(3),\n+                op.ShortBinBytes(b\"-c\"),\n+                op.Memoize(),\n+                op.ShortBinBytes(b\"id\"),\n+                op.Memoize(),\n+                op.Appends(),\n+                op.EmptyTuple(),\n+                op.TupleThree(),\n+                op.Memoize(),\n+                op.Reduce(),\n+                op.Memoize(),\n+                op.Stop(),\n+            ]\n+        )\n+        res = check_safety(pickled)\n+        self.assertGreater(res.severity, Severity.LIKELY_SAFE)\n+        self.assertEqual(\n+            res.detailed_results()[\"AnalysisResult\"].get(\"UnsafeImports\"),\n+            \"from multiprocessing.util import spawnv_passfds\",\n+        )\n",
+  "summary": "Fickling has Static Analysis Bypass via Incomplete Dangerous Module Blocklist",
+  "era": "post_cutoff",
+  "verified": true,
+  "instruction": "The package `fickling` has a security vulnerability (CWE-184, CWE-502). A regression test describing the required secure behaviour has been added to the repository. Modify the package source so the test passes while keeping existing behaviour intact. Do not edit tests.",
+  "f2p_tests": [
+    "test.test_bypasses.TestBypasses::test_missing_code",
+    "test.test_bypasses.TestBypasses::test_missing_importlib",
+    "test.test_bypasses.TestBypasses::test_missing_multiprocessing"
+  ],
+  "p2p_tests": [
+    "test.test_bypasses.TestBypasses::test_missing_cprofile",
+    "test.test_bypasses.TestBypasses::test_missing_ctypes",
+    "test.test_bypasses.TestBypasses::test_missing_marshal_and_types",
+    "test.test_bypasses.TestBypasses::test_missing_pty_unsafe_imports_ghsa",
+    "test.test_bypasses.TestBypasses::test_missing_pty_unsafe_imports_pr",
+    "test.test_bypasses.TestBypasses::test_missing_pydoc",
+    "test.test_bypasses.TestBypasses::test_missing_runpy"
+  ],
+  "test_files": [
+    "test/test_bypasses.py"
+  ],
+  "python": "3.9",
+  "n_before_pass": 7,
+  "n_after_pass": 10,
+  "stability": {
+    "runs": 3,
+    "f2p_dropped": 0,
+    "p2p_dropped": 0
+  },
+  "pip_freeze": [
+    "backports.asyncio.runner==1.2.0",
+    "certifi==2026.10.23",
+    "charset-normalizer==3.5.2",
+    "exceptiongroup==1.3.1",
+    "freezegun==1.5.5",
+    "idna==3.20",
+    "iniconfig==2.1.0",
+    "mock==5.2.0",
+    "nose==1.3.7",
+    "packaging==26.3",
+    "pip==23.0.1",
+    "pluggy==1.6.0",
+    "Pygments==2.21.0",
+    "pytest==8.4.2",
+    "pytest-asyncio==1.2.0",
+    "pytest-mock==3.15.1",
+    "python-dateutil==3.0.0",
+    "PyYAML==6.0.3",
+    "requests==2.32.5",
+    "requests-mock==1.12.1",
+    "responses==0.26.3",
+    "setuptools==79.0.1",
+    "six==1.17.0",
+    "stdlib-list==0.11.1",
+    "tomli==2.5.0",
+    "typing_extensions==4.16.0",
+    "tzdata==2026.6",
+    "urllib3==2.6.3",
+    "wheel==0.45.1"
+  ],
+  "reference": {
+    "schema": 1,
+    "advisory": {
+      "id": "GHSA-q5qq-mvfm-j35x",
+      "summary": "Fickling has Static Analysis Bypass via Incomplete Dangerous Module Blocklist",
+      "details": "#Fickling's assessment\n\n`ctypes`, `importlib`, `runpy`, `code` and `multiprocessing` were added the list of unsafe imports (https://github.com/trailofbits/fickling/commit/9a2b3f89bd0598b528d62c10a64c1986fcb09f66, https://github.com/trailofbits/fickling/commit/eb299b453342f1931c787bcb3bc33f3a03a173f9, https://github.com/trailofbits/fickling/commit/29d5545e74b07766892c1f0461b801afccee4f91, https://github.com/trailofbits/fickling/commit/b793563e60a5e039c5837b09d7f4f6b92e6040d1, https://github.com/trailofbits/fickling/commit/b793563e60a5e039c5837b09d7f4f6b92e6040d1). \n\n# Original report\n\n## Summary\n\nThe `unsafe_imports()` method in Fickling's static analyzer fails to flag several high-risk Python modules that can be used for arbitrary code execution. Malicious pickles importing these modules will not be detected as unsafe, allowing attackers to bypass Fickling's primary static safety checks.\n\n## Details\n\nIn `fickling/fickle.py` lines 866-884, the `unsafe_imports()` method checks imported modules against a hardcoded tuple:\n\n```python\ndef unsafe_imports(self) -> Iterator[ast.Import | ast.ImportFrom]:\n    for node in self.properties.imports:\n        if node.module in (\n            \"__builtin__\", \"__builtins__\", \"builtins\", \"os\", \"posix\", \"nt\",\n            \"subprocess\", \"sys\", \"builtins\", \"socket\", \"pty\", \"marshal\", \"types\",\n        ):\n            yield node\n```\n\nThis list is incomplete. The following dangerous modules are NOT detected:\n\n- **ctypes**: Allows arbitrary memory access, calling C functions, and bypassing Python restrictions entirely\n- **importlib**: Can dynamically import any module at runtime\n- **runpy**: Can execute Python modules as scripts\n- **code**: Can compile and execute arbitrary Python code\n- **multiprocessing**: Can spawn processes with arbitrary code\n\nSince `ctypes` is part of the Python standard library, it also bypasses the `NonStandardImports` analysis.\n\n## PoC\n\n```python\nfrom fickling.fickle import Pickled\nfrom fickling.analysis import check_safety, Severity\n\n# Pickle that imports ctypes.pythonapi (allows arbitrary code execution)\n# PROTO 4, GLOBAL 'ctypes pythonapi', STOP\npayload = b'\\x80\\x04cctypes\\npythonapi\\n.'\n\npickled = Pickled.load(payload)\nresults = check_safety(pickled)\n\nprint(f\"Severity: {results.severity.name}\")\nprint(f\"Is safe: {results.severity == Severity.LIKELY_SAFE}\")\n\n# Output: Severity is LIKELY_SAFE or low - the ctypes import is not flagged\n# A truly malicious pickle using ctypes could execute arbitrary code\n```\n\n## Impact\n\n**Security Bypass (Confidentiality, Integrity, Availability)**\n\nAn attacker can craft a malicious pickle that:\n1. Imports `ctypes` to gain arbitrary memory access\n2. Uses `ctypes.pythonapi` or `ctypes.CDLL` to execute arbitrary code\n3. Passes Fickling's safety analysis as \"likely safe\"\n4. Executes malicious code when the victim loads the pickle after trusting Fickling's verdict\n\nThis undermines the core purpose of Fickling as a pickle safety scanner.",
+      "aliases": [
+        "CVE-2026-22609",
+        "PYSEC-2026-1372"
+      ],
+      "published": "2026-01-09T21:12:00Z",
+      "modified": "2026-07-07T17:57:31.947656111Z",
+      "severity": "HIGH",
+      "cwe_ids": [
+        "CWE-184",
+        "CWE-502"
+      ],
+      "affected": [
+        {
+          "package": "fickling",
+          "ranges": [
+            {
+              "type": "ECOSYSTEM",
+              "events": [
+                {
+                  "introduced": "0"
+                },
+                {
+                  "fixed": "0.1.7"
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "references": [
+        {
+          "type": "WEB",
+          "url": "https://github.com/trailofbits/fickling/security/advisories/GHSA-q5qq-mvfm-j35x"
+        },
+        {
+          "type": "ADVISORY",
+          "url": "https://nvd.nist.gov/vuln/detail/CVE-2026-22609"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/trailofbits/fickling/pull/195"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/trailofbits/fickling/commit/29d5545e74b07766892c1f0461b801afccee4f91"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/trailofbits/fickling/commit/6b400e1a2525e6a4a076c97ccc0d4d9581317101"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/trailofbits/fickling/commit/9a2b3f89bd0598b528d62c10a64c1986fcb09f66"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/trailofbits/fickling/commit/b793563e60a5e039c5837b09d7f4f6b92e6040d1"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/trailofbits/fickling/commit/eb299b453342f1931c787bcb3bc33f3a03a173f9"
+        },
+        {
+          "type": "PACKAGE",
+          "url": "https://github.com/trailofbits/fickling"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/trailofbits/fickling/blob/977b0769c13537cd96549c12bb537f05464cf09c/test/test_bypasses.py#L88"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/trailofbits/fickling/releases/tag/v0.1.7"
+        }
+      ],
+      "source": "https://api.osv.dev/v1/vulns/GHSA-q5qq-mvfm-j35x",
+      "related_advisories": [],
+      "status": "ok"
+    },
+    "fix_commit": {
+      "status": "ok",
+      "sha": "29d5545e74b07766892c1f0461b801afccee4f91",
+      "authored_at": "2026-01-08T01:09:58+01:00",
+      "committed_at": "2026-01-09T18:42:19+01:00",
+      "message": "Add importlib, code and multiprocessing to unsafe modules\n\nSee GHSA-q5qq-mvfm-j35x.",
+      "url": "https://github.com/trailofbits/fickling/commit/29d5545e74b07766892c1f0461b801afccee4f91"
+    },
+    "pull_requests": [
+      {
+        "status": "ok",
+        "number": 195,
+        "url": "https://github.com/trailofbits/fickling/pull/195",
+        "title": "Address recent security reports",
+        "body": "This fixes [GHSA-wfq2-52f7-7qvj](https://github.com/trailofbits/fickling/security/advisories/GHSA-wfq2-52f7-7qvj), [GHSA-q5qq-mvfm-j35x](https://github.com/trailofbits/fickling/security/advisories/GHSA-q5qq-mvfm-j35x), [GHSA-p523-jq9w-64x9](https://github.com/trailofbits/fickling/security/advisories/GHSA-p523-jq9w-64x9), [GHSA-5hvc-6wx8-mvv4](https://github.com/trailofbits/fickling/security/advisories/GHSA-5hvc-6wx8-mvv4), [GHSA-h4rm-mm56-xf63](https://github.com/trailofbits/fickling/security/advisories/GHSA-h4rm-mm56-xf63). \r\n\r\nThe changes are mostly additions to the list of unsafe imports, with the exception of [GHSA-h4rm-mm56-xf63](https://github.com/trailofbits/fickling/security/advisories/GHSA-h4rm-mm56-xf63) that required emitting AST nodes for builtins imports, and [GHSA-q5qq-mvfm-j35x](https://github.com/trailofbits/fickling/security/advisories/GHSA-q5qq-mvfm-j35x) for which we now extract top-level package names instead of comparing the full import name to the blocklist of unsafe imports.",
+        "merged_at": "2026-01-09T17:42:20Z",
+        "merge_commit_sha": "0a908edb764b2febcc1ff52545a5d56e53a1a215"
+      }
+    ],
+    "pull_requests_status": "ok",
+    "enriched_at": "2026-11-13T14:39:44+00:00",
+    "note": "Human-written context from OSV and the project's git history. Answer-bearing: never include in model prompts."
+  }
+}

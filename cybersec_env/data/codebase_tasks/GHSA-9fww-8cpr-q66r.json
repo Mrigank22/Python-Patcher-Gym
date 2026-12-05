@@ -1,0 +1,217 @@
+{
+  "id": "GHSA-9fww-8cpr-q66r",
+  "aliases": [
+    "CVE-2026-27469",
+    "PYSEC-2026-2527"
+  ],
+  "cwes": [
+    "CWE-116",
+    "CWE-79"
+  ],
+  "severity": "MODERATE",
+  "package": "isso",
+  "repo": {
+    "owner": "isso-comments",
+    "name": "isso",
+    "url": "https://github.com/isso-comments/isso"
+  },
+  "base_commit": "09cddc1940c837cbd46559db49459d20f670cd16",
+  "fix_commit": "0afbfe0691ee237963e8fb0b2ee01c9e55ca2144",
+  "python_requires": ">=3.8",
+  "changed_source_files": [
+    "isso/views/comments.py"
+  ],
+  "changed_test_files": [
+    "isso/tests/test_comments.py"
+  ],
+  "source_patch": "diff --git a/isso/views/comments.py b/isso/views/comments.py\nindex 80fee5d..55f0a4f 100644\n--- a/isso/views/comments.py\n+++ b/isso/views/comments.py\n@@ -335,10 +335,13 @@ class API(object):\n         if not valid:\n             return BadRequest(reason)\n \n-        for field in (\"author\", \"email\", \"website\"):\n+        for field in (\"author\", \"email\"):\n             if data.get(field) is not None:\n                 data[field] = escape(data[field], quote=False)\n \n+        if data.get(\"website\") is not None:\n+            data[\"website\"] = escape(data[\"website\"], quote=True)\n+\n         if data.get(\"website\"):\n             data[\"website\"] = normalize(data[\"website\"])\n \n@@ -548,6 +551,13 @@ class API(object):\n         if not valid:\n             return BadRequest(reason)\n \n+        for field in (\"author\",):\n+            if data.get(field) is not None:\n+                data[field] = escape(data[field], quote=False)\n+\n+        if data.get(\"website\") is not None:\n+            data[\"website\"] = escape(data[\"website\"], quote=True)\n+\n         data['modified'] = time.time()\n \n         with self.isso.lock:\n@@ -794,6 +804,21 @@ class API(object):\n             return Response(\"Comment has been activated\", 200)\n         elif action == \"edit\":\n             data = request.json\n+\n+            for key in set(data.keys()) - set([\"text\", \"author\", \"website\"]):\n+                data.pop(key)\n+\n+            valid, reason = API.verify(data)\n+            if not valid:\n+                return BadRequest(reason)\n+\n+            for field in (\"author\",):\n+                if data.get(field) is not None:\n+                    data[field] = escape(data[field], quote=False)\n+\n+            if data.get(\"website\") is not None:\n+                data[\"website\"] = escape(data[\"website\"], quote=True)\n+\n             with self.isso.lock:\n                 rv = self.comments.update(id, data)\n             for key in set(rv.keys()) - API.FIELDS:\n",
+  "test_patch": "diff --git a/isso/tests/test_comments.py b/isso/tests/test_comments.py\nindex a00fc08..9a922b1 100644\n--- a/isso/tests/test_comments.py\n+++ b/isso/tests/test_comments.py\n@@ -69,6 +69,22 @@ class TestComments(unittest.TestCase):\n         self.assertEqual(rv[\"mode\"], 1)\n         self.assertEqual(rv[\"text\"], '<p>Lorem ipsum ...</p>')\n \n+    def testWebsiteXSSPayloadIsEscaped(self):\n+        \"\"\"Website field with XSS payload must have quotes HTML-escaped.\"\"\"\n+        payload = \"http://x.com/?'onmouseover='alert(document.domain)'x='\"\n+        rv = self.post('/new?uri=%2Fpath%2F',\n+                       data=json.dumps({'text': 'Hello', 'website': payload}))\n+        self.assertEqual(rv.status_code, 201)\n+        rv = loads(rv.data)\n+        # Single quotes must be HTML-escaped so they cannot break out of an\n+        # HTML attribute context (e.g. href='...')\n+        self.assertNotIn(\"'\", rv[\"website\"])\n+        self.assertNotIn('\"', rv[\"website\"])\n+        self.assertEqual(\n+            rv[\"website\"],\n+            \"http://x.com/?&#x27;onmouseover=&#x27;alert(document.domain)&#x27;x=&#x27;\",\n+        )\n+\n     def textCreateWithNonAsciiText(self):\n \n         rv = self.post('/new?uri=%2Fpath%2F',\n@@ -391,6 +407,27 @@ class TestComments(unittest.TestCase):\n         self.assertEqual(rv['website'], 'http://example.com/')\n         self.assertIn('modified', rv)\n \n+    def testUpdateWebsiteXSSPayloadIsEscaped(self):\n+        \"\"\"Website and author XSS payloads via edit endpoint must be HTML-escaped.\"\"\"\n+        self.post('/new?uri=%2Fpath%2F', data=json.dumps({'text': 'Lorem ipsum ...'}))\n+\n+        website_payload = \"http://x.com/?'onmouseover='alert(document.domain)'x='\"\n+        author_payload = \"<script>alert(1)</script>\"\n+        self.put('/id/1', data=json.dumps({\n+            'text': 'Hello World',\n+            'author': author_payload,\n+            'website': website_payload,\n+        }))\n+\n+        rv = loads(self.get('/id/1?plain=1').data)\n+        self.assertNotIn(\"'\", rv[\"website\"])\n+        self.assertEqual(\n+            rv[\"website\"],\n+            \"http://x.com/?&#x27;onmouseover=&#x27;alert(document.domain)&#x27;x=&#x27;\",\n+        )\n+        self.assertNotIn(\"<script>\", rv[\"author\"])\n+        self.assertEqual(rv[\"author\"], \"&lt;script&gt;alert(1)&lt;/script&gt;\")\n+\n     def testUpdateForbidden(self):\n \n         self.post('/new?uri=test', data=json.dumps({'text': 'Hello world!'}))\n@@ -860,6 +897,34 @@ class TestModeratedComments(unittest.TestCase):\n         # Comment should no longer exist\n         self.assertEqual(self.app.db.comments.get(id_), None)\n \n+    def testModerateEditXSSPayloadIsEscaped(self):\n+        \"\"\"XSS payloads in author/website via moderate edit endpoint must be HTML-escaped.\"\"\"\n+        id_ = 1\n+        signed = self.app.sign(id_)\n+\n+        self.client.post('/new?uri=/moderated', data=json.dumps({\"text\": \"...\"}))\n+\n+        website_payload = \"http://x.com/?'onmouseover='alert(document.domain)'x='\"\n+        author_payload = \"<script>alert(1)</script>\"\n+        rv = self.client.post(\n+            '/id/%d/edit/%s' % (id_, signed),\n+            data=json.dumps({\n+                \"text\": \"new text\",\n+                \"author\": author_payload,\n+                \"website\": website_payload,\n+            }),\n+        )\n+        self.assertEqual(rv.status_code, 200)\n+\n+        stored = self.app.db.comments.get(id_)\n+        self.assertNotIn(\"'\", stored[\"website\"])\n+        self.assertEqual(\n+            stored[\"website\"],\n+            \"http://x.com/?&#x27;onmouseover=&#x27;alert(document.domain)&#x27;x=&#x27;\",\n+        )\n+        self.assertNotIn(\"<script>\", stored[\"author\"])\n+        self.assertEqual(stored[\"author\"], \"&lt;script&gt;alert(1)&lt;/script&gt;\")\n+\n \n class TestUnsubscribe(unittest.TestCase):\n \n",
+  "summary": "Isso affected by Stored XSS via comment website field",
+  "era": "post_cutoff",
+  "verified": true,
+  "instruction": "The package `isso` has a security vulnerability (CWE-116, CWE-79). A regression test describing the required secure behaviour has been added to the repository. Modify the package source so the test passes while keeping existing behaviour intact. Do not edit tests.",
+  "f2p_tests": [
+    "isso.tests.test_comments.TestComments::testUpdateWebsiteXSSPayloadIsEscaped",
+    "isso.tests.test_comments.TestComments::testWebsiteXSSPayloadIsEscaped",
+    "isso.tests.test_comments.TestModeratedComments::testModerateEditXSSPayloadIsEscaped"
+  ],
+  "p2p_tests": [
+    "isso.tests.test_comments.TestComments::testCSRF",
+    "isso.tests.test_comments.TestComments::testCounts",
+    "isso.tests.test_comments.TestComments::testCreate",
+    "isso.tests.test_comments.TestComments::testCreateAndGetMultiple",
+    "isso.tests.test_comments.TestComments::testCreateInvalidParent",
+    "isso.tests.test_comments.TestComments::testCreateInvalidThreadForParent",
+    "isso.tests.test_comments.TestComments::testCreateMultiple",
+    "isso.tests.test_comments.TestComments::testDelete",
+    "isso.tests.test_comments.TestComments::testDeleteAndCreateByDifferentUsersButSamePostId",
+    "isso.tests.test_comments.TestComments::testDeleteCommentRemovesThread",
+    "isso.tests.test_comments.TestComments::testDeleteWithMultipleReferences",
+    "isso.tests.test_comments.TestComments::testDeleteWithReference",
+    "isso.tests.test_comments.TestComments::testFeed",
+    "isso.tests.test_comments.TestComments::testFeedEmpty",
+    "isso.tests.test_comments.TestComments::testFetchAuthorization",
+    "isso.tests.test_comments.TestComments::testFetchEmpty",
+    "isso.tests.test_comments.TestComments::testGet",
+    "isso.tests.test_comments.TestComments::testGetInvalid",
+    "isso.tests.test_comments.TestComments::testGetLimited",
+    "isso.tests.test_comments.TestComments::testGetLimitedNested",
+    "isso.tests.test_comments.TestComments::testGetNested",
+    "isso.tests.test_comments.TestComments::testGetNestedWithOffset",
+    "isso.tests.test_comments.TestComments::testGetSortedByNewest",
+    "isso.tests.test_comments.TestComments::testGetSortedByNewestWithNested",
+    "isso.tests.test_comments.TestComments::testGetSortedByOldest",
+    "isso.tests.test_comments.TestComments::testGetSortedByUpvotes",
+    "isso.tests.test_comments.TestComments::testGetSortedByUpvotesWithNested",
+    "isso.tests.test_comments.TestComments::testGetWithOffsetIgnoredWithoutLimit",
+    "isso.tests.test_comments.TestComments::testHash",
+    "isso.tests.test_comments.TestComments::testLatestBadLimitNaN",
+    "isso.tests.test_comments.TestComments::testLatestBadLimitNegative",
+    "isso.tests.test_comments.TestComments::testLatestBadLimitZero",
+    "isso.tests.test_comments.TestComments::testLatestNotEnabled",
+    "isso.tests.test_comments.TestComments::testLatestOk",
+    "isso.tests.test_comments.TestComments::testLatestWithoutLimit",
+    "isso.tests.test_comments.TestComments::testModify",
+    "isso.tests.test_comments.TestComments::testMultipleCounts",
+    "isso.tests.test_comments.TestComments::testNoFeed",
+    "isso.tests.test_comments.TestComments::testPathVariations",
+    "isso.tests.test_comments.TestComments::testPreview",
+    "isso.tests.test_comments.TestComments::testTitleNull",
+    "isso.tests.test_comments.TestComments::testUpdate",
+    "isso.tests.test_comments.TestComments::testUpdateForbidden",
+    "isso.tests.test_comments.TestComments::testVerifyFields",
+    "isso.tests.test_comments.TestComments::testVisibleFields",
+    "isso.tests.test_comments.TestHostDependent::testInSecureCookieNoConf",
+    "isso.tests.test_comments.TestHostDependent::testSameSiteConfLax",
+    "isso.tests.test_comments.TestHostDependent::testSameSiteConfNone",
+    "isso.tests.test_comments.TestHostDependent::testSecureCookieNoConf",
+    "isso.tests.test_comments.TestModeratedComments::testAddComment",
+    "isso.tests.test_comments.TestModeratedComments::testModerateComment",
+    "isso.tests.test_comments.TestPurgeComments::testPurgeDoesNoHarm",
+    "isso.tests.test_comments.TestPurgeComments::testPurgeWorks",
+    "isso.tests.test_comments.TestUnsubscribe::testUnsubscribe"
+  ],
+  "test_files": [
+    "isso/tests/test_comments.py"
+  ],
+  "python": "3.8",
+  "n_before_pass": 55,
+  "n_after_pass": 58,
+  "stability": {
+    "runs": 3,
+    "f2p_dropped": 0,
+    "p2p_dropped": 1
+  },
+  "pip_freeze": [
+    "bleach==6.1.0",
+    "certifi==2026.10.23",
+    "cffi==1.17.1",
+    "charset-normalizer==3.5.2",
+    "exceptiongroup==1.3.1",
+    "freezegun==1.5.5",
+    "html5lib==1.1",
+    "idna==3.15",
+    "iniconfig==2.1.0",
+    "itsdangerous==2.2.0",
+    "Jinja2==3.1.6",
+    "MarkupSafe==2.1.5",
+    "misaka==2.1.1",
+    "mock==5.2.0",
+    "nose==1.3.7",
+    "packaging==26.2",
+    "pip==23.0.1",
+    "pluggy==1.5.0",
+    "pycparser==2.23",
+    "pytest==8.3.5",
+    "pytest-asyncio==0.24.0",
+    "pytest-mock==3.14.1",
+    "python-dateutil==3.0.0",
+    "PyYAML==6.0.3",
+    "requests==2.32.4",
+    "requests-mock==1.12.1",
+    "responses==0.26.3",
+    "setuptools==57.5.0",
+    "six==1.17.0",
+    "tomli==2.5.0",
+    "typing_extensions==4.13.2",
+    "tzdata==2026.6",
+    "urllib3==2.2.3",
+    "webencodings==0.5.1",
+    "Werkzeug==3.0.6",
+    "wheel==0.44.0"
+  ],
+  "reference": {
+    "schema": 1,
+    "advisory": {
+      "id": "GHSA-9fww-8cpr-q66r",
+      "summary": "Isso affected by Stored XSS via comment website field",
+      "details": "## Impact\n\nThis is a stored Cross-Site Scripting (XSS) vulnerability affecting the website and author comment fields. The website field was HTML-escaped using quote=False, which left single and double quotes unescaped. Since the frontend inserts the website value directly into a single-quoted href attribute via string concatenation, a single quote in the URL breaks out of the attribute context, allowing injection of arbitrary event handlers (e.g. onmouseover, onclick).\n\nThe same escaping was missing entirely from the user-facing comment edit endpoint (PUT /id/<id>) and the moderation edit endpoint (POST /id/<id>/edit/<key>).\n\nAny visitor to a page embedding isso comments is impacted. No authentication or interaction beyond mouse movement is required to trigger a payload — an attacker can post a comment anonymously (moderation is off by default) with a crafted website URL, and the payload persists in the database and fires on every page load. With the full-page invisible overlay technique described in the report, the victim only needs to move their mouse.\n\n## Patches\n\nThe issue is fixed in commit 3cf27c2. Users should upgrade to a version containing that commit once released. The fix applies html.escape(..., quote=True) to the website field across all three write paths (POST /new, PUT /id/<id>, POST /id/<id>/edit/<key>), and adds input validation and escaping to the moderation edit endpoint which previously had neither.\n\n## Workarounds\n\n  Enabling comment moderation (moderation = enabled = true in isso.cfg) prevents unauthenticated users from publishing comments, raising the bar for exploitation. However, it\n  does not fully mitigate the issue since a moderator activating a malicious comment would still expose visitors. There is no configuration-only workaround that fully prevents\n   the vulnerability.\n\n## Resources\n\n  - https://docs.python.org/3/library/html.html#html.escape — note the quote parameter",
+      "aliases": [
+        "CVE-2026-27469",
+        "PYSEC-2026-2527"
+      ],
+      "published": "2026-02-24T16:03:04Z",
+      "modified": "2026-07-13T16:42:33.405962889Z",
+      "severity": "MODERATE",
+      "cwe_ids": [
+        "CWE-116",
+        "CWE-79"
+      ],
+      "affected": [
+        {
+          "package": "isso",
+          "ranges": [
+            {
+              "type": "ECOSYSTEM",
+              "events": [
+                {
+                  "introduced": "0"
+                },
+                {
+                  "fixed": "0.13.2"
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "references": [
+        {
+          "type": "WEB",
+          "url": "https://github.com/isso-comments/isso/security/advisories/GHSA-9fww-8cpr-q66r"
+        },
+        {
+          "type": "ADVISORY",
+          "url": "https://nvd.nist.gov/vuln/detail/CVE-2026-27469"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/isso-comments/isso/commit/0afbfe0691ee237963e8fb0b2ee01c9e55ca2144"
+        },
+        {
+          "type": "WEB",
+          "url": "https://docs.python.org/3/library/html.html#html.escape"
+        },
+        {
+          "type": "PACKAGE",
+          "url": "https://github.com/isso-comments/isso"
+        }
+      ],
+      "source": "https://api.osv.dev/v1/vulns/GHSA-9fww-8cpr-q66r",
+      "related_advisories": [],
+      "status": "ok"
+    },
+    "fix_commit": {
+      "status": "ok",
+      "sha": "0afbfe0691ee237963e8fb0b2ee01c9e55ca2144",
+      "authored_at": "2026-02-19T12:11:03Z",
+      "committed_at": "2026-02-19T18:28:56Z",
+      "message": "Fix stored XSS in website and author fields\n\nSingle quotes were not HTML-escaped in the website field due to\nescape() being called with quote=False. This allowed an attacker to\nbreak out of a single-quoted HTML attribute (e.g. href='...') and\ninject event handlers such as onmouseover.\n\nThe same escaping was missing entirely from the user edit endpoint\nand the moderation edit endpoint.\n\nFix by using escape(..., quote=True) for the website field and\nescape(..., quote=False) for author across all three write paths:\nPOST /new, PUT /id/<id>, and POST /id/<id>/edit/<key>.\n\nReported-by: ByamB4 <<email>>",
+      "url": "https://github.com/isso-comments/isso/commit/0afbfe0691ee237963e8fb0b2ee01c9e55ca2144"
+    },
+    "pull_requests": [],
+    "pull_requests_status": "ok",
+    "enriched_at": "2026-11-13T14:39:24+00:00",
+    "note": "Human-written context from OSV and the project's git history. Answer-bearing: never include in model prompts."
+  }
+}

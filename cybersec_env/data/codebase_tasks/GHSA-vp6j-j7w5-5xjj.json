@@ -1,0 +1,211 @@
+{
+  "id": "GHSA-vp6j-j7w5-5xjj",
+  "aliases": [
+    "CVE-2026-96748",
+    "PYSEC-2026-4297"
+  ],
+  "cwes": [
+    "CWE-177"
+  ],
+  "severity": "HIGH",
+  "package": "pymongo",
+  "repo": {
+    "owner": "mongodb",
+    "name": "mongo-python-driver",
+    "url": "https://github.com/mongodb/mongo-python-driver"
+  },
+  "base_commit": "6e4b45be72a3d88e2e0bcc064be2ecaa0ce018cf",
+  "fix_commit": "1e7a56db4649b14c4c9a6ac20aa4a8d0d1bb238a",
+  "python_requires": ">=3.9",
+  "changed_source_files": [
+    "pymongo/asynchronous/uri_parser.py",
+    "pymongo/synchronous/uri_parser.py",
+    "pymongo/uri_parser_shared.py"
+  ],
+  "changed_test_files": [
+    "test/test_uri_parser.py"
+  ],
+  "source_patch": "diff --git a/pymongo/asynchronous/uri_parser.py b/pymongo/asynchronous/uri_parser.py\nindex 235e7e1..24d3427 100644\n--- a/pymongo/asynchronous/uri_parser.py\n+++ b/pymongo/asynchronous/uri_parser.py\n@@ -18,7 +18,6 @@\n from __future__ import annotations\n \n from typing import Any, Optional\n-from urllib.parse import unquote_plus\n \n from pymongo.asynchronous.srv_resolver import _SrvResolver\n from pymongo.common import SRV_SERVICE_NAME, _CaseInsensitiveDictionary\n@@ -159,7 +158,6 @@ async def _parse_srv(\n     else:\n         hosts = host_part\n \n-    hosts = unquote_plus(hosts)\n     srv_max_hosts = srv_max_hosts or options.get(\"srvMaxHosts\")\n     srv_allowed_hosts_suffix = srv_allowed_hosts_suffix or options.get(\"srvAllowedHostsSuffix\")\n     if is_srv:\ndiff --git a/pymongo/synchronous/uri_parser.py b/pymongo/synchronous/uri_parser.py\nindex 9a6ab8c..e4f521e 100644\n--- a/pymongo/synchronous/uri_parser.py\n+++ b/pymongo/synchronous/uri_parser.py\n@@ -18,7 +18,6 @@\n from __future__ import annotations\n \n from typing import Any, Optional\n-from urllib.parse import unquote_plus\n \n from pymongo.common import SRV_SERVICE_NAME, _CaseInsensitiveDictionary\n from pymongo.errors import ConfigurationError, InvalidURI\n@@ -159,7 +158,6 @@ def _parse_srv(\n     else:\n         hosts = host_part\n \n-    hosts = unquote_plus(hosts)\n     srv_max_hosts = srv_max_hosts or options.get(\"srvMaxHosts\")\n     srv_allowed_hosts_suffix = srv_allowed_hosts_suffix or options.get(\"srvAllowedHostsSuffix\")\n     if is_srv:\ndiff --git a/pymongo/uri_parser_shared.py b/pymongo/uri_parser_shared.py\nindex f4ee752..5e34c2d 100644\n--- a/pymongo/uri_parser_shared.py\n+++ b/pymongo/uri_parser_shared.py\n@@ -450,10 +450,23 @@ def split_hosts(hosts: str, default_port: Optional[int] = DEFAULT_PORT) -> list[\n         if not entity:\n             raise ConfigurationError(\"Empty host (or extra comma in host list)\")\n         port = default_port\n-        # Unix socket entities don't have ports\n+        node = entity\n+        # Decoding happens per entity, after splitting on \",\".\n         if entity.endswith(\".sock\"):\n+            # Unix socket entities don't have ports. Socket paths are the\n+            # only host identifiers permitted to contain reserved\n+            # characters (e.g. \"/\") that require escaping.\n+            node = unquote_plus(entity)\n             port = None\n-        nodes.append(parse_host(entity, port))\n+        elif entity.startswith(\"[\"):\n+            # An IPv6 zone index is escaped as \"%25\" (RFC 6874).\n+            node = entity.replace(\"%25\", \"%\")\n+        elif \"%\" in entity:\n+            raise InvalidURI(\n+                \"Percent-encoding is only allowed in Unix domain socket paths \"\n+                f\"and IPv6 zone indexes, not in hostnames: {entity}\"\n+            )\n+        nodes.append(parse_host(node, port))\n     return nodes\n \n \n@@ -576,7 +589,6 @@ def _validate_uri(\n     if \"/\" in hosts:\n         raise InvalidURI(f\"Any '/' in a unix domain socket must be percent-encoded: {host_part}\")\n \n-    hosts = unquote_plus(hosts)\n     fqdn = None\n     srv_max_hosts = srv_max_hosts or options.get(\"srvMaxHosts\")\n     if is_srv:\n",
+  "test_patch": "diff --git a/test/test_uri_parser.py b/test/test_uri_parser.py\nindex 15195e4..9ee9ace 100644\n--- a/test/test_uri_parser.py\n+++ b/test/test_uri_parser.py\n@@ -87,6 +87,17 @@ class TestURI(unittest.TestCase):\n         self.assertEqual([(\"::1\", 27017)], split_hosts(\"[::1]:27017\"))\n         self.assertEqual([(\"::1\", 27017)], split_hosts(\"[::1]\"))\n \n+    def test_split_hosts_percent_encoded_host(self):\n+        # PYTHON-5986: percent-encoding in a hostname is rejected rather than\n+        # decoded. Only socket paths and IPv6 zone indexes are decoded.\n+        self.assertRaises(InvalidURI, split_hosts, \"example.com%2Cexample.org%3A27017\")\n+        self.assertRaises(InvalidURI, split_hosts, \"example.com%2F27017\")\n+\n+    def test_split_hosts_ipv6_zone_index(self):\n+        # An IPv6 zone index is escaped as \"%25\" (RFC 6874) and must still\n+        # decode, unlike percent-encoding in a plain hostname.\n+        self.assertEqual([(\"fe80::1%eth0\", 27017)], split_hosts(\"[fe80::1%25eth0]:27017\"))\n+\n     def test_split_options(self):\n         self.assertRaises(ConfigurationError, split_options, \"foo\")\n         self.assertRaises(ConfigurationError, split_options, \"foo=bar;foo\")\n@@ -673,6 +684,10 @@ class TestURI(unittest.TestCase):\n         self.assertRaises(InvalidURI, parse_uri, \"mongodb://localhost/%24db\")\n         self.assertRaises(InvalidURI, parse_uri, \"mongodb://localhost/my%20db\")\n \n+    def test_validate_uri_percent_encoded_host(self):\n+        # PYTHON-5986: a percent-encoded hostname is rejected by parse_uri too.\n+        self.assertRaises(InvalidURI, parse_uri, \"mongodb://example.com%2Cexample.org%3A27017/\")\n+\n     def test_validate_uri_srv_structure(self):\n         with patch(\"pymongo.uri_parser_shared._have_dnspython\", return_value=True):\n             self.assertRaises(\n",
+  "summary": "PyMongo: PYTHON-5986 Host injection in PyMongo connection string parsing via percent-encoded delimiters",
+  "era": "post_cutoff",
+  "verified": true,
+  "instruction": "The package `pymongo` has a security vulnerability (CWE-177). A regression test describing the required secure behaviour has been added to the repository. Modify the package source so the test passes while keeping existing behaviour intact. Do not edit tests.",
+  "f2p_tests": [
+    "test.test_uri_parser.TestURI::test_split_hosts_ipv6_zone_index",
+    "test.test_uri_parser.TestURI::test_split_hosts_percent_encoded_host",
+    "test.test_uri_parser.TestURI::test_validate_uri_percent_encoded_host"
+  ],
+  "p2p_tests": [
+    "test.test_uri_parser.TestMainBlock::test_invalid_uri_prints_error",
+    "test.test_uri_parser.TestMainBlock::test_valid_uri_prints_parsed_dict",
+    "test.test_uri_parser.TestURI::test_check_options_conflicts",
+    "test.test_uri_parser.TestURI::test_do_not_include_password_in_port_message",
+    "test.test_uri_parser.TestURI::test_handle_colon",
+    "test.test_uri_parser.TestURI::test_normalize_options",
+    "test.test_uri_parser.TestURI::test_parse_host_case_normalization",
+    "test.test_uri_parser.TestURI::test_parse_host_port_boundaries",
+    "test.test_uri_parser.TestURI::test_parse_ipv6_literal_host_direct",
+    "test.test_uri_parser.TestURI::test_parse_ssl_paths",
+    "test.test_uri_parser.TestURI::test_parse_uri",
+    "test.test_uri_parser.TestURI::test_parse_uri_options_returns_dict",
+    "test.test_uri_parser.TestURI::test_port_with_whitespace",
+    "test.test_uri_parser.TestURI::test_redact_AWS_SESSION_TOKEN",
+    "test.test_uri_parser.TestURI::test_special_chars",
+    "test.test_uri_parser.TestURI::test_split_hosts",
+    "test.test_uri_parser.TestURI::test_split_options",
+    "test.test_uri_parser.TestURI::test_split_options_duplicate_warning",
+    "test.test_uri_parser.TestURI::test_split_options_empty_authsource",
+    "test.test_uri_parser.TestURI::test_split_options_mixed_delimiters",
+    "test.test_uri_parser.TestURI::test_tls_option_conflicts",
+    "test.test_uri_parser.TestURI::test_tlsinsecure_simple",
+    "test.test_uri_parser.TestURI::test_unquote_during_parsing",
+    "test.test_uri_parser.TestURI::test_unquoted_percent",
+    "test.test_uri_parser.TestURI::test_validate_uri_edge_cases",
+    "test.test_uri_parser.TestURI::test_validate_uri_srv_structure",
+    "test.test_uri_parser.TestURI::test_validate_userinfo"
+  ],
+  "test_files": [
+    "test/test_uri_parser.py"
+  ],
+  "python": "3.9",
+  "n_before_pass": 27,
+  "n_after_pass": 30,
+  "stability": {
+    "runs": 3,
+    "f2p_dropped": 0,
+    "p2p_dropped": 0
+  },
+  "pip_freeze": [
+    "backports.asyncio.runner==1.2.0",
+    "certifi==2026.10.23",
+    "charset-normalizer==3.5.2",
+    "dnspython==2.7.0",
+    "exceptiongroup==1.3.1",
+    "freezegun==1.5.5",
+    "idna==3.20",
+    "importlib_metadata==8.7.1",
+    "iniconfig==2.1.0",
+    "mock==5.2.0",
+    "nose==1.3.7",
+    "packaging==26.3",
+    "pip==23.0.1",
+    "pluggy==1.6.0",
+    "Pygments==2.21.0",
+    "pytest==8.4.2",
+    "pytest-asyncio==1.2.0",
+    "pytest-mock==3.15.1",
+    "python-dateutil==3.0.0",
+    "PyYAML==6.0.3",
+    "requests==2.32.5",
+    "requests-mock==1.12.1",
+    "responses==0.26.3",
+    "setuptools==79.0.1",
+    "six==1.17.0",
+    "tomli==2.5.0",
+    "typing_extensions==4.16.0",
+    "tzdata==2026.6",
+    "urllib3==2.6.3",
+    "wheel==0.45.1",
+    "zipp==3.23.1"
+  ],
+  "reference": {
+    "schema": 1,
+    "advisory": {
+      "id": "GHSA-vp6j-j7w5-5xjj",
+      "summary": "PyMongo: PYTHON-5986 Host injection in PyMongo connection string parsing via percent-encoded delimiters",
+      "details": "### Summary\n\nPyMongo percent-decoded the entire host section of a connection string before splitting it into individual `host:port` entries. A percent-encoded `,` or `:` in a hostname therefore decoded into a real delimiter, injecting an additional attacker-chosen host and port into the client's seed list.\n\n### Impact\n\nAn application that interpolates untrusted input into a MongoDB connection string -- for example, a tenant name or hostname fragment taken from a request -- could be made to add an attacker-controlled server to the seed list. Because `%2C` and `%3A` survive most URL-safety checks and only become delimiters inside PyMongo's parser, input that looks like a single hostname to the application becomes two hosts to the driver. The client may then perform topology discovery and authentication against the attacker's host, exposing credentials, or route operations to it.\n\nUnix domain socket paths, the only host identifiers that legitimately require percent-encoding, are not affected.\n\n### Patches\n\nFixed in PyMongo 4.18.2. Percent-decoding was moved into `split_hosts` and now applies only to Unix domain socket paths, identified by an unescaped `.sock` suffix before decoding, and only after splitting on `,`.\n\n### Workarounds\n\nDo not interpolate untrusted input into the host portion of a connection string. If unavoidable, reject or percent-decode-and-validate the value before building the URI.\n\n### Details\n\nThe decoding was introduced in PyMongo 3.5.0 (PYTHON-1282), where `unquote_plus` was applied to the whole host section in `_validate_uri` and, later, `_parse_srv`, before the string was split on `,` and `:`.",
+      "aliases": [
+        "CVE-2026-96748",
+        "PYSEC-2026-4297"
+      ],
+      "published": "2026-10-05T23:47:07Z",
+      "modified": "2026-10-15T14:56:13.301997054Z",
+      "severity": "HIGH",
+      "cwe_ids": [
+        "CWE-177"
+      ],
+      "affected": [
+        {
+          "package": "pymongo",
+          "ranges": [
+            {
+              "type": "ECOSYSTEM",
+              "events": [
+                {
+                  "introduced": "3.5.0"
+                },
+                {
+                  "fixed": "4.18.2"
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "references": [
+        {
+          "type": "WEB",
+          "url": "https://github.com/mongodb/mongo-python-driver/security/advisories/GHSA-vp6j-j7w5-5xjj"
+        },
+        {
+          "type": "ADVISORY",
+          "url": "https://nvd.nist.gov/vuln/detail/CVE-2026-96748"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/mongodb/mongo-python-driver/pull/3066"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/mongodb/mongo-python-driver/commit/1e7a56db4649b14c4c9a6ac20aa4a8d0d1bb238a"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/mongodb/mongo-python-driver/commit/640dd2383a1a2fb1a10e5222d50ebc0b22a61bd7"
+        },
+        {
+          "type": "PACKAGE",
+          "url": "https://github.com/mongodb/mongo-python-driver"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/mongodb/mongo-python-driver/blob/4.18.2/doc/changelog.rst"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/mongodb/mongo-python-driver/releases/tag/4.18.2"
+        },
+        {
+          "type": "WEB",
+          "url": "https://www.mongodb.com/community/forums/t/pymongo-4-18-2-released/343732"
+        }
+      ],
+      "source": "https://api.osv.dev/v1/vulns/GHSA-vp6j-j7w5-5xjj",
+      "related_advisories": [],
+      "status": "ok"
+    },
+    "fix_commit": {
+      "status": "ok",
+      "sha": "1e7a56db4649b14c4c9a6ac20aa4a8d0d1bb238a",
+      "authored_at": "2026-09-24T12:19:36-04:00",
+      "committed_at": "2026-09-24T12:19:36-04:00",
+      "message": "Merge commit from fork\n\n* SECBUG-4278 Don't decode percent-encoded delimiters in URI hosts\n\n_validate_uri and _parse_srv both called unquote_plus on the whole\nhost section before splitting it into individual host:port entries.\nA percent-encoded \",\" or \":\" in an attacker-influenced hostname\nfragment therefore decoded into a real delimiter, injecting an\nextra, attacker-chosen host and port into the seed list on every\nparse. Move the percent-decoding into split_hosts and apply it only\nto Unix domain socket paths (identified by their unescaped \".sock\"\nsuffix before decoding), the only host identifiers that legitimately\nneed it, and only after splitting on \",\".\n\n* PYTHON-5986 Reject percent-encoded hostnames, preserve IPv6 zone indexes\n\nAn IPv6 zone index is escaped as %25 (RFC 6874), so sockets are not the\nonly host identifier that legitimately requires decoding; decode those\ntoo. Any other percent-encoding in a hostname is now rejected with\nInvalidURI rather than passed through as an unresolvable host.\n\n* PYTHON-5986 Address review feedback on test names and comments\n\n* PYTHON-5986 Simplify test comments\n\n* PYTHON-5986 Remove changelog entry",
+      "url": "https://github.com/mongodb/mongo-python-driver/commit/1e7a56db4649b14c4c9a6ac20aa4a8d0d1bb238a"
+    },
+    "pull_requests": [
+      {
+        "status": "ok",
+        "number": 3066,
+        "url": "https://github.com/mongodb/mongo-python-driver/pull/3066",
+        "title": "Prep 4.18.2 release",
+        "body": "<!-- Thanks for contributing! -->\r\n<!-- Please ensure that the title of the PR is in the following form:\r\nPYTHON-XXXX Issue Title\r\n\r\nIf you are an external contributor and there is no JIRA ticket associated with your change, then use your best judgement\r\nfor the PR title. A MongoDB employee will create a JIRA ticket and edit the name and links as appropriate.\r\n\r\nNote on AI Contributions:\r\nWe only accept pull requests that are authored and submitted by human contributors who fully understand the changes they are proposing.\r\nAll contributions must be written and understood by human contributors. Please read about our policy in our contributing guide.\r\n-->\r\n<!-- Replace XXXX with the ticket number. If you do not have a ticket (external contributors), you may leave PYTHON-XXXX;\r\na MongoDB employee will create a JIRA ticket and update the PR title/links as appropriate. -->\r\nPYTHON-XXXX\r\n\r\n## Changes in this PR\r\n<!-- What changes did you make to the code? What new APIs (public or private) were added, removed, or edited to generate\r\nthe desired outcome explained in the above summary? -->\r\n\r\n## Test Plan\r\n<!-- How did you test the code? If you added unit tests, you can say that. If you didn’t introduce unit tests, explain why.\r\nAll code should be tested in some way – so please list what your validation strategy was. -->\r\n\r\n## Checklist\r\n<!-- Do not delete the items provided on this checklist. -->\r\n\r\n### Checklist for Author\r\n- [ ] Did you update the changelog (if necessary)?\r\n- [ ] Is there test coverage?\r\n- [ ] Is any followup work tracked in a JIRA ticket? If so, add link(s).\r\n\r\n### Checklist for Reviewer\r\n- [ ] Does the title of the PR reference a JIRA Ticket?\r\n- [ ] Do you fully understand the implementation? (Would you be comfortable explaining how this code works to someone else?)\r\n- [ ] Is all relevant documentation (README or docstring) updated?\r\n",
+        "merged_at": "2026-09-24T16:41:08Z",
+        "merge_commit_sha": "640dd2383a1a2fb1a10e5222d50ebc0b22a61bd7"
+      }
+    ],
+    "pull_requests_status": "ok",
+    "enriched_at": "2026-11-14T00:21:45+00:00",
+    "note": "Human-written context from OSV and the project's git history. Answer-bearing: never include in model prompts."
+  }
+}

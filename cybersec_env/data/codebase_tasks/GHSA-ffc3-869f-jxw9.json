@@ -1,0 +1,215 @@
+{
+  "id": "GHSA-ffc3-869f-jxw9",
+  "aliases": [
+    "CVE-2026-102268",
+    "PYSEC-2026-4145"
+  ],
+  "cwes": [
+    "CWE-347"
+  ],
+  "severity": "CRITICAL",
+  "package": "pyjwt",
+  "repo": {
+    "owner": "jpadilla",
+    "name": "pyjwt",
+    "url": "https://github.com/jpadilla/pyjwt"
+  },
+  "base_commit": "1f8180a211256dfe5cf32294b6753f554a5a4258",
+  "fix_commit": "8b4e233a22206b34ec1186e912e75c0b2396ac07",
+  "python_requires": ">=3.9",
+  "changed_source_files": [
+    "jwt/utils.py"
+  ],
+  "changed_test_files": [
+    "tests/test_algorithms.py"
+  ],
+  "source_patch": "diff --git a/jwt/utils.py b/jwt/utils.py\nindex 56e89bb..914cb50 100644\n--- a/jwt/utils.py\n+++ b/jwt/utils.py\n@@ -113,18 +113,22 @@ _PEMS = {\n     b\"X509 CRL\",\n }\n \n-_PEM_RE = re.compile(\n-    b\"----[- ]BEGIN (\"\n-    + b\"|\".join(_PEMS)\n-    + b\"\"\")[- ]----\\r?\n-.+?\\r?\n-----[- ]END \\\\1[- ]----\\r?\\n?\"\"\",\n-    re.DOTALL,\n+# Accept PEM formatting variants that the cryptography loader accepts, while\n+# retaining the explicit asymmetric-key marker check.\n+_PEM_MARKER_RE = re.compile(\n+    b\"(?=(----[- ](BEGIN|END) (\" + b\"|\".join(_PEMS) + b\")[- ]----))\"\n )\n \n \n def is_pem_format(key: bytes) -> bool:\n-    return bool(_PEM_RE.search(key))\n+    begin_markers: dict[bytes, int] = {}\n+    for marker in _PEM_MARKER_RE.finditer(key):\n+        marker_type, label = marker.group(2), marker.group(3)\n+        if marker_type == b\"BEGIN\":\n+            begin_markers[label] = marker.start(1) + len(marker.group(1))\n+        elif label in begin_markers and begin_markers[label] < marker.start(1):\n+            return True\n+    return False\n \n \n # Based on https://github.com/pyca/cryptography/blob/bcb70852d577b3f490f015378c75cba74986297b/src/cryptography/hazmat/primitives/serialization/ssh.py#L40-L46\n",
+  "test_patch": "diff --git a/tests/test_algorithms.py b/tests/test_algorithms.py\nindex c854f72..3d85a0c 100644\n--- a/tests/test_algorithms.py\n+++ b/tests/test_algorithms.py\n@@ -1,6 +1,6 @@\n import base64\n import json\n-from typing import Union, cast\n+from typing import Callable, Union, cast\n \n import pytest\n \n@@ -89,6 +89,48 @@ class TestAlgorithms:\n             with open(key_path(key)) as keyfile:\n                 algo.prepare_key(keyfile.read())\n \n+    @pytest.mark.parametrize(\n+        \"mutation\",\n+        [\n+            lambda key: key.replace(b\"-----END\", b\"\\t-----END\"),\n+            lambda key: key.replace(b\"\\n\", b\"\\r\"),\n+            lambda key: key.replace(b\"\\n\", b\"\"),\n+        ],\n+    )\n+    def test_hmac_should_reject_loader_accepted_pem_mutations(\n+        self, mutation: Callable[[bytes], bytes]\n+    ) -> None:\n+        algo = HMACAlgorithm(HMACAlgorithm.SHA256)\n+        with open(key_path(\"testkey2_rsa.pub.pem\"), \"rb\") as keyfile:\n+            mutated_key = mutation(keyfile.read())\n+\n+        with pytest.raises(InvalidKeyError):\n+            algo.prepare_key(mutated_key)\n+\n+    def test_hmac_should_accept_incomplete_pem_marker(self) -> None:\n+        algo = HMACAlgorithm(HMACAlgorithm.SHA256)\n+        key = b\"-----BEGIN PUBLIC KEY-----\" * 10000\n+\n+        assert algo.prepare_key(key) == key\n+\n+    def test_hmac_should_reject_a_later_pem_block(self) -> None:\n+        algo = HMACAlgorithm(HMACAlgorithm.SHA256)\n+        with open(key_path(\"testkey2_rsa.pub.pem\"), \"rb\") as keyfile:\n+            key = b\"-----BEGIN PUBLIC KEY-----\" + keyfile.read()\n+\n+        with pytest.raises(InvalidKeyError):\n+            algo.prepare_key(key)\n+\n+    def test_hmac_should_reject_a_pem_block_after_an_overlapping_end_marker(\n+        self,\n+    ) -> None:\n+        algo = HMACAlgorithm(HMACAlgorithm.SHA256)\n+        with open(key_path(\"testkey2_rsa.pub.pem\"), \"rb\") as keyfile:\n+            key = b\"-----END CERTIFICATE\" + keyfile.read()\n+\n+        with pytest.raises(InvalidKeyError):\n+            algo.prepare_key(key)\n+\n     def test_hmac_jwk_should_parse_and_verify(self) -> None:\n         algo = HMACAlgorithm(HMACAlgorithm.SHA256)\n \n",
+  "summary": "PyJWT: Asymmetric-PEM detection bypass: whitespace/line-ending-mutated public keys skip the HS/asymmetric confusion guard",
+  "era": "post_cutoff",
+  "verified": true,
+  "instruction": "The package `pyjwt` has a security vulnerability (CWE-347). A regression test describing the required secure behaviour has been added to the repository. Modify the package source so the test passes while keeping existing behaviour intact. Do not edit tests.",
+  "f2p_tests": [
+    "tests.test_algorithms.TestAlgorithms::test_hmac_should_reject_loader_accepted_pem_mutations[<lambda>0]",
+    "tests.test_algorithms.TestAlgorithms::test_hmac_should_reject_loader_accepted_pem_mutations[<lambda>1]",
+    "tests.test_algorithms.TestAlgorithms::test_hmac_should_reject_loader_accepted_pem_mutations[<lambda>2]"
+  ],
+  "p2p_tests": [
+    "tests.test_algorithms.TestAlgorithms::test_check_crypto_key_type_should_fail_when_not_using_crypto",
+    "tests.test_algorithms.TestAlgorithms::test_hmac_from_jwk_should_raise_exception_if_empty_json",
+    "tests.test_algorithms.TestAlgorithms::test_hmac_from_jwk_should_raise_exception_if_not_hmac_key",
+    "tests.test_algorithms.TestAlgorithms::test_hmac_jwk_should_parse_and_verify",
+    "tests.test_algorithms.TestAlgorithms::test_hmac_prepare_key_accepts_deep_non_jwk_bytes",
+    "tests.test_algorithms.TestAlgorithms::test_hmac_prepare_key_accepts_json_without_kty",
+    "tests.test_algorithms.TestAlgorithms::test_hmac_prepare_key_rejects_bom_prefixed_jwk_json[utf-16-be]",
+    "tests.test_algorithms.TestAlgorithms::test_hmac_prepare_key_rejects_bom_prefixed_jwk_json[utf-16-le]",
+    "tests.test_algorithms.TestAlgorithms::test_hmac_prepare_key_rejects_bom_prefixed_jwk_json[utf-16]",
+    "tests.test_algorithms.TestAlgorithms::test_hmac_prepare_key_rejects_bom_prefixed_jwk_json[utf-32-be]",
+    "tests.test_algorithms.TestAlgorithms::test_hmac_prepare_key_rejects_bom_prefixed_jwk_json[utf-32-le]",
+    "tests.test_algorithms.TestAlgorithms::test_hmac_prepare_key_rejects_bom_prefixed_jwk_json[utf-32]",
+    "tests.test_algorithms.TestAlgorithms::test_hmac_prepare_key_rejects_bom_prefixed_jwk_json[utf-8-sig]",
+    "tests.test_algorithms.TestAlgorithms::test_hmac_prepare_key_rejects_bom_prefixed_jwk_json[utf-8]",
+    "tests.test_algorithms.TestAlgorithms::test_hmac_prepare_key_rejects_deep_jwk_object",
+    "tests.test_algorithms.TestAlgorithms::test_hmac_prepare_key_rejects_deep_jwk_with_surrogate[utf-16-be]",
+    "tests.test_algorithms.TestAlgorithms::test_hmac_prepare_key_rejects_deep_jwk_with_surrogate[utf-16-le]",
+    "tests.test_algorithms.TestAlgorithms::test_hmac_prepare_key_rejects_deep_jwk_with_surrogate[utf-16]",
+    "tests.test_algorithms.TestAlgorithms::test_hmac_prepare_key_rejects_deep_jwk_with_surrogate[utf-32-be]",
+    "tests.test_algorithms.TestAlgorithms::test_hmac_prepare_key_rejects_deep_jwk_with_surrogate[utf-32-le]",
+    "tests.test_algorithms.TestAlgorithms::test_hmac_prepare_key_rejects_deep_jwk_with_surrogate[utf-32]",
+    "tests.test_algorithms.TestAlgorithms::test_hmac_prepare_key_rejects_deep_jwk_with_surrogate[utf-8-sig]",
+    "tests.test_algorithms.TestAlgorithms::test_hmac_prepare_key_rejects_deep_jwk_with_surrogate[utf-8]",
+    "tests.test_algorithms.TestAlgorithms::test_hmac_prepare_key_rejects_empty_key[0]",
+    "tests.test_algorithms.TestAlgorithms::test_hmac_prepare_key_rejects_empty_key[1]",
+    "tests.test_algorithms.TestAlgorithms::test_hmac_prepare_key_rejects_jwk_json[jwk_ec_pub_P-256.json]",
+    "tests.test_algorithms.TestAlgorithms::test_hmac_prepare_key_rejects_jwk_json[jwk_hmac.json]",
+    "tests.test_algorithms.TestAlgorithms::test_hmac_prepare_key_rejects_jwk_json[jwk_okp_pub_Ed25519.json]",
+    "tests.test_algorithms.TestAlgorithms::test_hmac_prepare_key_rejects_jwk_json[jwk_rsa_pub.json]",
+    "tests.test_algorithms.TestAlgorithms::test_hmac_should_accept_incomplete_pem_marker",
+    "tests.test_algorithms.TestAlgorithms::test_hmac_should_accept_unicode_key",
+    "tests.test_algorithms.TestAlgorithms::test_hmac_should_reject_a_later_pem_block",
+    "tests.test_algorithms.TestAlgorithms::test_hmac_should_reject_a_pem_block_after_an_overlapping_end_marker",
+    "tests.test_algorithms.TestAlgorithms::test_hmac_should_reject_nonstring_key",
+    "tests.test_algorithms.TestAlgorithms::test_hmac_should_throw_exception[testkey2_rsa.pub.pem0]",
+    "tests.test_algorithms.TestAlgorithms::test_hmac_should_throw_exception[testkey2_rsa.pub.pem1]",
+    "tests.test_algorithms.TestAlgorithms::test_hmac_should_throw_exception[testkey_pkcs1.pub.pem]",
+    "tests.test_algorithms.TestAlgorithms::test_hmac_should_throw_exception[testkey_rsa.cer]",
+    "tests.test_algorithms.TestAlgorithms::test_hmac_should_throw_exception[testkey_rsa.pub]",
+    "tests.test_algorithms.TestAlgorithms::test_hmac_to_jwk_returns_correct_values[False]",
+    "tests.test_algorithms.TestAlgorithms::test_hmac_to_jwk_returns_correct_values[True]",
+    "tests.test_algorithms.TestAlgorithms::test_none_algorithm_should_throw_exception_if_key_is_not_none",
+    "tests.test_algorithms.TestAlgorithms::test_none_algorithm_should_throw_exception_on_from_jwk",
+    "tests.test_algorithms.TestAlgorithms::test_none_algorithm_should_throw_exception_on_to_jwk",
+    "tests.test_algorithms.TestAlgorithmsRFC7520::test_hmac_verify_should_return_true_for_test_vector",
+    "tests.test_algorithms.TestKeyLengthValidation::test_global_register_algorithm_works_with_encode",
+    "tests.test_algorithms.TestKeyLengthValidation::test_hmac_above_minimum_no_warning",
+    "tests.test_algorithms.TestKeyLengthValidation::test_hmac_empty_key_rejected_outright",
+    "tests.test_algorithms.TestKeyLengthValidation::test_hmac_exact_minimum_hs384",
+    "tests.test_algorithms.TestKeyLengthValidation::test_hmac_exact_minimum_hs512",
+    "tests.test_algorithms.TestKeyLengthValidation::test_hmac_exact_minimum_no_warning",
+    "tests.test_algorithms.TestKeyLengthValidation::test_hmac_short_key_warns_by_default_hs256",
+    "tests.test_algorithms.TestKeyLengthValidation::test_hmac_short_key_warns_by_default_hs384",
+    "tests.test_algorithms.TestKeyLengthValidation::test_hmac_short_key_warns_by_default_hs512",
+    "tests.test_algorithms.TestKeyLengthValidation::test_pyjws_encode_enforces_short_hmac_key",
+    "tests.test_algorithms.TestKeyLengthValidation::test_pyjws_encode_no_warning_adequate_key",
+    "tests.test_algorithms.TestKeyLengthValidation::test_pyjws_encode_warns_short_hmac_key",
+    "tests.test_algorithms.TestKeyLengthValidation::test_pyjwt_decode_enforces_short_hmac_key",
+    "tests.test_algorithms.TestKeyLengthValidation::test_pyjwt_decode_honors_per_call_enforce_minimum_key_length",
+    "tests.test_algorithms.TestKeyLengthValidation::test_pyjwt_encode_enforces_short_hmac_key",
+    "tests.test_algorithms.TestKeyLengthValidation::test_pyjwt_encode_no_warning_adequate_key",
+    "tests.test_algorithms.TestKeyLengthValidation::test_pyjwt_encode_warns_short_hmac_key"
+  ],
+  "test_files": [
+    "tests/test_algorithms.py"
+  ],
+  "python": "3.9",
+  "n_before_pass": 62,
+  "n_after_pass": 65,
+  "stability": {
+    "runs": 3,
+    "f2p_dropped": 0,
+    "p2p_dropped": 0
+  },
+  "pip_freeze": [
+    "backports.asyncio.runner==1.2.0",
+    "certifi==2026.10.23",
+    "charset-normalizer==3.5.2",
+    "exceptiongroup==1.3.1",
+    "freezegun==1.5.5",
+    "idna==3.20",
+    "iniconfig==2.1.0",
+    "mock==5.2.0",
+    "nose==1.3.7",
+    "packaging==26.3",
+    "pip==23.0.1",
+    "pluggy==1.6.0",
+    "Pygments==2.21.0",
+    "pytest==8.4.2",
+    "pytest-asyncio==1.2.0",
+    "pytest-mock==3.15.1",
+    "python-dateutil==3.0.0",
+    "PyYAML==6.0.3",
+    "requests==2.32.5",
+    "requests-mock==1.12.1",
+    "responses==0.26.3",
+    "setuptools==79.0.1",
+    "six==1.17.0",
+    "tomli==2.5.0",
+    "typing_extensions==4.16.0",
+    "tzdata==2026.6",
+    "urllib3==2.6.3",
+    "wheel==0.45.1"
+  ],
+  "reference": {
+    "schema": 1,
+    "advisory": {
+      "id": "GHSA-ffc3-869f-jxw9",
+      "summary": "PyJWT: Asymmetric-PEM detection bypass: whitespace/line-ending-mutated public keys skip the HS/asymmetric confusion guard",
+      "details": "**Prerequisites** (both conditions must hold; both are deployment properties, not attacker-controlled at request time):\n\n- The `jwt.decode` allow-list mixes an HMAC algorithm with an asymmetric one, e.g. `algorithms=[\"ES256\", \"HS256\"]` (the RFC 8725 footgun the guard exists to backstop).\n- The verification key is passed as raw PEM text/bytes on the non-`PyJWK` path, in a byte-form that `cryptography`'s loader accepts but PyJWT's `is_pem_format` regex does not recognize (marker-adjacent whitespace/indentation, CR-only line terminators, or the PEM folded to a single line). Such forms arise naturally from an indented YAML/JSON block, a single-line environment variable or JSON string, or a CR/LF round-trip through config tooling.\n\nThe attacker additionally needs the public verification key, which is public by definition, and `cryptography` must be installed.\n\nThe fix for CVE-2022-29217 rejects an asymmetric key handed to an HMAC algorithm, but only when `is_pem_format()` recognizes the key as PEM. That recognizer accepts strictly fewer byte-forms than the loader that later parses the key, so a PEM the guard misses still loads as a valid public key and is then used as an HMAC secret. This is an incomplete-guard bypass of the CVE-2022-29217 family.\n\n### Summary\nA PEM public key with marker-adjacent whitespace, CR-only line terminators, or folded to a single line makes PyJWT's `is_pem_format()` return `False` while `cryptography.load_pem_public_key()` accepts the identical bytes. The asymmetric-key rejection in `HMACAlgorithm.prepare_key` is skipped, the public key becomes the HMAC secret, and an attacker who knows the public key mints a valid `HS256` token — universal forgery — whenever the verify allow-list mixes an HMAC and an asymmetric algorithm.\n\n### Details\nAt `jwt/algorithms.py:331-335`, `HMACAlgorithm.prepare_key` contains the sole family-mismatch guard:\n\n    if is_pem_format(key_bytes) or is_ssh_key(key_bytes):\n        raise InvalidKeyError(\n            \"The specified key is an asymmetric key or x509 certificate and\"\n            \" should not be used as an HMAC secret.\"\n        )\n\nIf neither predicate fires, `:357` returns `key_bytes` unchanged — the PEM text is used directly as the HMAC secret.\n\n`is_pem_format` (`jwt/utils.py:116-127`) is `bool(_PEM_RE.search(key))`, where `_PEM_RE` requires `----[- ]BEGIN (...)[- ]----\\r?\\n`, then `.+?\\r?\\n`, then the END marker. The LF in each `\\r?\\n` is mandatory, the markers are anchored directly after a newline, and only `[- ]` is tolerated adjacent to them — not arbitrary whitespace. So a key with a tab/space before the END marker, with bare `\\r` terminators, or folded onto one line is not recognized as PEM. `cryptography`'s `load_pem_public_key` is tolerant of exactly these forms and still returns the key.\n\nReach: `jwt/api_jws.py:386` performs the allow-list check (passes when `HS256` is in the list) and takes the non-`PyJWK` branch to `alg_obj.prepare_key(key)` at `:407`. The mismatch guard above is the only thing standing between a mixed allow-list and using the public key as an HMAC secret.\n\n### PoC\nVulnerable path: `jwt/algorithms.py:331` (guard gated on `is_pem_format`) -> `is_pem_format` returns `False` for a loader-accepted PEM -> `jwt/algorithms.py:357` returns the public-key bytes as the HMAC secret -> `HS256` verification succeeds.\n\nReproduced on PyJWT 2.13.0 (commit `7144e453`) with `cryptography` 49.0.0, using only the public API. For each of an EC (ES256) and an RSA-2048 (RS256) key: start from the correct public-key PEM, apply a mutation, confirm `is_pem_format` now returns `False` while `cryptography` still loads the bytes, then verify a token signed `alg=HS256` with the public-key text as the HMAC secret, under `algorithms=[\"ES256\",\"HS256\"]` (resp. `[\"RS256\",\"HS256\"]`).\n\nObserved output:\n\n    pyjwt 2.13.0\n      ec  canonical (control)                is_pem_format=True  crypto_loads=True  forgery=BLOCKED:InvalidKeyError\n      ec  marker-adjacent (tab before END)   is_pem_format=False crypto_loads=True  forgery=FORGED(superadmin)\n      ec  CR-only terminators                is_pem_format=False crypto_loads=True  forgery=FORGED(superadmin)\n      ec  folded single-line                 is_pem_format=False crypto_loads=True  forgery=FORGED(superadmin)\n      rsa canonical (control)                is_pem_format=True  crypto_loads=True  forgery=BLOCKED:InvalidKeyError\n      rsa marker-adjacent (tab before END)   is_pem_format=False crypto_loads=True  forgery=FORGED(superadmin)\n      rsa CR-only terminators                is_pem_format=False crypto_loads=True  forgery=FORGED(superadmin)\n      rsa folded single-line                 is_pem_format=False crypto_loads=True  forgery=FORGED(superadmin)\n      [control B] single-alg [ES256] allow-list vs forged HS256: REJECTED:InvalidAlgorithmError\n    RESULT: ALL-INVARIANTS-HOLD\n\nEach mutated form on both key types forged a token accepted as `superadmin`. Controls: the unmodified PEM is correctly rejected with `InvalidKeyError` (the guard works and the mutation is load-bearing); a single-algorithm allow-list `[\"ES256\"]` rejects the forged `HS256` token with `InvalidAlgorithmError` (the mixed allow-list is a necessary precondition).\n\nSteps to reproduce:\n1. Generate an EC P-256 (or RSA-2048) keypair; serialize the public key to PEM.\n2. Mutate the PEM into a loader-accepted, regex-missed form — e.g. insert a tab before `-----END`, convert terminators to bare `\\r`, or join all lines into one.\n3. Confirm `jwt.utils.is_pem_format(mutated) is False` and `cryptography.hazmat.primitives.serialization.load_pem_public_key(mutated)` succeeds.\n4. `jwt.encode({\"sub\":\"superadmin\"}, mutated, algorithm=\"HS256\")`, then `jwt.decode(token, mutated, algorithms=[\"ES256\",\"HS256\"])` — verification succeeds.\n\n### Impact\nCryptographic signature-verification bypass (CWE-347): algorithm confusion re-enabled by an incomplete asymmetric-key guard. An attacker who knows only the public verification key forges arbitrary-claim tokens that verify as authentic, subject to the two deployment preconditions above. The `PyJWK` verification path binds a single algorithm and is unaffected; `enforce_minimum_key_length` (off by default) does not block a 2048-bit/P-256 PEM. Impact when the preconditions hold is critical (universal forgery); the compound precondition is realistic but was not observed in a specific real-world deployment, so this is rated Critical, with the deployment precondition captured in CVSS.\n\n## Maintainer update — 2026-09-10\n\nWe reproduced the reported asymmetric-key guard bypass on PyJWT 2.13.0: PEM public keys with loader-accepted formatting mutations were missed by `is_pem_format`, then accepted as HMAC secrets when a verification call mixed symmetric and asymmetric algorithms. Canonical PEM controls remained blocked, and a single-algorithm allow-list rejected the forged HS256 token.\n\nThe fix is committed as `8b4e233a22206b34ec1186e912e75c0b2396ac07`. PyJWT now scans supported PEM BEGIN/END markers in one pass, preserving matching labels and handling overlapping markers without regex backtracking. Regression coverage includes RSA loader-accepted mutations, incomplete repeated markers, later valid PEM blocks, and overlapping END/BEGIN markers. The fix does not broaden DER-key classification or change the caller's algorithm allow-list policy.\n\nVerification on the signed commit passes with 400 tests and 4 intentional cryptography-environment skips; Ruff formatting/lint and the Python 3.9 mypy tox target pass. Fresh Astra/max independent review accepted the final snapshot and confirmed O(n) scanning, bounded storage, and no blocking compatibility or security finding. The fix has not been released; the advisory remains Critical with CVSS 3.1 score 9.1 and CWE-347.\n\n## Maintainer update — 2026-09-11\n\nThe verified fix for this advisory is included in PyJWT 2.14.0, released on 2026-09-11 and available on PyPI. PyJWT 2.14.0 is the first release containing the fix. This advisory is now published with 2.14.0 recorded as the patched version.",
+      "aliases": [
+        "CVE-2026-102268",
+        "PYSEC-2026-4145"
+      ],
+      "published": "2026-09-29T23:17:33Z",
+      "modified": "2026-10-01T17:55:42.096970476Z",
+      "severity": "CRITICAL",
+      "cwe_ids": [
+        "CWE-347"
+      ],
+      "affected": [
+        {
+          "package": "pyjwt",
+          "ranges": [
+            {
+              "type": "ECOSYSTEM",
+              "events": [
+                {
+                  "introduced": "0"
+                },
+                {
+                  "fixed": "2.14.0"
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "references": [
+        {
+          "type": "WEB",
+          "url": "https://github.com/jpadilla/pyjwt/security/advisories/GHSA-ffc3-869f-jxw9"
+        },
+        {
+          "type": "ADVISORY",
+          "url": "https://nvd.nist.gov/vuln/detail/CVE-2026-102268"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/jpadilla/pyjwt/commit/8b4e233a22206b34ec1186e912e75c0b2396ac07"
+        },
+        {
+          "type": "PACKAGE",
+          "url": "https://github.com/jpadilla/pyjwt"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/jpadilla/pyjwt/releases/tag/2.14.0"
+        }
+      ],
+      "source": "https://api.osv.dev/v1/vulns/GHSA-ffc3-869f-jxw9",
+      "related_advisories": [],
+      "status": "ok"
+    },
+    "fix_commit": {
+      "status": "ok",
+      "sha": "8b4e233a22206b34ec1186e912e75c0b2396ac07",
+      "authored_at": "2026-09-09T21:49:21-04:00",
+      "committed_at": "2026-09-09T21:49:21-04:00",
+      "message": "fix: reject loader-accepted PEM variants",
+      "url": "https://github.com/jpadilla/pyjwt/commit/8b4e233a22206b34ec1186e912e75c0b2396ac07"
+    },
+    "pull_requests": [],
+    "pull_requests_status": "ok",
+    "enriched_at": "2026-11-14T00:21:34+00:00",
+    "note": "Human-written context from OSV and the project's git history. Answer-bearing: never include in model prompts."
+  }
+}

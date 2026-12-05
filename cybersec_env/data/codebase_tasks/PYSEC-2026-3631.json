@@ -1,0 +1,372 @@
+{
+  "id": "PYSEC-2026-3631",
+  "aliases": [
+    "CVE-2026-12481",
+    "GHSA-5gwj-m78q-7pq3"
+  ],
+  "cwes": [
+    "unknown"
+  ],
+  "severity": "CVSS:3.0/AV:N/AC:L/PR:N/UI:R/S:U/C:H/I:H/A:H",
+  "package": "keras",
+  "repo": {
+    "owner": "keras-team",
+    "name": "keras",
+    "url": "https://github.com/keras-team/keras"
+  },
+  "base_commit": "5798af8d3ba329511acced3cd622e863e42fe2ec",
+  "fix_commit": "55888d3becbdbb45dc16a55b489900f911e2dde5",
+  "python_requires": ">=3.11",
+  "changed_source_files": [
+    "keras/src/layers/core/lambda_layer.py",
+    "keras/src/utils/torch_utils.py"
+  ],
+  "changed_test_files": [
+    "keras/src/layers/core/lambda_layer_test.py",
+    "keras/src/utils/torch_utils_test.py"
+  ],
+  "source_patch": "diff --git a/keras/src/layers/core/lambda_layer.py b/keras/src/layers/core/lambda_layer.py\nindex f782f4e..e4232c1 100644\n--- a/keras/src/layers/core/lambda_layer.py\n+++ b/keras/src/layers/core/lambda_layer.py\n@@ -181,7 +181,16 @@ class Lambda(Layer):\n \n     @classmethod\n     def from_config(cls, config, custom_objects=None, safe_mode=None):\n-        safe_mode = safe_mode or serialization_lib.in_safe_mode()\n+        # When `safe_mode` is unset, fall back to the ambient deserialization\n+        # scope, treating an unset scope as safe. This fails closed so that\n+        # deserializing a `Lambda` outside of a `SafeModeScope` (e.g. a direct\n+        # `from_config` call) does not silently allow arbitrary code execution.\n+        effective_safe_mode = (\n+            safe_mode\n+            if safe_mode is not None\n+            else serialization_lib.in_safe_mode()\n+        )\n+        safe_mode = effective_safe_mode is not False\n         fn_config = config[\"function\"]\n         if (\n             isinstance(fn_config, dict)\ndiff --git a/keras/src/utils/torch_utils.py b/keras/src/utils/torch_utils.py\nindex f6ac7f0..adaf130 100644\n--- a/keras/src/utils/torch_utils.py\n+++ b/keras/src/utils/torch_utils.py\n@@ -163,11 +163,19 @@ class TorchModuleWrapper(Layer):\n         return {**base_config, **config}\n \n     @classmethod\n-    def from_config(cls, config):\n+    def from_config(cls, config, custom_objects=None, safe_mode=None):\n         import torch\n \n         if \"module\" in config:\n-            if in_safe_mode():\n+            # When `safe_mode` is unset, fall back to the ambient\n+            # deserialization scope, treating an unset scope (`in_safe_mode()`\n+            # is `None`, e.g. a direct `from_config` call) as safe. This fails\n+            # closed so that the `torch.load()` pickle is not deserialized\n+            # unless safe mode was explicitly disabled.\n+            effective_safe_mode = (\n+                safe_mode if safe_mode is not None else in_safe_mode()\n+            )\n+            if effective_safe_mode is not False:\n                 raise ValueError(\n                     \"Requested the deserialization of a `torch.nn.Module` \"\n                     \"object via `torch.load()`. This carries a potential risk \"\n",
+  "test_patch": "diff --git a/keras/src/layers/core/lambda_layer_test.py b/keras/src/layers/core/lambda_layer_test.py\nindex 4969da3..a586c6a 100644\n--- a/keras/src/layers/core/lambda_layer_test.py\n+++ b/keras/src/layers/core/lambda_layer_test.py\n@@ -80,6 +80,14 @@ class LambdaTest(testing.TestCase):\n         output = layer(2 * np.ones((2, 3)))\n         self.assertAllClose(4 * np.ones((2, 3)), output)\n \n+    def test_from_config_fails_closed_without_safe_mode_scope(self):\n+        # Without an ambient `SafeModeScope` and without an explicit\n+        # `safe_mode`, deserializing a lambda `function` must be refused by\n+        # default rather than silently loading the marshalled bytecode.\n+        config = layers.Lambda(lambda x: x**2).get_config()\n+        with self.assertRaisesRegex(ValueError, \"Lambda\"):\n+            layers.Lambda.from_config(config)\n+\n     def test_correctness_lambda_shape(self):\n         layer = layers.Lambda(lambda x: x**2, output_shape=lambda x: x)\n         output = layer(2 * np.ones((2, 3)))\ndiff --git a/keras/src/utils/torch_utils_test.py b/keras/src/utils/torch_utils_test.py\nindex f3f39a1..41b0e99 100644\n--- a/keras/src/utils/torch_utils_test.py\n+++ b/keras/src/utils/torch_utils_test.py\n@@ -12,6 +12,7 @@ from keras.src import models\n from keras.src import saving\n from keras.src import testing\n from keras.src.backend.torch.core import get_device\n+from keras.src.saving.serialization_lib import SafeModeScope\n from keras.src.utils.torch_utils import TorchModuleWrapper\n \n \n@@ -233,11 +234,30 @@ class TorchUtilsTest(testing.TestCase):\n     def test_from_config(self):\n         module = torch.nn.Sequential(torch.nn.Linear(2, 4))\n         mw = TorchModuleWrapper(module)\n-        config = mw.get_config()\n-        new_mw = TorchModuleWrapper.from_config(config)\n+\n+        # Deserializing the embedded `torch.load()` pickle requires safe mode to\n+        # be explicitly disabled (it fails closed otherwise). It can be disabled\n+        # via the `safe_mode` argument...\n+        new_mw = TorchModuleWrapper.from_config(\n+            mw.get_config(), safe_mode=False\n+        )\n         for ref_w, new_w in zip(mw.get_weights(), new_mw.get_weights()):\n             self.assertAllClose(new_w, ref_w, atol=1e-5)\n \n+        # ...or an ambient `SafeModeScope`.\n+        with SafeModeScope(safe_mode=False):\n+            new_mw = TorchModuleWrapper.from_config(mw.get_config())\n+        for ref_w, new_w in zip(mw.get_weights(), new_mw.get_weights()):\n+            self.assertAllClose(new_w, ref_w, atol=1e-5)\n+\n+    def test_from_config_fails_closed_without_safe_mode_scope(self):\n+        # Without an ambient `SafeModeScope`, deserializing the embedded\n+        # `torch.load()` pickle must be refused by default.\n+        module = torch.nn.Sequential(torch.nn.Linear(2, 4))\n+        config = TorchModuleWrapper(module).get_config()\n+        with self.assertRaisesRegex(ValueError, \"torch.load\"):\n+            TorchModuleWrapper.from_config(config)\n+\n     def test_build_model(self):\n         x = keras.Input([4])\n         z = TorchModuleWrapper(torch.nn.Linear(4, 8), output_shape=[None, 8])(x)\n",
+  "summary": "Keras: Lambda deserialization can bypass safe mode and execute code",
+  "era": "post_cutoff",
+  "verified": true,
+  "instruction": "The package `keras` has a security vulnerability (unknown). A regression test describing the required secure behaviour has been added to the repository. Modify the package source so the test passes while keeping existing behaviour intact. Do not edit tests.",
+  "f2p_tests": [
+    "keras.src.layers.core.lambda_layer_test.LambdaTest::test_from_config_fails_closed_without_safe_mode_scope"
+  ],
+  "p2p_tests": [
+    "keras.src.layers.core.lambda_layer_test.LambdaTest::test_correctness",
+    "keras.src.layers.core.lambda_layer_test.LambdaTest::test_correctness_lambda_shape",
+    "keras.src.layers.core.lambda_layer_test.LambdaTest::test_lambda_basics"
+  ],
+  "test_files": [
+    "keras/src/layers/core/lambda_layer_test.py",
+    "keras/src/utils/torch_utils_test.py"
+  ],
+  "python": "3.11",
+  "n_before_pass": 3,
+  "n_after_pass": 4,
+  "stability": {
+    "runs": 3,
+    "f2p_dropped": 0,
+    "p2p_dropped": 0
+  },
+  "pip_freeze": [
+    "absl-py==2.5.1",
+    "ai-edge-litert==2.3.0",
+    "ai-edge-quantizer==0.10.1",
+    "aiofiles==25.1.0",
+    "aiohappyeyeballs==2.7.1",
+    "aiohttp==3.14.5",
+    "aiosignal==1.4.0",
+    "annotated-doc==0.0.6",
+    "annotated-types==0.8.0",
+    "anyio==4.14.2",
+    "array_record==0.8.6",
+    "astunparse==1.6.3",
+    "attrs==26.1.0",
+    "backports.strenum==1.2.8",
+    "build==1.6.1",
+    "certifi==2026.10.23",
+    "cffi==2.1.1",
+    "cfgv==3.5.0",
+    "charset-normalizer==3.5.2",
+    "cheroot==11.1.2",
+    "chex==0.1.90",
+    "click==8.5.1",
+    "cloudpickle==3.1.2",
+    "coverage==7.17.3",
+    "cryptography==50.0.2",
+    "dataclasses-json==0.6.7",
+    "decorator==5.3.1",
+    "distlib==0.4.4",
+    "dm-tree==0.1.10",
+    "dm_pix==0.5.0",
+    "duckdb==2.0.0",
+    "einops==0.8.2",
+    "equinox==0.13.8",
+    "etils==1.15.0",
+    "execnet==2.1.2",
+    "filelock==4.2.10",
+    "fire==0.7.1",
+    "flatbuffers==25.12.19",
+    "flax==0.12.8",
+    "freezegun==1.5.5",
+    "frozenlist==1.8.0",
+    "fsspec==2026.9.0",
+    "gast==0.7.0",
+    "gcsfs==2026.10.1",
+    "google-api-core==2.44.0",
+    "google-auth==2.62.2",
+    "google-auth-oauthlib==1.5.0",
+    "google-cloud-core==2.8.0",
+    "google-cloud-storage==3.17.1",
+    "google-cloud-storage-control==1.17.0",
+    "google-crc32c==1.9.0",
+    "google-pasta==0.2.0",
+    "google-resumable-media==2.11.0",
+    "googleapis-common-protos==1.76.0",
+    "grain==0.2.19",
+    "grpc-google-iam-v1==0.14.6",
+    "grpcio==1.85.1",
+    "grpcio-status==1.85.1",
+    "gviz-api==1.10.0",
+    "h11==0.16.0",
+    "h5py==3.14.0",
+    "hf-xet==1.8.0",
+    "httpcore2==2.16.0",
+    "httpx2==2.16.0",
+    "huggingface_hub==2.4.0",
+    "humanize==4.17.0",
+    "identify==2.6.20",
+    "idna==3.20",
+    "immutabledict==4.2.1",
+    "iniconfig==2.3.1",
+    "jaraco.functools==4.6.0",
+    "jax==0.10.2",
+    "jax2onnx==0.19.0",
+    "jaxlib==0.10.2",
+    "jaxtyping==0.3.11",
+    "Jinja2==3.1.6",
+    "joblib==1.6.0",
+    "kagglehub==1.0.3",
+    "kagglesdk==0.1.38",
+    "lark==1.3.1",
+    "libclang==18.1.1",
+    "litert-converter==0.5.0",
+    "litert-lm-builder==0.19.2",
+    "litert-torch==0.10.0",
+    "Markdown==3.11.3",
+    "markdown-it-py==4.3.0",
+    "MarkupSafe==3.0.4",
+    "marshmallow==3.26.2",
+    "mdurl==0.1.2",
+    "ml_dtypes==0.6.0",
+    "mock==5.2.0",
+    "more-itertools==11.2.1",
+    "mpmath==1.3.0",
+    "msgpack==1.2.4",
+    "multidict==7.2.1",
+    "multipledispatch==1.0.0",
+    "mypy_extensions==1.2.0",
+    "namex==0.1.0",
+    "narwhals==2.28.0",
+    "netron==9.3.6",
+    "networkx==3.6.1",
+    "nodeenv==1.12.0",
+    "nose==1.3.7",
+    "numpy==2.4.6",
+    "oauthlib==4.0.1",
+    "onnx==1.23.2",
+    "onnx-ir==1.1.0",
+    "onnxruntime==1.32.0",
+    "onnxscript==0.7.2",
+    "opentelemetry-api==1.45.2",
+    "openvino==2026.4.1",
+    "openvino-telemetry==2025.2.0",
+    "opt_einsum==3.4.0",
+    "optax==0.2.9",
+    "optree==0.20.0",
+    "orbax-checkpoint==0.11.36",
+    "orbax-export==0.0.8",
+    "ordered-set==4.1.0",
+    "packaging==26.3",
+    "pandas==3.1.1",
+    "pillow==13.0.0",
+    "pip==24.0",
+    "platformdirs==4.14.5",
+    "pluggy==1.7.0",
+    "portpicker==1.6.0",
+    "pre_commit==4.7.0",
+    "propcache==0.5.4",
+    "proto-plus==1.29.0",
+    "protobuf==7.36.2",
+    "psutil==7.2.2",
+    "pyasn1==0.6.5",
+    "pyasn1_modules==0.4.2",
+    "pycparser==3.12",
+    "pydantic==2.11.10",
+    "pydantic_core==2.33.2",
+    "Pygments==2.21.0",
+    "pyproject_hooks==1.3.3",
+    "pytest==9.2.0",
+    "pytest-asyncio==1.5.0",
+    "pytest-cov==7.1.0",
+    "pytest-mock==3.17.0",
+    "pytest-xdist==3.8.0",
+    "python-dateutil==4.0.0",
+    "python-discovery==1.9.5",
+    "PyYAML==6.0.3",
+    "regex==2026.11.9",
+    "requests==2.34.2",
+    "requests-mock==1.12.1",
+    "requests-oauthlib==2.0.0",
+    "responses==0.26.3",
+    "rich==15.0.0",
+    "ruff==0.17.5",
+    "safetensors==0.8.0",
+    "scikit-learn==1.9.1",
+    "scipy==1.17.1",
+    "sentencepiece==0.2.3",
+    "setuptools==79.0.1",
+    "shellingham==1.5.4",
+    "simplejson==4.3.0",
+    "six==1.17.0",
+    "sympy==1.14.0",
+    "tabulate==0.10.0",
+    "tensorboard==2.21.0",
+    "tensorboard-data-server==0.7.2",
+    "tensorboard_plugin_profile==2.24.2",
+    "tensorflow_cpu==2.21.0",
+    "tensorstore==0.1.86",
+    "termcolor==3.3.0",
+    "tf2onnx==1.17.0",
+    "threadpoolctl==3.8.0",
+    "tokenizers==0.23.3",
+    "tomli==2.5.0",
+    "toolz==1.2.0",
+    "torch==2.14.1+cpu",
+    "torch-xla==2.9.0",
+    "torchao==0.18.0+cpu",
+    "tqdm==4.70.1",
+    "transformers==5.23.0",
+    "treescope==0.1.11",
+    "truststore==0.10.5",
+    "typer==0.29.1",
+    "typing-inspect==0.9.0",
+    "typing-inspection==0.4.2",
+    "typing_extensions==4.12.2",
+    "tzdata==2026.6",
+    "urllib3==2.8.0",
+    "uvloop==0.23.0",
+    "virtualenv==21.15.6",
+    "wadler_lindig==0.1.8",
+    "Werkzeug==3.1.9",
+    "wheel==0.46.3",
+    "wrapt==2.5.2",
+    "xdsl==0.28.0",
+    "xprof==2.24.2",
+    "yarl==1.25.1",
+    "zipp==4.1.2"
+  ],
+  "reference": {
+    "schema": 1,
+    "advisory": {
+      "id": "PYSEC-2026-3631",
+      "summary": "Keras: Lambda deserialization can bypass safe mode and execute code",
+      "details": "A vulnerability in keras-team/keras version 3.14.0 allows for arbitrary code execution due to improper handling of deserialization in the `Lambda` layer. Specifically, the `_raise_for_lambda_deserialization()` function fails to enforce the safe-mode guard when `safe_mode` is set to `None`, which is the default value when `from_config()` is called outside of a `SafeModeScope` context. This logic error conflates `None` (unset/default-deny) with `False` (explicitly disabled), bypassing the guard and allowing attacker-controlled `marshal` bytecode to be deserialized. Affected call sites include `keras.layers.deserialize(config)`, `keras.models.clone_model(model)`, and any direct invocation of `Lambda.from_config(config)` without an enclosing `SafeModeScope(True)`. This vulnerability can be exploited to achieve arbitrary OS-level code execution in the context of the server or user process.",
+      "aliases": [
+        "CVE-2026-12481",
+        "GHSA-5gwj-m78q-7pq3"
+      ],
+      "published": "2026-08-10T10:43:49.135174Z",
+      "modified": "2026-08-10T11:30:11.789165677Z",
+      "severity": null,
+      "cwe_ids": [],
+      "affected": [
+        {
+          "package": "keras",
+          "ranges": [
+            {
+              "type": "ECOSYSTEM",
+              "events": [
+                {
+                  "introduced": "0"
+                },
+                {
+                  "fixed": "3.12.3"
+                },
+                {
+                  "introduced": "3.13.0"
+                },
+                {
+                  "fixed": "3.15.0"
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "references": [
+        {
+          "type": "ADVISORY",
+          "url": "https://nvd.nist.gov/vuln/detail/CVE-2026-12481"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/keras-team/keras/pull/23048"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/keras-team/keras/pull/23165"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/keras-team/keras/commit/55888d3becbdbb45dc16a55b489900f911e2dde5"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/keras-team/keras/commit/d338a45204bdc787c8b3c4a9b82c1911cd52dedf"
+        },
+        {
+          "type": "PACKAGE",
+          "url": "https://github.com/keras-team/keras"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/keras-team/keras/releases/tag/v3.12.3"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/keras-team/keras/releases/tag/v3.15.0"
+        },
+        {
+          "type": "WEB",
+          "url": "https://huntr.com/bounties/59ceaed1-c8a3-4135-8f94-169ade02823d"
+        },
+        {
+          "type": "PACKAGE",
+          "url": "https://pypi.org/project/keras"
+        },
+        {
+          "type": "ADVISORY",
+          "url": "https://github.com/advisories/GHSA-5gwj-m78q-7pq3"
+        }
+      ],
+      "source": "https://api.osv.dev/v1/vulns/PYSEC-2026-3631",
+      "related_advisories": [],
+      "status": "ok"
+    },
+    "fix_commit": {
+      "status": "ok",
+      "sha": "55888d3becbdbb45dc16a55b489900f911e2dde5",
+      "authored_at": "2026-06-11T03:23:08+08:00",
+      "committed_at": "2026-06-10T12:23:08-07:00",
+      "message": "Make Lambda and TorchModuleWrapper from_config fail closed when safe_mode is unset (#23048)\n\n* Make Lambda and TorchModuleWrapper from_config fail closed when safe_mode is unset\n\n`Lambda.from_config` computed `safe_mode = safe_mode or in_safe_mode()`, which\nis `None` (falsy) when the layer is deserialized outside of a `SafeModeScope`\nand without an explicit `safe_mode` -- for example a direct\n`keras.Model.from_config(...)` / `keras.Sequential.from_config(...)` call, or a\nlayer config that omits the `\"module\"` key and is routed through the legacy\ndeserializer. In that case the guard did not fire and the marshalled lambda\nbytecode was loaded via `func_load`, allowing arbitrary code execution.\n`TorchModuleWrapper.from_config` had the same problem with its `torch.load()`\npickle (`if in_safe_mode():`).\n\nTreat an unset safe mode as safe (fail closed), matching the handling already\nused by `TFSMLayer.from_config`: deserialization is refused unless safe mode is\nexplicitly disabled via `safe_mode=False`, `SafeModeScope(False)`, or\n`keras.config.enable_unsafe_deserialization()`. `load_model` and\n`model_from_json` are unaffected -- they already establish a `SafeModeScope`.\n\nAdds regression tests for both layers and updates the `TorchModuleWrapper`\nround-trip test to disable safe mode explicitly.\n\n* Add `safe_mode` argument to `TorchModuleWrapper.from_config`\n\nFollow the `Lambda.from_config` / `TFSMLayer.from_config` pattern: accept `custom_objects` and `safe_mode` keyword arguments. When `safe_mode` is unset, fall back to the ambient `SafeModeScope`, treating an unset scope as safe (fail closed). Update the test to exercise the explicit `safe_mode=False` argument alongside the ambient-scope path.",
+      "url": "https://github.com/keras-team/keras/commit/55888d3becbdbb45dc16a55b489900f911e2dde5"
+    },
+    "pull_requests": [
+      {
+        "status": "ok",
+        "number": 23048,
+        "url": "https://github.com/keras-team/keras/pull/23048",
+        "title": "Make Lambda and TorchModuleWrapper from_config fail closed when safe_mode is unset",
+        "body": "## Description\n\n`Lambda.from_config` computed `safe_mode = safe_mode or in_safe_mode()`, which\nevaluates to `None` (falsy) when a `Lambda` is deserialized outside of a\n`SafeModeScope` and without an explicit `safe_mode` — for example a direct\n`keras.Model.from_config(...)` / `keras.Sequential.from_config(...)` call, or a\nlayer config that omits the `\"module\"` key (which is routed through the legacy\ndeserializer). In that case the safe-mode guard did not fire and the marshalled\nlambda bytecode was loaded via `func_load`, which can execute arbitrary code.\n`TorchModuleWrapper.from_config` had the same problem with its `torch.load()`\npickle (`if in_safe_mode():`).\n\nThis makes both fail closed: an unset safe mode is treated as safe, matching the\nhandling already used by `TFSMLayer.from_config`. Deserialization is refused\nunless safe mode is explicitly disabled via `safe_mode=False`,\n`SafeModeScope(False)`, or `keras.config.enable_unsafe_deserialization()`.\n`load_model` and `model_from_json` are unaffected — they already establish a\n`SafeModeScope`, so the default loading paths behave exactly as before.\n\nAdds regression tests for both layers (deserializing outside a `SafeModeScope`\nis now refused) and updates the `TorchModuleWrapper` round-trip test to disable\nsafe mode explicitly.\n\n## Contributor Agreement\n\n- [x] I am a human, and not a bot.\n- [x] I will be responsible for responding to review comments in a timely manner.\n- [x] I will work with the maintainers to push this PR forward until submission.\n",
+        "merged_at": "2026-06-10T19:23:09Z",
+        "merge_commit_sha": "55888d3becbdbb45dc16a55b489900f911e2dde5"
+      },
+      {
+        "status": "ok",
+        "number": 23165,
+        "url": "https://github.com/keras-team/keras/pull/23165",
+        "title": "Security Fixes 3.12.3",
+        "body": "## Description\r\n<!-- Describe your changes here -->\r\n\r\n## Contributor Agreement\r\n\r\n**Please review our [AI-Assisted Contribution Policy](../CONTRIBUTING.md#ai-assisted-contribution-policy) and check all boxes below before submitting your PR for review:**\r\n\r\n- [x] I am a human, and not a bot.\r\n- [x] I will be responsible for responding to review comments in a timely manner.\r\n- [x] I will work with the maintainers to push this PR forward until submission.\r\n\r\n**Note:** Failing to adhere to this agreement may result in your future PRs no longer being reviewed.\r\n",
+        "merged_at": "2026-06-25T23:23:20Z",
+        "merge_commit_sha": "d338a45204bdc787c8b3c4a9b82c1911cd52dedf"
+      }
+    ],
+    "pull_requests_status": "ok",
+    "enriched_at": "2026-11-14T13:21:26+00:00",
+    "note": "Human-written context from OSV and the project's git history. Answer-bearing: never include in model prompts."
+  }
+}

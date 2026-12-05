@@ -1,0 +1,215 @@
+{
+  "id": "GHSA-xx4j-w367-7247",
+  "aliases": [
+    "CVE-2026-55571",
+    "PYSEC-2026-3829"
+  ],
+  "cwes": [
+    "CWE-285",
+    "CWE-306"
+  ],
+  "severity": "HIGH",
+  "package": "djust",
+  "repo": {
+    "owner": "djust-org",
+    "name": "djust",
+    "url": "https://github.com/djust-org/djust"
+  },
+  "base_commit": "3b369d0c1a5e1efd6d63ad244ef5874440675bd2",
+  "fix_commit": "1ae8aa9246b80477de7ddc4d90319a3b267bef04",
+  "python_requires": ">=3.10",
+  "changed_source_files": [
+    "python/djust/websocket.py"
+  ],
+  "changed_test_files": [
+    "python/djust/tests/test_ws_auth_close_socket.py"
+  ],
+  "source_patch": "diff --git a/python/djust/websocket.py b/python/djust/websocket.py\nindex 706cbe4..0899259 100644\n--- a/python/djust/websocket.py\n+++ b/python/djust/websocket.py\n@@ -1977,12 +1977,28 @@ class LiveViewConsumer(AsyncWebsocketConsumer):\n                 await self.close(code=4403)\n                 return\n             if redirect_url:\n+                # Auth failure (e.g. anonymous user on a login_required view).\n+                # Send the redirect frame so a browser navigates to LOGIN_URL,\n+                # THEN close the socket — otherwise a raw WS client can ignore\n+                # the navigate and keep sending events to handlers with no\n+                # authenticated session (the mount left view_instance set but\n+                # never ran mount(), and handle_event does not re-check auth).\n+                # Mirrors the PermissionDenied/4403 branch above. (Threat model\n+                # T1, docs/audits/websocket-auth-2026-06.md.)\n                 await self.send_json(\n                     {\n                         \"type\": \"navigate\",\n                         \"to\": redirect_url,\n                     }\n                 )\n+                # Clear the unmounted view so handle_event can't dispatch against\n+                # it, then close — UNLESS we're inside a multiplexed mount_batch\n+                # on a shared socket, where the navigate frame is collected into\n+                # navigate[] and closing would kill sibling mounts (the batch\n+                # reports this view as a redirect, not a bypass). (T1)\n+                self.view_instance = None\n+                if not getattr(self, \"_mounting_in_batch\", False):\n+                    await self.close(code=4403)\n                 return\n             # --- End auth check ---\n \n@@ -2003,7 +2019,16 @@ class LiveViewConsumer(AsyncWebsocketConsumer):\n                 self.view_instance, request, **params\n             )\n             if hook_redirect:\n+                # Same shape as the auth redirect above (T2): the view never\n+                # mounted (we return before mount()), so the socket is orphaned\n+                # — close it + clear view_instance so a raw client can't dispatch\n+                # events against the unmounted view. (docs/audits/websocket-auth-2026-06.md.)\n                 await self.send_json({\"type\": \"navigate\", \"to\": hook_redirect})\n+                # Same as the auth branch (T2): clear the unmounted view, and\n+                # close only when not inside a multiplexed mount_batch.\n+                self.view_instance = None\n+                if not getattr(self, \"_mounting_in_batch\", False):\n+                    await self.close(code=4403)\n                 return\n             # --- End on_mount hooks ---\n \n@@ -2525,6 +2550,13 @@ class LiveViewConsumer(AsyncWebsocketConsumer):\n             captured.append(payload)\n \n         self.send_json = _collect  # type: ignore[assignment]\n+        # Signal to handle_mount that it runs inside a multiplexed batch on a\n+        # shared socket: an auth/hook redirect must NOT close() the socket here\n+        # (that would kill sibling mounts + the collected navigate[] and\n+        # reconnect-storm the client). handle_mount still clears view_instance,\n+        # and the redirect's navigate frame is collected into navigate[] — so a\n+        # batched login-required view is reported as a redirect, not a bypass.\n+        self._mounting_in_batch = True\n         # Mount-batch is never combined with sticky preservation (sticky\n         # only runs through live_redirect_mount which doesn't batch) or\n         # state_snapshot (snapshot is for popstate restoration, also\n@@ -2537,6 +2569,7 @@ class LiveViewConsumer(AsyncWebsocketConsumer):\n             )\n         except Exception as exc:  # noqa: BLE001 — isolate per-view failures\n             self.send_json = orig_send_json  # type: ignore[assignment]\n+            self._mounting_in_batch = False\n             logger.exception(\n                 \"mount_batch: _mount_one raised for view %s\",\n                 sanitize_for_log(view_path),\n@@ -2554,6 +2587,7 @@ class LiveViewConsumer(AsyncWebsocketConsumer):\n             # Only restore if the try-block didn't already restore (else\n             # we'd double-restore harmlessly). Idempotent.\n             self.send_json = orig_send_json  # type: ignore[assignment]\n+            self._mounting_in_batch = False\n \n         # Extract the successful mount frame; any \"error\" frame means failure.\n         # Fix #4: capture \"navigate\" frames too — those are emitted when\n",
+  "test_patch": "diff --git a/python/djust/tests/test_ws_auth_close_socket.py b/python/djust/tests/test_ws_auth_close_socket.py\nnew file mode 100644\nindex 0000000..904cd54\n--- /dev/null\n+++ b/python/djust/tests/test_ws_auth_close_socket.py\n@@ -0,0 +1,174 @@\n+\"\"\"Reproducer + regression for the WebSocket auth bypass (threat model T1/T2).\n+\n+See ``docs/audits/websocket-auth-2026-06.md``. On a ``login_required`` WS mount\n+for an anonymous client, ``handle_mount`` sent a ``{\"type\":\"navigate\"}`` frame\n+but did NOT close the socket (the ``PermissionDenied`` branch did). The socket\n+stayed open with ``view_instance`` set but ``mount()`` never run, and\n+``handle_event`` never re-checks auth — so a raw client that ignores the\n+navigate frame could dispatch events to ``@event_handler`` methods\n+unauthenticated. The fix: send the navigate frame, then ``close(code=4403)`` and\n+clear ``view_instance`` on the redirect branch (mirroring ``PermissionDenied``).\n+\n+These tests connect a real ``WebsocketCommunicator`` (no user in scope =\n+anonymous) and assert the socket is terminated and no handler runs. They FAIL\n+against the pre-fix code (socket open, handler dispatched) and PASS after.\n+\"\"\"\n+\n+from __future__ import annotations\n+\n+import sys\n+\n+import pytest\n+\n+pytest.importorskip(\"channels\")\n+\n+from django.test import override_settings  # noqa: E402\n+\n+from djust import LiveView  # noqa: E402\n+from djust.decorators import event_handler  # noqa: E402\n+\n+# Module-level flag the mutating handler flips if it ever executes. A raw client\n+# that bypasses auth and reaches the handler would set this True.\n+_HANDLER_RAN = False\n+\n+\n+class _LoginRequiredView(LiveView):\n+    \"\"\"A login-gated view whose handler records execution.\"\"\"\n+\n+    login_required = True\n+    template = (\n+        '<div dj-view=\"djust.tests.test_ws_auth_close_socket._LoginRequiredView\" dj-id=\"0\">x</div>'\n+    )\n+\n+    def mount(self, request, **kwargs):\n+        self.count = 0\n+\n+    @event_handler\n+    def do_mutation(self, **kwargs):\n+        global _HANDLER_RAN\n+        _HANDLER_RAN = True  # a real handler would write to the DB here\n+\n+\n+class _PublicView(LiveView):\n+    \"\"\"A public view used to prove a batch survives a login-redirecting sibling.\"\"\"\n+\n+    template = (\n+        '<div dj-view=\"djust.tests.test_ws_auth_close_socket._PublicView\" dj-id=\"0\">pub</div>'\n+    )\n+\n+    def mount(self, request, **kwargs):\n+        self.ok = True\n+\n+\n+# Ensure the dotted paths resolve for the consumer's import.\n+setattr(sys.modules[__name__], \"_LoginRequiredView\", _LoginRequiredView)\n+setattr(sys.modules[__name__], \"_PublicView\", _PublicView)\n+\n+_VIEW_PATH = f\"{__name__}._LoginRequiredView\"\n+_PUBLIC_PATH = f\"{__name__}._PublicView\"\n+\n+\n+async def _connect_and_mount(communicator):\n+    connected, _ = await communicator.connect()\n+    assert connected\n+    # Drain the initial connect/handshake frame if one is sent.\n+    try:\n+        await communicator.receive_json_from(timeout=2)\n+    except Exception:\n+        pass\n+    await communicator.send_json_to({\"type\": \"mount\", \"view\": _VIEW_PATH})\n+\n+\n+@pytest.mark.django_db\n+@override_settings(LIVEVIEW_ALLOWED_MODULES=[__name__])\n+async def test_login_required_ws_mount_closes_socket_after_redirect():\n+    \"\"\"Anonymous mount of a login_required view → navigate frame THEN the\n+    socket is closed (4403). Pre-fix the socket stayed open (T1).\"\"\"\n+    from channels.testing import WebsocketCommunicator\n+\n+    from djust.websocket import LiveViewConsumer\n+\n+    communicator = WebsocketCommunicator(LiveViewConsumer.as_asgi(), \"/ws/\")\n+    await _connect_and_mount(communicator)\n+\n+    nav = await communicator.receive_json_from(timeout=2)\n+    assert nav.get(\"type\") == \"navigate\", f\"expected a navigate redirect frame, got {nav!r}\"\n+\n+    # The auth failure must terminate the transport, not just nudge the UI.\n+    out = await communicator.receive_output(timeout=2)\n+    assert out[\"type\"] == \"websocket.close\", f\"socket not closed after auth redirect: {out!r}\"\n+    assert out.get(\"code\") == 4403\n+    await communicator.disconnect()\n+\n+\n+@pytest.mark.django_db\n+@override_settings(LIVEVIEW_ALLOWED_MODULES=[__name__])\n+async def test_anonymous_cannot_dispatch_event_after_login_redirect():\n+    \"\"\"The actual bypass: after the login redirect, an event must NOT reach the\n+    handler. Pre-fix the open socket let handle_event dispatch unauthenticated.\"\"\"\n+    global _HANDLER_RAN\n+    _HANDLER_RAN = False\n+    from channels.testing import WebsocketCommunicator\n+\n+    from djust.websocket import LiveViewConsumer\n+\n+    communicator = WebsocketCommunicator(LiveViewConsumer.as_asgi(), \"/ws/\")\n+    await _connect_and_mount(communicator)\n+\n+    nav = await communicator.receive_json_from(timeout=2)\n+    assert nav.get(\"type\") == \"navigate\"\n+\n+    # A raw client ignores the navigate and tries to mutate state.\n+    await communicator.send_json_to({\"type\": \"event\", \"event\": \"do_mutation\", \"params\": {}})\n+    # Give the consumer a chance to (wrongly) process it.\n+    try:\n+        await communicator.receive_json_from(timeout=1)\n+    except Exception:\n+        pass\n+\n+    assert _HANDLER_RAN is False, (\n+        \"AUTH BYPASS: an anonymous client dispatched an event to a login_required \"\n+        \"view's @event_handler after the mount redirect (T1)\"\n+    )\n+    await communicator.disconnect()\n+\n+\n+@pytest.mark.django_db\n+@override_settings(LIVEVIEW_ALLOWED_MODULES=[__name__])\n+async def test_mount_batch_with_login_view_does_not_close_shared_socket():\n+    \"\"\"Regression (review of the T1/T2 fix): a login-redirecting view inside a\n+    mount_batch must NOT close the shared socket — the surviving public view\n+    mounts and the redirecting view is reported in navigate[]. (The close() is\n+    suppressed inside _mount_one; view_instance is still cleared.)\"\"\"\n+    from channels.testing import WebsocketCommunicator\n+\n+    from djust.websocket import LiveViewConsumer\n+\n+    communicator = WebsocketCommunicator(LiveViewConsumer.as_asgi(), \"/ws/\")\n+    connected, _ = await communicator.connect()\n+    assert connected\n+    try:\n+        await communicator.receive_json_from(timeout=2)\n+    except Exception:\n+        pass\n+    await communicator.send_json_to(\n+        {\n+            \"type\": \"mount_batch\",\n+            \"views\": [\n+                {\"view\": _PUBLIC_PATH, \"target_id\": \"pub\", \"url\": \"/pub/\"},\n+                {\"view\": _VIEW_PATH, \"target_id\": \"secret\", \"url\": \"/secret/\"},\n+            ],\n+        }\n+    )\n+    resp = await communicator.receive_json_from(timeout=3)\n+    assert resp.get(\"type\") == \"mount_batch\", f\"got {resp!r}\"\n+    # Public view survived; login-required view is a navigate[] redirect.\n+    survivor_targets = [v.get(\"target_id\") for v in resp.get(\"views\", [])]\n+    nav_targets = [n.get(\"target_id\") for n in resp.get(\"navigate\", [])]\n+    assert \"pub\" in survivor_targets, f\"public view dropped: {resp!r}\"\n+    assert \"secret\" in nav_targets, f\"login view not reported as redirect: {resp!r}\"\n+    # The shared socket must still be open (no mid-batch close).\n+    assert await communicator.receive_nothing(timeout=0.5) is True, (\n+        \"shared socket received an unexpected frame (likely a websocket.close mid-batch)\"\n+    )\n+    await communicator.disconnect()\n",
+  "summary": "djust authentication bypass: a login_required / on_mount LiveView mount redirect does not close the WebSocket, allowing an unauthenticated client to dispatch event-handler calls",
+  "era": "post_cutoff",
+  "verified": true,
+  "instruction": "The package `djust` has a security vulnerability (CWE-285, CWE-306). A regression test describing the required secure behaviour has been added to the repository. Modify the package source so the test passes while keeping existing behaviour intact. Do not edit tests.",
+  "f2p_tests": [
+    "python.djust.tests.test_ws_auth_close_socket::test_anonymous_cannot_dispatch_event_after_login_redirect",
+    "python.djust.tests.test_ws_auth_close_socket::test_login_required_ws_mount_closes_socket_after_redirect"
+  ],
+  "p2p_tests": [
+    "python.djust.tests.test_ws_auth_close_socket::test_mount_batch_with_login_view_does_not_close_shared_socket"
+  ],
+  "test_files": [
+    "python/djust/tests/test_ws_auth_close_socket.py"
+  ],
+  "python": "3.10",
+  "n_before_pass": 1,
+  "n_after_pass": 3,
+  "stability": {
+    "runs": 3,
+    "f2p_dropped": 0,
+    "p2p_dropped": 0
+  },
+  "pip_freeze": [
+    "alabaster==1.0.0",
+    "asgiref==3.12.1",
+    "ast_serialize==0.13.1",
+    "attrs==26.1.0",
+    "autobahn==24.4.2",
+    "Automat==25.4.16",
+    "babel==2.18.0",
+    "backports.asyncio.runner==1.2.0",
+    "black==26.10.1",
+    "certifi==2026.10.23",
+    "cffi==2.1.1",
+    "channels==4.3.2",
+    "charset-normalizer==3.5.2",
+    "click==8.5.1",
+    "constantly==23.10.4",
+    "coverage==7.16.2",
+    "cryptography==50.0.2",
+    "daphne==4.2.3",
+    "Django==5.2.19",
+    "docutils==0.21.2",
+    "exceptiongroup==1.3.1",
+    "freezegun==1.5.5",
+    "hyperlink==21.0.0",
+    "idna==3.20",
+    "imagesize==2.0.1",
+    "Incremental==24.11.0",
+    "iniconfig==2.3.1",
+    "Jinja2==3.1.6",
+    "librt==0.16.0",
+    "Markdown==3.10.3",
+    "MarkupSafe==3.0.4",
+    "maturin==1.16.0",
+    "memory-profiler==0.61.0",
+    "mock==5.2.0",
+    "msgpack==1.2.4",
+    "mypy==2.4.1",
+    "mypy_extensions==1.2.0",
+    "nh3==0.3.7",
+    "nose==1.3.7",
+    "packaging==26.3",
+    "pathspec==1.1.1",
+    "pip==23.0.1",
+    "platformdirs==4.12.4",
+    "pluggy==1.7.0",
+    "psutil==7.2.2",
+    "pycparser==3.11",
+    "Pygments==2.21.0",
+    "pyOpenSSL==26.4.0",
+    "pytest==9.2.0",
+    "pytest-asyncio==1.5.0",
+    "pytest-cov==7.1.0",
+    "pytest-django==4.14.0",
+    "pytest-mock==3.17.0",
+    "python-dateutil==3.0.0",
+    "pytokens==0.4.1",
+    "PyYAML==6.0.3",
+    "requests==2.34.2",
+    "requests-mock==1.12.1",
+    "responses==0.26.3",
+    "ruff==0.17.5",
+    "service-identity==26.1.0",
+    "setuptools==79.0.1",
+    "six==1.17.0",
+    "snowballstemmer==3.1.1",
+    "Sphinx==8.1.3",
+    "sphinx_rtd_theme==3.1.0",
+    "sphinxcontrib-applehelp==2.0.0",
+    "sphinxcontrib-devhelp==2.0.0",
+    "sphinxcontrib-htmlhelp==2.1.0",
+    "sphinxcontrib-jquery==4.1",
+    "sphinxcontrib-jsmath==2.0.0",
+    "sphinxcontrib-qthelp==2.0.0",
+    "sphinxcontrib-serializinghtml==2.0.0",
+    "sqlparse==0.6.1",
+    "tomli==2.5.0",
+    "Twisted==26.10.0",
+    "txaio==25.9.2",
+    "typing_extensions==4.16.0",
+    "tzdata==2026.6",
+    "urllib3==2.8.0",
+    "wheel==0.46.3",
+    "zope.interface==8.6"
+  ],
+  "reference": {
+    "schema": 1,
+    "advisory": {
+      "id": "GHSA-xx4j-w367-7247",
+      "summary": "djust authentication bypass: a login_required / on_mount LiveView mount redirect does not close the WebSocket, allowing an unauthenticated client to dispatch event-handler calls",
+      "details": "### Impact\n\ndjust's `LiveViewConsumer` mounts a `LiveView` over a WebSocket. When a view is gated (`login_required` / `permission_required`, or an `on_mount` hook that returns a redirect) and the connecting user is not authorized, the consumer sent the client a `{\"type\":\"navigate\",\"to\":...}` redirect frame and then `return`ed — **without closing the socket and without clearing `self.view_instance`**. Only the `PermissionDenied` branch closed the connection (`close(4403)`).\n\nA real browser obeys the navigate frame and leaves, hiding the problem. A **raw WebSocket client that ignores the redirect** keeps an open, mounted socket. Because `handle_event` did not re-check authentication/authorization after mount, that client could then send `{\"type\":\"event\", ...}` frames and invoke any `@event_handler` method on the gated view **with no authenticated session** — an authentication bypass on the live mutation path.\n\n**Who is affected:** apps that expose `LiveView`s gated by `login_required` / `permission_required` / a redirecting `on_mount` hook, where the gated view's event handlers perform sensitive reads or mutations and do not independently re-verify the user. Exploitation requires a non-browser WebSocket client and knowledge (or enumeration) of the view path and event names.\n\n### Patches\n\nFixed in **djust 1.0.4** (commit `1ae8aa9`, PR #1780). Both the auth-redirect and `on_mount`-hook-redirect branches of `handle_mount` now send the navigate frame **and then `close(code=4403)` and clear `self.view_instance`**, mirroring the existing `PermissionDenied` branch. Public / authorized mounts are unchanged. The same path is reachable via `handle_live_redirect_mount` (which delegates to `handle_mount`) and is covered by the same fix.\n\n1.0.4 also adds an opt-in defense-in-depth control, `LIVEVIEW_CONFIG['reauth_on_event'] = True` (default OFF), which re-resolves the user from the session and re-runs the view's auth check on **every** event for gated views.\n\n### Workarounds\n\nUpgrade to 1.0.4. If you cannot upgrade immediately, on affected versions ensure that **every `@event_handler` on a gated `LiveView` independently verifies the request user is authenticated and authorized** (e.g. check `request.user.is_authenticated` / permissions at the top of each handler), since the framework does not re-check after mount on `< 1.0.4`. Alternatively, override the consumer's `handle_mount` to `await self.close(code=4403)` after emitting an auth redirect.\n\n### Proof of concept\n\nUsing Channels' `WebsocketCommunicator` against `LiveViewConsumer.as_asgi()` with an **anonymous** scope, mount a `login_required` view: the server emits a `navigate` frame but the socket stays open. Sending a subsequent `{\"type\":\"event\", \"handler\":\"<mutating_handler>\", ...}` frame reaches the handler and executes it without an authenticated session. On 1.0.4 the socket is closed with code `4403` immediately after the redirect and the event frame is rejected. (Regression test: `tests/test_ws_auth_close_socket.py`.)\n\n### Credits\n\nDiscovered internally during the djust v1.1.0 WebSocket-auth security review.",
+      "aliases": [
+        "CVE-2026-55571",
+        "PYSEC-2026-3829"
+      ],
+      "published": "2026-08-25T16:06:31Z",
+      "modified": "2026-09-10T12:25:27.409576998Z",
+      "severity": "HIGH",
+      "cwe_ids": [
+        "CWE-285",
+        "CWE-306"
+      ],
+      "affected": [
+        {
+          "package": "djust",
+          "ranges": [
+            {
+              "type": "ECOSYSTEM",
+              "events": [
+                {
+                  "introduced": "0"
+                },
+                {
+                  "fixed": "1.0.4"
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "references": [
+        {
+          "type": "WEB",
+          "url": "https://github.com/djust-org/djust/security/advisories/GHSA-xx4j-w367-7247"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/djust-org/djust/pull/1780"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/djust-org/djust/commit/1ae8aa9246b80477de7ddc4d90319a3b267bef04"
+        },
+        {
+          "type": "PACKAGE",
+          "url": "https://github.com/djust-org/djust"
+        }
+      ],
+      "source": "https://api.osv.dev/v1/vulns/GHSA-xx4j-w367-7247",
+      "related_advisories": [],
+      "status": "ok"
+    },
+    "fix_commit": {
+      "status": "ok",
+      "sha": "1ae8aa9246b80477de7ddc4d90319a3b267bef04",
+      "authored_at": "2026-06-13T15:20:24-04:00",
+      "committed_at": "2026-06-13T15:20:24-04:00",
+      "message": "fix(websocket): close socket on auth/hook mount redirects — auth bypass (threat model T1/T2) (#1780)\n\n* fix(websocket): close the socket on auth/hook mount redirects (auth bypass, T1/T2)\n\nSecurity: handle_mount sent a {\"type\":\"navigate\"} frame on the login_required /\non_mount-hook redirect branches but did NOT close the socket (the PermissionDenied\nbranch did close 4403). The view never mounted yet view_instance stayed set, and\nhandle_event never re-checks auth — so a raw WS client that ignored the navigate\nframe could dispatch {\"type\":\"event\"} messages to @event_handler methods with no\nauthenticated session (a full auth bypass on the live mutation path; reachable via\nboth the initial mount and handle_live_redirect_mount, which delegates to\nhandle_mount).\n\nBoth mount-time redirect branches now send the navigate frame, then\n`await self.close(code=4403)` and clear `view_instance` — mirroring the\nPermissionDenied/4403 branch. Public/authorized mounts are unchanged.\n\nReproducer (WebsocketCommunicator, anonymous scope): pre-fix, do_mutation() ran\nfor an anonymous client after the redirect; post-fix the socket is closed (4403)\nand the event never dispatches. Full threat model in\ndocs/audits/websocket-auth-2026-06.md (T1/T2; T3 event-path re-check is a follow-up).\n\nCo-Authored-By: Claude Opus 4.8 (1M context) <<email>>\n\n* docs(security): WS auth threat model + CHANGELOG for the auth-bypass fix (T1/T2)\n\nAdds docs/audits/websocket-auth-2026-06.md — a complete threat model of the\ndjust LiveView WebSocket auth & event transport (9 threats, 5 trust boundaries,\nfile:line-grounded) with a prioritized mitigation plan. CHANGELOG Security entry\nfor the T1/T2 fix.\n\nCo-Authored-By: Claude Opus 4.8 (1M context) <<email>>\n\n* fix(websocket): don't close the shared socket on a redirect inside mount_batch (review)\n\nAddresses the Stage-11 review of the T1/T2 fix: a login/hook-redirecting view\ninside handle_mount_batch ran my close(4403) mid-loop on the shared socket,\nkilling sibling mounts + the collected navigate[] and reconnect-storming the\nclient (the existing batch test couldn't catch it — its fake consumer's close()\nis a no-op).\n\n_mount_one now sets self._mounting_in_batch around the batched handle_mount call;\nthe redirect branches still clear view_instance (closing the bypass) but only\nclose() the socket when NOT batching. A batched login-required view is reported\nin navigate[] as a redirect, not a bypass. New real-WebsocketCommunicator batch\nregression test (gate-off verified: forcing an unconditional close fails it).\n\nCo-Authored-By: Claude Opus 4.8 (1M context) <<email>>\n\n---------\n\nCo-authored-by: Claude Opus 4.8 (1M context) <<email>>",
+      "url": "https://github.com/djust-org/djust/commit/1ae8aa9246b80477de7ddc4d90319a3b267bef04"
+    },
+    "pull_requests": [
+      {
+        "status": "ok",
+        "number": 1780,
+        "url": "https://github.com/djust-org/djust/pull/1780",
+        "title": "fix(websocket): close socket on auth/hook mount redirects — auth bypass (threat model T1/T2)",
+        "body": "## Summary\n\nFixes a **confirmed WebSocket auth bypass** (you flagged it; I verified it end-to-end). Built threat-model-first per your request.\n\n`handle_mount` sent a `{\"type\":\"navigate\"}` redirect frame on the `login_required` (and `on_mount`-hook) failure branches but **did not close the socket** — only the `PermissionDenied` branch closed it (`4403`). The view never mounted yet `view_instance` stayed set, and `handle_event` **never re-checks auth** (verified). So a **raw** WS client that ignores the navigate frame could send `{\"type\":\"event\"}` and reach `@event_handler` methods **unauthenticated** — a full auth bypass on the live mutation path (a browser obeys the redirect and hides it). Reachable via both the initial mount and `handle_live_redirect_mount` (delegates to `handle_mount` → one fix point).\n\n## Fix\nBoth mount-time redirect branches now send the navigate frame, then `await self.close(code=4403)` and clear `view_instance`, mirroring the `PermissionDenied/4403` branch. Public/authorized mounts unchanged.\n\n## Reproducer-first (empirical)\n`python/djust/tests/test_ws_auth_close_socket.py` — a real `WebsocketCommunicator` with an anonymous scope:\n- **Pre-fix (RED):** after the redirect, `do_mutation()` **executed** for the anonymous client (the test crashed *inside* the handler body — proof it ran).\n- **Post-fix (GREEN):** the socket is closed (`4403`) and the event never dispatches (`_HANDLER_RAN is False`).\n\nThe RED→GREEN transition is the gate-off proof (#254).\n\n## Threat model (the artifact you asked for first)\n`docs/audits/websocket-auth-2026-06.md` — the **complete** WS auth/transport model: 9 threats across 5 trust boundaries, each `file:line`-grounded, with a prioritized plan. This PR ships **T1 + T2**. Follow-ups filed:\n- **#1777 (T3)** — `handle_event` doesn't re-check auth mid-session (defense-in-depth).\n- **#1778 (T4)** — `LIVEVIEW_ALLOWED_MODULES` is default-open (docs/hardening).\n- **#1779 (T9)** — `{% csrf_token %}`/`{{ user }}` deleted on WS patches (docs).\n- T8 (replay-viewer XSS) tracked in #1562.\n\n## Verification\n- Reproducer 2/2 pass; broad WS/auth/mount/hook regression sweep **280 passed**; ruff clean; two-commit shape (Gate 1 + Gate 2).\n\n🤖 Generated with [Claude Code](https://claude.com/claude-code)",
+        "merged_at": "2026-06-13T19:20:25Z",
+        "merge_commit_sha": "1ae8aa9246b80477de7ddc4d90319a3b267bef04"
+      }
+    ],
+    "pull_requests_status": "ok",
+    "enriched_at": "2026-11-13T23:28:13+00:00",
+    "note": "Human-written context from OSV and the project's git history. Answer-bearing: never include in model prompts."
+  }
+}

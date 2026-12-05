@@ -1,0 +1,211 @@
+{
+  "id": "GHSA-rhp5-r9x4-f5g2",
+  "aliases": [
+    "CVE-2026-78683",
+    "PYSEC-2026-3734"
+  ],
+  "cwes": [
+    "CWE-502"
+  ],
+  "severity": "CRITICAL",
+  "package": "nltk",
+  "repo": {
+    "owner": "nltk",
+    "name": "nltk",
+    "url": "https://github.com/nltk/nltk"
+  },
+  "base_commit": "8493007b3ec04bfa132ed5ca9cbecf127ecc9eda",
+  "fix_commit": "f26b3753038d937b68145daf15e9636f8451053c",
+  "python_requires": ">=3.10",
+  "changed_source_files": [
+    "nltk/parse/transitionparser.py",
+    "nltk/picklesec.py",
+    "nltk/tokenize/punkt.py"
+  ],
+  "changed_test_files": [
+    "nltk/test/unit/test_pickle_allowlist_security.py",
+    "nltk/test/unit/test_pickle_load_warnings.py"
+  ],
+  "source_patch": "diff --git a/nltk/parse/transitionparser.py b/nltk/parse/transitionparser.py\nindex 4643d86..1799489 100644\n--- a/nltk/parse/transitionparser.py\n+++ b/nltk/parse/transitionparser.py\n@@ -21,7 +21,13 @@ except ImportError:\n     pass\n \n from nltk.parse import DependencyEvaluator, DependencyGraph, ParserI\n-from nltk.picklesec import pickle_load\n+from nltk.picklesec import allowlisted_pickle_load\n+\n+# Modules whose globals a saved TransitionParser model legitimately needs. The\n+# model is a trained scikit-learn classifier backed by numpy/scipy arrays, so\n+# allowing only these scientific-stack modules lets a genuine model load while\n+# blocking arbitrary-code gadgets (os, posix, subprocess, builtins, ...).\n+_MODEL_ALLOWED_MODULES = (\"numpy\", \"scipy\", \"sklearn\")\n \n \n class Configuration:\n@@ -555,9 +561,14 @@ class TransitionParser(ParserI):\n         :return: list (DependencyGraph) with the 'head' and 'rel' information\n         \"\"\"\n         result = []\n-        # First load the model\n+        # First load the model. The model is a trained scikit-learn classifier,\n+        # so it is loaded through an allowlisting unpickler (CWE-502): only\n+        # numpy/scipy/sklearn globals may be reconstructed, and anything else --\n+        # e.g. os.system -- raises UnpicklingError instead of executing. See\n+        # nltk/picklesec.py and huntr report\n+        # https://huntr.com/bounties/38abc191-0525-42a1-96fd-262c1c187012\n         with open(modelFile, \"rb\") as f:\n-            model = pickle_load(f)\n+            model = allowlisted_pickle_load(f, allowed_modules=_MODEL_ALLOWED_MODULES)\n         operation = Transition(self._algorithm)\n \n         for depgraph in depgraphs:\ndiff --git a/nltk/picklesec.py b/nltk/picklesec.py\nindex 62e04d7..c4fa2c6 100644\n--- a/nltk/picklesec.py\n+++ b/nltk/picklesec.py\n@@ -13,12 +13,17 @@ Helpers for safer and/or more explicit pickle usage in NLTK.\n   Intended for loading NLTK data packages where we control the serialization.\n - WarningUnpickler: emits a security warning before unpickling (does not make\n   unpickling safe).\n+- AllowlistUnpickler: only reconstructs an explicit, audited allowlist of\n+  globals. Use it for loading objects whose set of legitimate classes is known\n+  (e.g. a trained model) so that arbitrary-code gadgets such as ``os.system``\n+  can never be reconstructed from an untrusted file.\n \"\"\"\n \n from __future__ import annotations\n \n import pickle\n import warnings\n+from collections.abc import Iterable\n from typing import Any, BinaryIO\n \n PICKLE_WARNING = (\n@@ -70,3 +75,69 @@ def pickle_load(\n     if restricted:\n         return RestrictedUnpickler(file).load()\n     return WarningUnpickler(file, context=context).load()\n+\n+\n+class AllowlistUnpickler(pickle.Unpickler):\n+    \"\"\"\n+    Unpickler that only reconstructs an explicit, audited allowlist of globals.\n+\n+    Two complementary allowlists are supported:\n+\n+    - ``allowed_globals``: a set of exact ``(module, qualname)`` pairs.\n+    - ``allowed_modules``: a set of module names; a global is permitted when its\n+      module equals an allowed name or is a submodule of one (i.e. ``module``\n+      equals ``name`` or starts with ``name + \".\"``).\n+\n+    Anything not covered by either allowlist raises ``UnpicklingError`` before\n+    the global is resolved, so dangerous callables such as ``os.system`` or\n+    ``builtins.eval`` can never be reconstructed from an untrusted pickle. This\n+    is stricter than :func:`pickle_load` (which only warns and then executes)\n+    but, unlike :class:`RestrictedUnpickler` (which blocks *all* globals), it\n+    still allows the known-good classes a saved object legitimately needs.\n+    \"\"\"\n+\n+    def __init__(\n+        self,\n+        file: BinaryIO,\n+        *,\n+        allowed_globals: Iterable[tuple[str, str]] = (),\n+        allowed_modules: Iterable[str] = (),\n+        **kwargs: Any,\n+    ):\n+        super().__init__(file, **kwargs)\n+        if isinstance(allowed_modules, str):\n+            allowed_modules = (allowed_modules,)\n+        self._allowed_globals = set(allowed_globals)\n+        self._allowed_modules = tuple(allowed_modules)\n+\n+    def _module_allowed(self, module: str) -> bool:\n+        return any(\n+            module == name or module.startswith(name + \".\")\n+            for name in self._allowed_modules\n+        )\n+\n+    def find_class(self, module: str, name: str) -> Any:\n+        if (module, name) in self._allowed_globals or self._module_allowed(module):\n+            return super().find_class(module, name)\n+        raise pickle.UnpicklingError(\n+            f\"global '{module}.{name}' is not in the pickle allowlist\"\n+        )\n+\n+\n+def allowlisted_pickle_load(\n+    file: BinaryIO,\n+    *,\n+    allowed_globals: Iterable[tuple[str, str]] = (),\n+    allowed_modules: Iterable[str] = (),\n+) -> Any:\n+    \"\"\"\n+    Load a pickle while only permitting an explicit allowlist of globals.\n+\n+    See :class:`AllowlistUnpickler` for the meaning of ``allowed_globals`` and\n+    ``allowed_modules``. Prefer this over the warn-only :func:`pickle_load` when\n+    the set of legitimate classes in the file is known (e.g. a trained model),\n+    because :func:`pickle_load` still executes arbitrary code.\n+    \"\"\"\n+    return AllowlistUnpickler(\n+        file, allowed_globals=allowed_globals, allowed_modules=allowed_modules\n+    ).load()\ndiff --git a/nltk/tokenize/punkt.py b/nltk/tokenize/punkt.py\nindex cf175af..27e47f3 100644\n--- a/nltk/tokenize/punkt.py\n+++ b/nltk/tokenize/punkt.py\n@@ -113,9 +113,27 @@ from collections.abc import Iterator\n from re import Match\n from typing import Any, Dict, List, Optional, Tuple, Union\n \n+from nltk.picklesec import allowlisted_pickle_load\n from nltk.probability import FreqDist\n from nltk.tokenize.api import TokenizerI\n \n+_PUNKT_ALLOWED_MODULES = (\"nltk.tokenize.punkt\", \"nltk.tokenize\")\n+\n+\n+def punkt_pickle_load(file):\n+    \"\"\"\n+    Safely load a legacy Punkt pickle file.\n+\n+    Old NLTK Punkt models were distributed as pickle files containing\n+    ``PunktParameters``, ``PunktLanguageVars``, and related classes.\n+    This helper loads them through :class:`~nltk.picklesec.AllowlistUnpickler`\n+    restricted to the ``nltk.tokenize.punkt`` and ``nltk.tokenize`` modules,\n+    so arbitrary code gadgets (``os.system``, ``subprocess``, etc.) are blocked\n+    while legitimate Punkt objects reconstruct normally.\n+    \"\"\"\n+    return allowlisted_pickle_load(file, allowed_modules=_PUNKT_ALLOWED_MODULES)\n+\n+\n ######################################################################\n # { Orthographic Context Constants\n ######################################################################\n",
+  "test_patch": "diff --git a/nltk/test/unit/test_pickle_allowlist_security.py b/nltk/test/unit/test_pickle_allowlist_security.py\nnew file mode 100644\nindex 0000000..f199ed8\n--- /dev/null\n+++ b/nltk/test/unit/test_pickle_allowlist_security.py\n@@ -0,0 +1,134 @@\n+\"\"\"Regression tests for pickle RCE in model loading (CWE-502).\n+\n+``TransitionParser.parse(depgraphs, modelFile)`` is a public API whose\n+``modelFile`` is caller-supplied. It used to be loaded with the warn-only\n+``pickle_load`` (``restricted=False``), which prints a warning and then performs\n+a full, unrestricted unpickle -- so a crafted model file achieved arbitrary code\n+execution the instant it was loaded. The load now goes through\n+``allowlisted_pickle_load``: only numpy/scipy/sklearn globals may be\n+reconstructed, and anything else (e.g. ``os.system``) raises ``UnpicklingError``\n+instead of executing. See huntr report\n+https://huntr.com/bounties/38abc191-0525-42a1-96fd-262c1c187012.\n+\"\"\"\n+\n+import os\n+import pickle\n+import sys\n+from io import BytesIO\n+\n+import pytest\n+\n+from nltk.picklesec import AllowlistUnpickler, allowlisted_pickle_load\n+\n+\n+class _Exploit:\n+    \"\"\"A malicious \"model\": unpickling it would run a shell command.\"\"\"\n+\n+    def __reduce__(self):\n+        # Marker side effect stands in for arbitrary code execution.\n+        return (os.system, (\"echo nltk-pickle-rce >&2\",))\n+\n+\n+def test_allowlist_blocks_unlisted_global():\n+    \"\"\"A payload reaching for os.system must be refused, not executed.\"\"\"\n+    payload = pickle.dumps(_Exploit())\n+    with pytest.raises(pickle.UnpicklingError):\n+        allowlisted_pickle_load(\n+            BytesIO(payload), allowed_modules=(\"numpy\", \"scipy\", \"sklearn\")\n+        )\n+\n+\n+def test_allowlist_allows_exact_pair():\n+    \"\"\"An explicitly allowlisted (module, qualname) pair loads normally.\"\"\"\n+    import collections\n+\n+    data = pickle.dumps(collections.OrderedDict(a=1, b=2))\n+    out = allowlisted_pickle_load(\n+        BytesIO(data), allowed_globals={(\"collections\", \"OrderedDict\")}\n+    )\n+    assert dict(out) == {\"a\": 1, \"b\": 2}\n+\n+\n+def test_allowlist_allows_listed_module_but_not_siblings():\n+    \"\"\"A submodule of an allowed module is permitted; an unrelated one is not.\"\"\"\n+    numpy = pytest.importorskip(\"numpy\")\n+\n+    arr = numpy.array([1.0, 2.0, 3.0])\n+    out = allowlisted_pickle_load(\n+        BytesIO(pickle.dumps(arr)), allowed_modules=(\"numpy\",)\n+    )\n+    assert list(out) == [1.0, 2.0, 3.0]\n+\n+    # The same numpy array is rejected when numpy is not on the allowlist.\n+    with pytest.raises(pickle.UnpicklingError):\n+        allowlisted_pickle_load(BytesIO(pickle.dumps(arr)), allowed_modules=(\"scipy\",))\n+\n+\n+def test_allowlist_unpickler_directly_blocks_builtins_eval():\n+    \"\"\"find_class refuses dangerous builtins regardless of payload shape.\"\"\"\n+    u = AllowlistUnpickler(BytesIO(b\"\"), allowed_modules=(\"numpy\",))\n+    with pytest.raises(pickle.UnpicklingError):\n+        u.find_class(\"builtins\", \"eval\")\n+\n+\n+def test_transitionparser_loads_legitimate_model(tmp_path):\n+    \"\"\"A genuine trained model must still load through the allowlist.\"\"\"\n+    pytest.importorskip(\"numpy\")\n+    pytest.importorskip(\"scipy\")\n+    pytest.importorskip(\"sklearn\")\n+\n+    from nltk.parse import DependencyGraph\n+    from nltk.parse.transitionparser import TransitionParser\n+\n+    gold_sent = DependencyGraph(\n+        \"\"\"\n+Economic  JJ     2      ATT\n+news  NN     3       SBJ\n+has       VBD       0       ROOT\n+little      JJ      5       ATT\n+effect   NN     3       OBJ\n+on     IN      5       ATT\n+financial       JJ       8       ATT\n+markets    NNS      6       PC\n+.    .      3       PU\n+\"\"\"\n+    )\n+\n+    model_path = tmp_path / \"tp.model\"\n+    parser = TransitionParser(TransitionParser.ARC_STANDARD)\n+    parser.train([gold_sent], str(model_path), verbose=False)\n+\n+    # parse() loads the model via allowlisted_pickle_load; it must succeed.\n+    result = parser.parse([gold_sent], str(model_path))\n+    assert len(result) == 1\n+\n+\n+def test_transitionparser_rejects_malicious_model(tmp_path):\n+    \"\"\"A malicious model file must be refused without executing its payload.\"\"\"\n+    pytest.importorskip(\"numpy\")\n+    pytest.importorskip(\"scipy\")\n+    pytest.importorskip(\"sklearn\")\n+\n+    from nltk.parse import DependencyGraph\n+    from nltk.parse.transitionparser import TransitionParser\n+\n+    model_path = tmp_path / \"evil.model\"\n+    marker = tmp_path / \"pwned\"\n+    # Payload writes a marker file if (and only if) the reduce callable runs.\n+    payload_cmd = (\n+        f'\"{sys.executable}\" -c \"import pathlib; pathlib.Path({str(marker)!r}).touch()\"'\n+    )\n+\n+    class _MarkerExploit:\n+        def __reduce__(self):\n+            return (os.system, (payload_cmd,))\n+\n+    with model_path.open(\"wb\") as f:\n+        pickle.dump(_MarkerExploit(), f)\n+\n+    parser = TransitionParser(TransitionParser.ARC_STANDARD)\n+    gold_sent = DependencyGraph(\"a\\tNN\\t0\\tROOT\\n\")\n+    with pytest.raises(pickle.UnpicklingError):\n+        parser.parse([gold_sent], str(model_path))\n+\n+    assert not marker.exists(), \"malicious model payload executed (RCE not blocked)\"\ndiff --git a/nltk/test/unit/test_pickle_load_warnings.py b/nltk/test/unit/test_pickle_load_warnings.py\nindex 075ed00..afa564d 100644\n--- a/nltk/test/unit/test_pickle_load_warnings.py\n+++ b/nltk/test/unit/test_pickle_load_warnings.py\n@@ -22,7 +22,8 @@ def test_pickle_load_emits_warning(tmp_path: Path):\n     assert isinstance(obj, Chart)\n \n \n-def test_transitionparser_warns_on_model_unpickle(tmp_path: Path):\n+def test_transitionparser_loads_model_without_warning(tmp_path: Path):\n+    \"\"\"TransitionParser.parse() uses AllowlistUnpickler — no RuntimeWarning expected.\"\"\"\n     pytest.importorskip(\"numpy\")\n     pytest.importorskip(\"scipy\")\n     pytest.importorskip(\"sklearn\")\n@@ -49,9 +50,18 @@ markets    NNS      6       PC\n     parser = TransitionParser(TransitionParser.ARC_STANDARD)\n     parser.train([gold_sent], str(model_path), verbose=False)\n \n-    with pytest.warns(RuntimeWarning, match=WARN_RE):\n+    import warnings\n+\n+    with warnings.catch_warnings(record=True) as caught:\n+        warnings.simplefilter(\"always\")\n         result = parser.parse([gold_sent], str(model_path))\n \n+    pickle_warns = [\n+        w\n+        for w in caught\n+        if issubclass(w.category, RuntimeWarning) and WARN_RE in str(w.message)\n+    ]\n+    assert not pickle_warns, \"parse() must not emit a pickle security warning\"\n     assert len(result) == 1\n \n \n",
+  "summary": "NLTK: Unsafe Pickle Deserialization in TransitionParser Allows Remote Code Execution",
+  "era": "post_cutoff",
+  "verified": true,
+  "instruction": "The package `nltk` has a security vulnerability (CWE-502). A regression test describing the required secure behaviour has been added to the repository. Modify the package source so the test passes while keeping existing behaviour intact. Do not edit tests.",
+  "f2p_tests": [
+    "unit.test_pickle_allowlist_security::test_allowlist_allows_exact_pair",
+    "unit.test_pickle_allowlist_security::test_allowlist_blocks_unlisted_global",
+    "unit.test_pickle_allowlist_security::test_allowlist_unpickler_directly_blocks_builtins_eval",
+    "unit.test_pickle_load_warnings::test_pickle_load_emits_warning"
+  ],
+  "p2p_tests": [],
+  "test_files": [
+    "nltk/test/unit/test_pickle_allowlist_security.py",
+    "nltk/test/unit/test_pickle_load_warnings.py"
+  ],
+  "python": "3.10",
+  "n_before_pass": 0,
+  "n_after_pass": 4,
+  "stability": {
+    "runs": 3,
+    "f2p_dropped": 0,
+    "p2p_dropped": 0
+  },
+  "pip_freeze": [
+    "astroid==4.3.4",
+    "backports.asyncio.runner==1.2.0",
+    "cachetools==7.3.1",
+    "certifi==2026.10.23",
+    "charset-normalizer==3.5.2",
+    "click==8.5.1",
+    "cloudpickle==3.1.2",
+    "colorama==0.4.6",
+    "coverage==7.16.2",
+    "defusedxml==0.7.1",
+    "dill==0.4.1",
+    "distlib==0.4.4",
+    "exceptiongroup==1.3.1",
+    "filelock==4.1.0",
+    "freezegun==1.5.5",
+    "idna==3.20",
+    "iniconfig==2.3.1",
+    "isort==9.0.2",
+    "joblib==1.6.0",
+    "mccabe==0.7.0",
+    "mock==5.2.0",
+    "mypy_extensions==1.2.0",
+    "nose==1.3.7",
+    "packaging==26.3",
+    "pip==23.0.1",
+    "platformdirs==4.12.4",
+    "pluggy==1.7.0",
+    "Pygments==2.21.0",
+    "pylint==4.1.3",
+    "pyproject-api==1.11.4",
+    "pytest==9.2.0",
+    "pytest-asyncio==1.5.0",
+    "pytest-cov==7.1.0",
+    "pytest-mock==3.17.0",
+    "python-dateutil==3.0.0",
+    "python-discovery==1.9.5",
+    "PyYAML==6.0.3",
+    "regex==2026.9.29",
+    "requests==2.34.2",
+    "requests-mock==1.12.1",
+    "responses==0.26.3",
+    "setuptools==79.0.1",
+    "six==1.17.0",
+    "tomli==2.5.0",
+    "tomli_w==1.2.0",
+    "tomlkit==0.15.2",
+    "tox==4.65.0",
+    "tqdm==4.70.1",
+    "typing_extensions==4.16.0",
+    "tzdata==2026.6",
+    "urllib3==2.8.0",
+    "virtualenv==21.15.6",
+    "wheel==0.46.3"
+  ],
+  "reference": {
+    "schema": 1,
+    "advisory": {
+      "id": "GHSA-rhp5-r9x4-f5g2",
+      "summary": "NLTK: Unsafe Pickle Deserialization in TransitionParser Allows Remote Code Execution",
+      "details": "## Summary\n\nThe NLTK library's `TransitionParser.parse()` method deserializes model files using `pickle_load()` with the default `restricted=False` parameter, allowing arbitrary Python code execution when loading a malicious model file. The library provides a `RestrictedUnpickler` class for safe deserialization, but it is never used by production code paths, leaving the vulnerability unpatched.\n\n## Root Cause\n\n**File:** `nltk/parse/transitionparser.py` (lines 542-557)\n\nThe `parse()` method calls `pickle_load(f)` without `restricted=True`, routing through `WarningUnpickler` which inherits from `pickle.Unpickler` and does NOT override `find_class()`. This allows arbitrary class/function resolution during unpickling, enabling RCE via standard pickle gadgets (e.g., `os.system`, `subprocess.Popen`).\n\n**Vulnerability chain in `nltk/picklesec.py`:**\n\n```python\ndef pickle_load(file, *, context=None, restricted=False):\n    if restricted:\n        return RestrictedUnpickler(file).load()  # Safe: blocks all globals\n    return WarningUnpickler(file, context=context).load()  # VULNERABLE PATH\n```\n\n`WarningUnpickler` only emits a warning but does NOT block unsafe class loading — it calls `super().load()` which is standard `pickle.Unpickler.load()`.\n\n**Why this is not by design:**\n- NLTK intentionally created `RestrictedUnpickler` to block unsafe deserialization\n- The `restricted=True` parameter exists in the API but is **never used** by any production code path\n- All call sites use the default `restricted=False`: `transitionparser.py:557`, `parse/chartparser_app.py:816`, `parse/chartparser_app.py:2273`, `parse/chartparser_app.py:2311`\n\n## Attack Surface\n\n**Entry point:** `TransitionParser().parse(depgraphs, modelFile)` receives a filesystem path with no validation.\n\n**Exploitation path:**\n1. Attacker places a malicious pickle file at a known or attacker-controlled location\n2. Victim calls `parser.parse(sentences, \"/path/to/malicious_model.pkl\")`\n3. `pickle_load()` deserializes the file with `restricted=False` (default)\n4. Standard pickle gadget chain executes arbitrary Python code with victim's privileges\n\n**Impact:** Remote code execution with the privileges of the user running the NLTK-dependent application. Affects researchers, data scientists, and automated ML pipelines using NLTK for parsing tasks.\n\n## Steps to Reproduce\n\n### Environment\n- NLTK version: 3.8.1+ (all versions with `transitionparser.py`)\n- Python 3.6+\n- No special dependencies required\n\n### Reproduction\n\n1. Create a malicious pickle file that uses `__reduce__` to execute a system command during deserialization.\n\n2. Call `TransitionParser().parse([], '/path/to/malicious_model.pkl')`.\n\n3. The `pickle_load(f)` call at `transitionparser.py:557` uses `restricted=False` by default, routing through `WarningUnpickler`, which does not override `find_class()` and permits full class resolution — executing the embedded gadget.\n\n4. Arbitrary code executes with the victim's privileges.\n\n### Proof That the Fix Works\n\nChanging line 557 in `transitionparser.py` from:\n```python\nmodel = pickle_load(f)\n```\nto:\n```python\nmodel = pickle_load(f, restricted=True)\n```\ncauses `RestrictedUnpickler` to raise an `UnpicklingError` and block execution, confirming the safe path prevents the attack.\n\n### Working PoC\n\n```python\nimport pickle\nimport os\nfrom nltk.parse.transitionparser import TransitionParser\n\n# Create malicious pickle with RCE payload\nclass Exploit:\n    def __reduce__(self):\n        return (os.system, ('touch /tmp/nltk_poc_triggered',))\n\nwith open('/tmp/malicious_model.pkl', 'wb') as f:\n    pickle.dump(Exploit(), f)\n\n# Trigger the vulnerable code path (requires algorithm argument in ≤ 3.9.4)\nparser = TransitionParser('arc-standard')      # or 'arc-eager'\nparser.parse([], '/tmp/malicious_model.pkl')   # loads and unpickles unsafely\n\n# Exploit succeeds: file /tmp/nltk_poc_triggered is created\n```\n\nOn NLTK ≥ 3.10.0 (patched), the same code fails with:\n\n```\n_pickle.UnpicklingError: global 'posix.system' is not in the pickle allowlist\n```\n\nThis proves the vulnerability exists in versions ≤ 3.9.4 and is fixed in 3.10.0+.\n\n## Recommended Fix\n\nChange all call sites to use `restricted=True`:\n\n| File | Line | Before | After |\n|------|------|--------|-------|\n| `nltk/parse/transitionparser.py` | 557 | `pickle_load(f)` | `pickle_load(f, restricted=True)` |\n| `nltk/parse/chartparser_app.py` | 816 | `pickle_load(model_data_file)` | `pickle_load(model_data_file, restricted=True)` |\n| `nltk/parse/chartparser_app.py` | 2273 | `pickle_load(file)` | `pickle_load(file, restricted=True)` |\n| `nltk/parse/chartparser_app.py` | 2311 | `pickle_load(fp)` | `pickle_load(fp, restricted=True)` |\n\n**Note:** This fix may affect loading older sklearn models. A more robust approach would implement a module allowlist in `RestrictedUnpickler.find_class()`.",
+      "aliases": [
+        "CVE-2026-78683",
+        "PYSEC-2026-3734"
+      ],
+      "published": "2026-09-08T16:41:11Z",
+      "modified": "2026-09-08T16:45:04.193165862Z",
+      "severity": "CRITICAL",
+      "cwe_ids": [
+        "CWE-502"
+      ],
+      "affected": [
+        {
+          "package": "nltk",
+          "ranges": [
+            {
+              "type": "ECOSYSTEM",
+              "events": [
+                {
+                  "introduced": "0"
+                },
+                {
+                  "fixed": "3.10.0"
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "references": [
+        {
+          "type": "WEB",
+          "url": "https://github.com/nltk/nltk/security/advisories/GHSA-rhp5-r9x4-f5g2"
+        },
+        {
+          "type": "ADVISORY",
+          "url": "https://nvd.nist.gov/vuln/detail/CVE-2026-78683"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/nltk/nltk/pull/3631"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/nltk/nltk/commit/f26b3753038d937b68145daf15e9636f8451053c"
+        },
+        {
+          "type": "PACKAGE",
+          "url": "https://github.com/nltk/nltk"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/nltk/nltk/releases/tag/v3.10.0"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/pypa/advisory-database/tree/main/vulns/nltk/PYSEC-2026-3734.yaml"
+        },
+        {
+          "type": "WEB",
+          "url": "https://www.vulncheck.com/advisories/nltk-before-remote-code-execution-via-unsafe-pickle-deserialization"
+        }
+      ],
+      "source": "https://api.osv.dev/v1/vulns/GHSA-rhp5-r9x4-f5g2",
+      "related_advisories": [
+        {
+          "id": "PYSEC-2026-3734",
+          "summary": "",
+          "details": "NLTK before 3.10.0 (affected versions <=3.9.4) contains an unsafe pickle deserialization vulnerability in the TransitionParser.parse() method (nltk/parse/transitionparser.py). The method calls pickle_load() with the default restricted=False, routing deserialization through WarningUnpickler, which does not override find_class() and therefore permits arbitrary class resolution. When an application loads an attacker-crafted model file, embedded pickle gadget chains execute arbitrary Python code with the privileges of the user running the application. NLTK provides a RestrictedUnpickler for safe deserialization, but it is not used by production code paths. Fixed in 3.10.0.",
+          "source": "https://api.osv.dev/v1/vulns/PYSEC-2026-3734"
+        }
+      ],
+      "status": "ok"
+    },
+    "fix_commit": {
+      "status": "ok",
+      "sha": "f26b3753038d937b68145daf15e9636f8451053c",
+      "authored_at": "2026-07-01T15:16:35+05:30",
+      "committed_at": "2026-07-01T11:46:35+02:00",
+      "message": "fix(security): prevent pickle RCE in TransitionParser model loading (CWE-502) (#3631)\n\n* fix(security): prevent pickle RCE in TransitionParser model loading (CWE-502)\n\n* test: update warning test to match AllowlistUnpickler behavior\n\nTransitionParser.parse() now uses allowlisted_pickle_load, which is\ngenuinely safe and emits no RuntimeWarning. Update the test that was\nchecking for the old warn-and-execute behavior to instead assert that\nno RuntimeWarning fires when loading a legitimate model.\n\n* feat: add punkt_pickle_load helper for safe legacy Punkt pickle loading\n\n* test: narrow RuntimeWarning check to pickle warning only\n\n* style: fix black formatting in test_pickle_load_warnings\n\n* fix: address Copilot review comments\n\n- Guard against passing a bare string to allowed_modules in AllowlistUnpickler\n- Use sys.executable for cross-platform marker file creation in malicious model test\n\n* refactor: move punkt_pickle_load into nltk.tokenize.punkt\n\nKeep picklesec.py as generic primitives only. Move punkt_pickle_load\nand _PUNKT_ALLOWED_MODULES into nltk/tokenize/punkt.py where the\nPunkt classes and loading call sites live.",
+      "url": "https://github.com/nltk/nltk/commit/f26b3753038d937b68145daf15e9636f8451053c"
+    },
+    "pull_requests": [
+      {
+        "status": "ok",
+        "number": 3631,
+        "url": "https://github.com/nltk/nltk/pull/3631",
+        "title": "fix(security): prevent pickle RCE in TransitionParser model loading (CWE-502)",
+        "body": "## Summary\r\n\r\nNLTK 3.10 added `nltk/picklesec.py` to mitigate pickle RCE, and `nltk.data.load()`\r\ncorrectly uses its `RestrictedUnpickler`. But the wrapper `pickle_load()` defaults\r\nto `restricted=False`, which uses `WarningUnpickler`: it prints a warning and then\r\nperforms a normal, unrestricted unpickle, executing any code in the input.\r\n\r\n`TransitionParser.parse(depgraphs, modelFile)` is a public API whose `modelFile`\r\nis caller-supplied, and it loaded the model with that warn-only default:\r\n\r\n```python\r\nwith open(modelFile, \"rb\") as f:\r\n    model = pickle_load(f)        # warns, then executes attacker code\r\n```\r\n\r\nSo loading an untrusted/tampered model file is arbitrary code execution the\r\ninstant it is loaded. NLTK models are routinely trained elsewhere and then\r\ndownloaded, cached, and shared, so loading one from an untrusted source is a\r\nnormal workflow rather than an edge case, and the shipped pickle-hardening\r\nmodule makes users reasonably believe model loading is already safe.\r\n\r\n## Fix\r\n\r\nAdd an allowlisting unpickler to `picklesec.py` and route `TransitionParser.parse`\r\nthrough it. The allowlist permits only the globals a saved object legitimately\r\nneeds and rejects everything else, so legitimate model loading keeps working\r\nwhile arbitrary code execution is removed. It does **not** change the global\r\n`pickle_load` default, so no other caller is affected.\r\n\r\n`AllowlistUnpickler` supports two complementary allowlists:\r\n\r\n- `allowed_globals`: exact `(module, qualname)` pairs.\r\n- `allowed_modules`: module names; a global is permitted when its module equals\r\n  an allowed name or is a submodule of one.\r\n\r\nThe `TransitionParser` model is a scikit-learn classifier backed by numpy/scipy\r\narrays, so `parse()` allows the `numpy` / `scipy` / `sklearn` module trees:\r\n\r\n```python\r\n_MODEL_ALLOWED_MODULES = (\"numpy\", \"scipy\", \"sklearn\")\r\n...\r\nwith open(modelFile, \"rb\") as f:\r\n    model = allowlisted_pickle_load(f, allowed_modules=_MODEL_ALLOWED_MODULES)\r\n```\r\n\r\nModule-prefix allowlisting (rather than exact pairs) is used so the fix is robust\r\nacross numpy/sklearn releases, whose internal module paths change between\r\nversions, while still blocking arbitrary-code gadgets (`os`, `posix`,\r\n`subprocess`, `builtins`, …).\r\n\r\n`RestrictedUnpickler` (which blocks *all* globals) was not reused here because it\r\nwould break loading a genuine sklearn/numpy-backed model.\r\n\r\n## Validation\r\n\r\n- A payload reaching for `os.system` is rejected with\r\n  `UnpicklingError: global 'posix.system' is not in the pickle allowlist`\r\n  instead of executing.\r\n- A real `numpy.ndarray` deserializes correctly under the `numpy` allowlist.\r\n- A regression test trains a model with `TransitionParser.train` and asserts it\r\n  still loads and parses via `parse()`; another asserts a malicious model file is\r\n  refused (its `os.system` marker-file side effect never appears). Both run under\r\n  CI, where numpy/scipy/sklearn are present.\r\n\r\n## Tests\r\n\r\nAdds `nltk/test/unit/test_pickle_allowlist_security.py`: allowlist\r\nblock/allow unit tests (exact-pair and module-prefix), a direct\r\n`find_class` check that `builtins.eval` is refused, and two end-to-end\r\n`TransitionParser` tests (legitimate model loads; malicious model is rejected\r\nwithout executing). The end-to-end tests `importorskip` numpy/scipy/sklearn.\r\n\r\n## Note for maintainers\r\n\r\nThe same warn-only `pickle_load` default is also used by\r\n`nltk/app/chartparser_app.py` (chart/grammar loads) and `nltk/tbl/demo.py`\r\n(tagger reloads). This PR scopes the fix to the primary public sink\r\n(`TransitionParser.parse`) plus the reusable `AllowlistUnpickler`; the app/demo\r\npaths can be routed through per-object allowlists in a follow-up if you'd like\r\nthem in the same change.\r\n\r\n## Reference\r\n\r\nhuntr report: https://huntr.com/bounties/38abc191-0525-42a1-96fd-262c1c187012",
+        "merged_at": "2026-07-01T09:46:35Z",
+        "merge_commit_sha": "f26b3753038d937b68145daf15e9636f8451053c"
+      }
+    ],
+    "pull_requests_status": "ok",
+    "enriched_at": "2026-11-13T23:49:47+00:00",
+    "note": "Human-written context from OSV and the project's git history. Answer-bearing: never include in model prompts."
+  }
+}

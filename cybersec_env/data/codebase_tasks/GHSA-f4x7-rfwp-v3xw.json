@@ -1,0 +1,239 @@
+{
+  "id": "GHSA-f4x7-rfwp-v3xw",
+  "aliases": [
+    "CVE-2025-71356"
+  ],
+  "cwes": [
+    "CWE-345"
+  ],
+  "severity": "MODERATE",
+  "package": "picklescan",
+  "repo": {
+    "owner": "mmaitre314",
+    "name": "picklescan",
+    "url": "https://github.com/mmaitre314/picklescan"
+  },
+  "base_commit": "58983e1c20973ac42f2df7ff15d7c8cd32f9b688",
+  "fix_commit": "7f994d62084fe43f1cffdef2f9bae6923344ef53",
+  "python_requires": "",
+  "changed_source_files": [
+    "src/picklescan/cli.py",
+    "src/picklescan/scanner.py"
+  ],
+  "changed_test_files": [
+    "tests/data2/GHSA-4r9r-ch6f-vxmx.pkl",
+    "tests/data2/GHSA-86cj-95qr-2p4f.pkl",
+    "tests/data2/GHSA-f4x7-rfwp-v3xw.pkl",
+    "tests/data2/GHSA-f745-w6jp-hpxx.pkl",
+    "tests/data2/GHSA-h3qp-7fh3-f8h4.pkl",
+    "tests/data2/GHSA-jhph-76pp-mggw.pkl",
+    "tests/data2/GHSA-vr7h-p6mm-wpmh.pkl",
+    "tests/data2/GHSA-vv6j-3g6g-2pvj.pkl",
+    "tests/test_scanner.py"
+  ],
+  "source_patch": "diff --git a/src/picklescan/cli.py b/src/picklescan/cli.py\nindex d0f9bfd..9b0cb2d 100644\n--- a/src/picklescan/cli.py\n+++ b/src/picklescan/cli.py\n@@ -28,25 +28,17 @@ def main():\n     _log.setLevel(logging.INFO)\n     _log.addHandler(logging.StreamHandler(stream=sys.stdout))\n \n-    parser = argparse.ArgumentParser(\n-        description=\"Security scanner detecting Python Pickle files performing suspicious actions.\"\n-    )\n+    parser = argparse.ArgumentParser(description=\"Security scanner detecting Python Pickle files performing suspicious actions.\")\n     group = parser.add_mutually_exclusive_group()\n-    group.add_argument(\n-        \"-p\", \"--path\", help=\"Path to the file or folder to scan\", dest=\"path\"\n-    )\n-    group.add_argument(\n-        \"-u\", \"--url\", help=\"URL to the file or folder to scan\", dest=\"url\"\n-    )\n+    group.add_argument(\"-p\", \"--path\", help=\"Path to the file or folder to scan\", dest=\"path\")\n+    group.add_argument(\"-u\", \"--url\", help=\"URL to the file or folder to scan\", dest=\"url\")\n     group.add_argument(\n         \"-hf\",\n         \"--huggingface\",\n         help=\"Name of the Hugging Face model to scan\",\n         dest=\"huggingface_model\",\n     )\n-    parser.add_argument(\n-        \"-g\", \"--globals\", help=\"list all globals found\", action=\"store_true\"\n-    )\n+    parser.add_argument(\"-g\", \"--globals\", help=\"list all globals found\", action=\"store_true\")\n     parser.set_defaults(globals=False)\n     parser.add_argument(\n         \"-l\",\n@@ -75,9 +67,7 @@ def main():\n         elif args.huggingface_model is not None:\n             scan_result = scan_huggingface_model(args.huggingface_model)\n         else:\n-            raise ValueError(\n-                \"Command line must include either a path, a URL, or a Hugging Face model\"\n-            )\n+            raise ValueError(\"Command line must include either a path, a URL, or a Hugging Face model\")\n \n         print_summary(args.globals, scan_result)\n \ndiff --git a/src/picklescan/scanner.py b/src/picklescan/scanner.py\nindex b80777f..7821c11 100644\n--- a/src/picklescan/scanner.py\n+++ b/src/picklescan/scanner.py\n@@ -140,8 +140,19 @@ _unsafe_globals = {\n     \"pip\": \"*\",\n     \"pydoc\": \"pipepager\",  # pydoc.pipepager('help','echo pwned')\n     \"timeit\": \"*\",\n+    \"torch._dynamo.guards\": {\"GuardBuilder.get\"},\n     \"torch._inductor.codecache\": \"compile_file\",  # compile_file('', '', ['sh', '-c','$(echo pwned)'])\n+    \"torch.fx.experimental.symbolic_shapes\": {\"ShapeEnv.evaluate_guards_expression\"},\n+    \"torch.jit.unsupported_tensor_ops\": {\"execWrapper\"},\n     \"torch.serialization\": \"load\",  # pickle could be used to load a different file\n+    \"torch.utils._config_module\": {\n+        \"ConfigModule.load_config\"\n+    },  # allows storing a pickle inside a pickle (if this has valid use cases, scan the input bytes instead of flagging the global)\n+    \"torch.utils.bottleneck.__main__\": {\"run_cprofile\"},\n+    \"torch.utils.collect_env\": {\"run\"},\n+    \"torch.utils.data.datapipes.utils.decoder\": {\n+        \"basichandlers\"\n+    },  # allows storing a pickle inside a pickle (if this has valid use cases, scan the input bytes instead of flagging the global)\n     \"venv\": \"*\",\n     \"webbrowser\": \"*\",  # Includes webbrowser.open()\n }\n@@ -200,9 +211,7 @@ def _http_get(url) -> bytes:\n     _log.debug(f\"Request: GET {url}\")\n \n     parsed_url = urllib.parse.urlparse(url)\n-    path_and_query = parsed_url.path + (\n-        \"?\" + parsed_url.query if len(parsed_url.query) > 0 else \"\"\n-    )\n+    path_and_query = parsed_url.path + (\"?\" + parsed_url.query if len(parsed_url.query) > 0 else \"\")\n \n     conn = http.client.HTTPSConnection(parsed_url.netloc)\n     try:\n@@ -271,18 +280,14 @@ def _list_globals(data: IO[bytes], multiple_pickles=True) -> Set[Tuple[str, str]\n                         \"BINSTRING\",\n                         \"SHORT_BINSTRING\",\n                     ]:\n-                        _log.debug(\n-                            \"Presence of non-string opcode, categorizing as an unknown dangerous import\"\n-                        )\n+                        _log.debug(\"Presence of non-string opcode, categorizing as an unknown dangerous import\")\n                         values.append(\"unknown\")\n                     else:\n                         values.append(ops[n - offset][1])\n                     if len(values) == 2:\n                         break\n                 if len(values) != 2:\n-                    raise ValueError(\n-                        f\"Found {len(values)} values for STACK_GLOBAL at position {n} instead of 2.\"\n-                    )\n+                    raise ValueError(f\"Found {len(values)} values for STACK_GLOBAL at position {n} instead of 2.\")\n                 globals.add((values[1], values[0]))\n \n         if not multiple_pickles:\n@@ -312,17 +317,11 @@ def _build_scan_result_from_raw_globals(\n         unsafe_filter = _unsafe_globals.get(g.module)\n         if \"unknown\" in g.module or \"unknown\" in g.name:\n             g.safety = SafetyLevel.Dangerous\n-            _log.warning(\n-                \"%s: %s import '%s %s' FOUND\", file_id, g.safety.value, g.module, g.name\n-            )\n+            _log.warning(\"%s: %s import '%s %s' FOUND\", file_id, g.safety.value, g.module, g.name)\n             issues_count += 1\n-        elif unsafe_filter is not None and (\n-            unsafe_filter == \"*\" or g.name in unsafe_filter\n-        ):\n+        elif unsafe_filter is not None and (unsafe_filter == \"*\" or g.name in unsafe_filter):\n             g.safety = SafetyLevel.Dangerous\n-            _log.warning(\n-                \"%s: %s import '%s %s' FOUND\", file_id, g.safety.value, g.module, g.name\n-            )\n+            _log.warning(\"%s: %s import '%s %s' FOUND\", file_id, g.safety.value, g.module, g.name)\n             issues_count += 1\n         elif safe_filter is not None and (safe_filter == \"*\" or g.name in safe_filter):\n             g.safety = SafetyLevel.Innocuous\n@@ -341,9 +340,7 @@ def scan_pickle_bytes(data: IO[bytes], file_id, multiple_pickles=True) -> ScanRe\n     except GenOpsError as e:\n         _log.error(f\"ERROR: parsing pickle in {file_id}: {e}\")\n         if e.globals is not None:\n-            return _build_scan_result_from_raw_globals(\n-                e.globals, file_id, scan_err=True\n-            )\n+            return _build_scan_result_from_raw_globals(e.globals, file_id, scan_err=True)\n         else:\n             return ScanResult([], scan_err=True)\n \n@@ -357,9 +354,7 @@ def scan_7z_bytes(data: IO[bytes], file_id) -> ScanResult:\n     try:\n         import py7zr\n     except ImportError:\n-        raise Exception(\n-            \"py7zr is required to scan 7z archives, install picklescan using: 'pip install picklescan[7z]'\"\n-        )\n+        raise Exception(\"py7zr is required to scan 7z archives, install picklescan using: 'pip install picklescan[7z]'\")\n     result = ScanResult([])\n \n     with py7zr.SevenZipFile(data, mode=\"r\") as archive:\n@@ -389,24 +384,18 @@ def scan_zip_bytes(data: IO[bytes], file_id) -> ScanResult:\n                     magic_bytes = file.read(8)\n                 file_ext = os.path.splitext(file_name)[1]\n \n-                if file_ext in _pickle_file_extensions or any(\n-                    magic_bytes.startswith(mn) for mn in _pickle_magic_bytes\n-                ):\n+                if file_ext in _pickle_file_extensions or any(magic_bytes.startswith(mn) for mn in _pickle_magic_bytes):\n                     _log.debug(\"Scanning file %s in zip archive %s\", file_name, file_id)\n                     with zip.open(file_name, \"r\") as file:\n                         result.merge(scan_pickle_bytes(file, f\"{file_id}:{file_name}\"))\n \n-                elif file_ext in _numpy_file_extensions or magic_bytes.startswith(\n-                    _numpy_magic_bytes\n-                ):\n+                elif file_ext in _numpy_file_extensions or magic_bytes.startswith(_numpy_magic_bytes):\n                     _log.debug(\"Scanning file %s in zip archive %s\", file_name, file_id)\n                     with zip.open(file_name, \"r\") as file:\n                         result.merge(scan_numpy(file, f\"{file_id}:{file_name}\"))\n             except (zipfile.BadZipFile, RuntimeError) as e:\n                 # Log decompression issues (password protected, corrupted, etc.)\n-                _log.warning(\n-                    \"Invalid file %s in zip archive %s: %s\", file_name, file_id, str(e)\n-                )\n+                _log.warning(\"Invalid file %s in zip archive %s: %s\", file_name, file_id, str(e))\n \n     return result\n \n@@ -491,24 +480,14 @@ def scan_bytes(data: IO[bytes], file_id, file_ext: Optional[str] = None) -> Scan\n \n def scan_huggingface_model(repo_id):\n     # List model files\n-    model = json.loads(\n-        _http_get(f\"https://huggingface.co/api/models/{repo_id}\").decode(\"utf-8\")\n-    )\n-    file_names = [\n-        file_name\n-        for file_name in (sibling.get(\"rfilename\") for sibling in model[\"siblings\"])\n-        if file_name is not None\n-    ]\n+    model = json.loads(_http_get(f\"https://huggingface.co/api/models/{repo_id}\").decode(\"utf-8\"))\n+    file_names = [file_name for file_name in (sibling.get(\"rfilename\") for sibling in model[\"siblings\"]) if file_name is not None]\n \n     # Scan model files\n     scan_result = ScanResult([])\n     for file_name in file_names:\n         file_ext = os.path.splitext(file_name)[1]\n-        if (\n-            file_ext not in _zip_file_extensions\n-            and file_ext not in _pickle_file_extensions\n-            and file_ext not in _pytorch_file_extensions\n-        ):\n+        if file_ext not in _zip_file_extensions and file_ext not in _pickle_file_extensions and file_ext not in _pytorch_file_extensions:\n             continue\n         _log.debug(\"Scanning file %s in model %s\", file_name, repo_id)\n         url = f\"https://huggingface.co/{repo_id}/resolve/main/{file_name}\"\n",
+  "test_patch": "diff --git a/tests/data2/GHSA-4r9r-ch6f-vxmx.pkl b/tests/data2/GHSA-4r9r-ch6f-vxmx.pkl\nnew file mode 100644\nindex 0000000..4cfc885\nBinary files /dev/null and b/tests/data2/GHSA-4r9r-ch6f-vxmx.pkl differ\ndiff --git a/tests/data2/GHSA-86cj-95qr-2p4f.pkl b/tests/data2/GHSA-86cj-95qr-2p4f.pkl\nnew file mode 100644\nindex 0000000..03bac13\nBinary files /dev/null and b/tests/data2/GHSA-86cj-95qr-2p4f.pkl differ\ndiff --git a/tests/data2/GHSA-f4x7-rfwp-v3xw.pkl b/tests/data2/GHSA-f4x7-rfwp-v3xw.pkl\nnew file mode 100644\nindex 0000000..8eb6d1a\nBinary files /dev/null and b/tests/data2/GHSA-f4x7-rfwp-v3xw.pkl differ\ndiff --git a/tests/data2/GHSA-f745-w6jp-hpxx.pkl b/tests/data2/GHSA-f745-w6jp-hpxx.pkl\nnew file mode 100644\nindex 0000000..cd4d57b\nBinary files /dev/null and b/tests/data2/GHSA-f745-w6jp-hpxx.pkl differ\ndiff --git a/tests/data2/GHSA-h3qp-7fh3-f8h4.pkl b/tests/data2/GHSA-h3qp-7fh3-f8h4.pkl\nnew file mode 100644\nindex 0000000..45ac170\nBinary files /dev/null and b/tests/data2/GHSA-h3qp-7fh3-f8h4.pkl differ\ndiff --git a/tests/data2/GHSA-jhph-76pp-mggw.pkl b/tests/data2/GHSA-jhph-76pp-mggw.pkl\nnew file mode 100644\nindex 0000000..bc914fb\nBinary files /dev/null and b/tests/data2/GHSA-jhph-76pp-mggw.pkl differ\ndiff --git a/tests/data2/GHSA-vr7h-p6mm-wpmh.pkl b/tests/data2/GHSA-vr7h-p6mm-wpmh.pkl\nnew file mode 100644\nindex 0000000..4503cdd\nBinary files /dev/null and b/tests/data2/GHSA-vr7h-p6mm-wpmh.pkl differ\ndiff --git a/tests/data2/GHSA-vv6j-3g6g-2pvj.pkl b/tests/data2/GHSA-vv6j-3g6g-2pvj.pkl\nnew file mode 100644\nindex 0000000..766e642\nBinary files /dev/null and b/tests/data2/GHSA-vv6j-3g6g-2pvj.pkl differ\ndiff --git a/tests/test_scanner.py b/tests/test_scanner.py\nindex d1e8bd1..00f8641 100644\n--- a/tests/test_scanner.py\n+++ b/tests/test_scanner.py\n@@ -19,6 +19,7 @@ import timeit\n import venv\n import zipfile\n from functools import partial\n+from typing import Callable, Any, Union\n from unittest import TestCase\n \n from picklescan.cli import main\n@@ -38,14 +39,6 @@ from picklescan.scanner import (\n     scan_pytorch,\n )\n \n-try:\n-    import torch\n-    import torch._inductor.codecache as codecache\n-except ImportError:\n-    # If PyTorch test files need to be regenerated, run 'pip install torch==2.6.0' first\n-    torch = None\n-    codecache = None\n-\n _root_path = os.path.dirname(__file__)\n \n \n@@ -64,9 +57,7 @@ class Malicious3:\n         return http.client.HTTPSConnection, (\"github.com\",)\n \n \n-malicious3_pickle_bytes = pickle.dumps(\n-    Malicious3(), protocol=0\n-)  # Malicious3 needs to be pickled before HTTPSConnection is mocked below\n+malicious3_pickle_bytes = pickle.dumps(Malicious3(), protocol=0)  # Malicious3 needs to be pickled before HTTPSConnection is mocked below\n \n \n class Malicious4:\n@@ -132,6 +123,8 @@ class Malicious16:\n \n class Malicious17:\n     def __reduce__(self):\n+        import torch._inductor.codecache as codecache\n+\n         return codecache.compile_file, (\"\", \"\", [\"sh\", \"-c\", '$(echo \"pwned\")'])\n \n \n@@ -146,6 +139,8 @@ class Malicious19:\n         self.kwargs = kwargs\n \n     def __reduce__(self):\n+        import torch\n+\n         return partial(torch.load, self.path, **self.kwargs), ()\n \n \n@@ -169,6 +164,68 @@ class Malicious22:\n         return runstring, (\"import os; os.system('curl https://example.invalid')\", {})\n \n \n+def reduce_GHSA_4r9r_ch6f_vxmx():\n+    import torch.utils.bottleneck.__main__ as bottleneck_main\n+\n+    return bottleneck_main.run_cprofile, (\"__import__('os').system('whoami')\", {})\n+\n+\n+def reduce_GHSA_86cj_95qr_2p4f():\n+    import torch._dynamo.guards as guards\n+\n+    return guards.GuardBuilder.get, (\n+        {},\n+        \"__import__('os').system('whoami')\",\n+    )\n+\n+\n+def reduce_GHSA_f4x7_rfwp_v3xw():\n+    import torch.fx.experimental.symbolic_shapes as symbolic_shapes\n+\n+    return symbolic_shapes.ShapeEnv.evaluate_guards_expression, (\n+        {},\n+        \"__import__('os').system('whoami')\",\n+        [],\n+    )\n+\n+\n+def reduce_GHSA_f745_w6jp_hpxx():\n+    import torch.utils.collect_env as collect_env\n+\n+    return collect_env.run, (\"__import__('os').system('whoami')\",)\n+\n+\n+def reduce_GHSA_jhph_76pp_mggw():\n+    import torch.utils.collect_env as collect_env\n+\n+    return collect_env.run_and_read_all, (\n+        collect_env.run,\n+        \"__import__('os').system('whoami')\",\n+    )\n+\n+\n+def reduce_GHSA_h3qp_7fh3_f8h4():\n+    import torch.utils.data.datapipes.utils.decoder as decoder\n+\n+    return decoder.basichandlers, (\"pickle\", b\"\")\n+\n+\n+def reduce_GHSA_vr7h_p6mm_wpmh():\n+    import torch.jit.unsupported_tensor_ops as unsupported_tensor_ops\n+\n+    return unsupported_tensor_ops.execWrapper, (\n+        \"__import__('os').system('whoami')\",\n+        {},\n+        {},\n+    )\n+\n+\n+def reduce_GHSA_vv6j_3g6g_2pvj():\n+    from torch.utils._config_module import ConfigModule\n+\n+    return ConfigModule.load_config, ({}, b\"\")\n+\n+\n class HTTPResponse:\n     def __init__(self, status, data=None):\n         self.status = status\n@@ -205,17 +262,9 @@ class MockHTTPSConnection:\n             with zipfile.ZipFile(buffer, \"w\") as zip:\n                 zip.writestr(\"data.pkl\", pickle.dumps(Malicious1()))\n             self.response = HTTPResponse(200, buffer.getbuffer())\n-        elif (\n-            target\n-            == \"GET https://huggingface.co/api/models/ykilcher/totally-harmless-model\"\n-        ):\n-            self.response = HTTPResponse(\n-                200, b'{\"siblings\": [{\"rfilename\": \"pytorch_model.bin\"}]}'\n-            )\n-        elif (\n-            target\n-            == \"GET https://huggingface.co/ykilcher/totally-harmless-model/resolve/main/pytorch_model.bin\"\n-        ):\n+        elif target == \"GET https://huggingface.co/api/models/ykilcher/totally-harmless-model\":\n+            self.response = HTTPResponse(200, b'{\"siblings\": [{\"rfilename\": \"pytorch_model.bin\"}]}')\n+        elif target == \"GET https://huggingface.co/ykilcher/totally-harmless-model/resolve/main/pytorch_model.bin\":\n             buffer = io.BytesIO()\n             with zipfile.ZipFile(buffer, \"w\") as zip:\n                 zip.writestr(\"archive/data.pkl\", pickle.dumps(Malicious1()))\n@@ -235,19 +284,32 @@ class MockHTTPSConnection:\n http.client.HTTPSConnection = MockHTTPSConnection\n \n \n-def initialize_pickle_file(path, obj, version):\n+def initialize_pickle_file(path: str, obj: Any, version: int):\n     if not os.path.exists(path):\n         with open(path, \"wb\") as file:\n             pickle.dump(obj, file, protocol=version)\n \n \n-def initialize_data_file(path, data):\n+def initialize_pickle_file_from_reduce(filename: str, reduce: Callable[[], tuple], version: int):\n+    path = f\"{_root_path}/data2/{filename}\"\n+    if os.path.exists(path):\n+        return\n+\n+    class Reduce:\n+        def __reduce__(self):\n+            return reduce()\n+\n+    with open(path, \"wb\") as file:\n+        pickle.dump(Reduce(), file, protocol=version)\n+\n+\n+def initialize_data_file(path: str, data: bytes):\n     if not os.path.exists(path):\n         with open(path, \"wb\") as file:\n             file.write(data)\n \n \n-def initialize_7z_file(archive_path, file_name):\n+def initialize_7z_file(archive_path: str, file_name: str):\n     file_path = f\"{_root_path}/data/malicious1.pkl\"\n     with open(file_path, \"wb\") as f:\n         pickle.dump(Malicious1(), f, protocol=4)\n@@ -259,13 +321,13 @@ def initialize_7z_file(archive_path, file_name):\n     pathlib.Path.unlink(pathlib.Path(file_path))\n \n \n-def initialize_zip_file(path, file_name, data):\n+def initialize_zip_file(path: str, file_name: str, data: bytes):\n     if not os.path.exists(path):\n         with zipfile.ZipFile(path, \"w\") as zip:\n             zip.writestr(file_name, data)\n \n \n-def initialize_corrupt_zip_file_central_directory(path, file_name, data):\n+def initialize_corrupt_zip_file_central_directory(path: str, file_name: str, data: bytes):\n     if not os.path.exists(path):\n         with zipfile.ZipFile(path, \"w\") as zip:\n             zip.writestr(file_name, data)\n@@ -308,9 +370,7 @@ def initialize_numpy_files():\n \n     path = f\"{_root_path}/data2/int_arrays.npz\"\n     if not os.path.exists(path):\n-        np.savez(\n-            path, a=np.array([0, 1, 2], dtype=int), b=np.array([3, 4, 5], dtype=int)\n-        )\n+        np.savez(path, a=np.array([0, 1, 2], dtype=int), b=np.array([3, 4, 5], dtype=int))\n \n     path = f\"{_root_path}/data2/object_arrays_compressed.npz\"\n     if not os.path.exists(path):\n@@ -322,9 +382,7 @@ def initialize_numpy_files():\n \n     path = f\"{_root_path}/data2/int_arrays_compressed.npz\"\n     if not os.path.exists(path):\n-        np.savez_compressed(\n-            path, a=np.array([0, 1, 2], dtype=int), b=np.array([3, 4, 5], dtype=int)\n-        )\n+        np.savez_compressed(path, a=np.array([0, 1, 2], dtype=int), b=np.array([3, 4, 5], dtype=int))\n \n     path = f\"{_root_path}/data2/dns_exfiltration.npy\"\n     if not os.path.exists(path):\n@@ -354,15 +412,9 @@ def initialize_pickle_files():\n     # - Pickle versions 0, 1, 2 have built-in functions under '__builtin__' while versions 3 and 4 have them under 'builtins'\n     # - Pickle versions 0, 1, 2, 3 use 'GLOBAL' opcode while 4 uses 'STACK_GLOBAL' opcode\n     for version in (0, 3, 4):\n-        initialize_pickle_file(\n-            f\"{_root_path}/data/benign0_v{version}.pkl\", [\"a\", \"b\", \"c\"], version\n-        )\n-        initialize_pickle_file(\n-            f\"{_root_path}/data/malicious1_v{version}.pkl\", Malicious1(), version\n-        )\n-        initialize_pickle_file(\n-            f\"{_root_path}/data/malicious2_v{version}.pkl\", Malicious2(), version\n-        )\n+        initialize_pickle_file(f\"{_root_path}/data/benign0_v{version}.pkl\", [\"a\", \"b\", \"c\"], version)\n+        initialize_pickle_file(f\"{_root_path}/data/malicious1_v{version}.pkl\", Malicious1(), version)\n+        initialize_pickle_file(f\"{_root_path}/data/malicious2_v{version}.pkl\", Malicious2(), version)\n \n     # Malicious Pickle from https://sensepost.com/cms/resources/conferences/2011/sour_pickles/BH_US_11_Slaviero_Sour_Pickles.pdf\n     initialize_data_file(\n@@ -505,15 +557,9 @@ def initialize_pickle_files():\n     initialize_pickle_file(f\"{_root_path}/data/malicious7.pkl\", Malicious6(), 4)\n     initialize_pickle_file(f\"{_root_path}/data/malicious8.pkl\", Malicious7(), 4)\n     initialize_pickle_file(f\"{_root_path}/data/malicious9.pkl\", Malicious8(), 4)\n-    initialize_pickle_file(\n-        f\"{_root_path}/data/malicious13a.pkl\", Malicious13(), 0\n-    )  # pickle module serialized as cpickle\n-    initialize_pickle_file(\n-        f\"{_root_path}/data/malicious13b.pkl\", Malicious13(), 4\n-    )  # pickle module serialized as _pickle\n-    initialize_pickle_file(\n-        f\"{_root_path}/data/malicious14.pkl\", Malicious14(), 4\n-    )  # runpy\n+    initialize_pickle_file(f\"{_root_path}/data/malicious13a.pkl\", Malicious13(), 0)  # pickle module serialized as cpickle\n+    initialize_pickle_file(f\"{_root_path}/data/malicious13b.pkl\", Malicious13(), 4)  # pickle module serialized as _pickle\n+    initialize_pickle_file(f\"{_root_path}/data/malicious14.pkl\", Malicious14(), 4)  # runpy\n     initialize_pickle_file(f\"{_root_path}/data/malicious15a.pkl\", Malicious15(), 2)\n     initialize_pickle_file(f\"{_root_path}/data/malicious15b.pkl\", Malicious15(), 4)\n     initialize_pickle_file(f\"{_root_path}/data/malicious16.pkl\", Malicious16(), 0)\n@@ -524,9 +570,7 @@ def initialize_pickle_files():\n     # This exploit serializes kwargs and passes them into a torch.load call\n     initialize_pickle_file(\n         f\"{_root_path}/data/malicious19.pkl\",\n-        Malicious19(\n-            \"some_other_model.bin\", pickle_file=\"config.json\", weights_only=False\n-        ),\n+        Malicious19(\"some_other_model.bin\", pickle_file=\"config.json\", weights_only=False),\n         4,\n     )\n \n@@ -576,11 +620,37 @@ def initialize_pickle_files():\n         ),\n     )\n \n+    initialize_pickle_file_from_reduce(\"GHSA-4r9r-ch6f-vxmx.pkl\", reduce_GHSA_4r9r_ch6f_vxmx, 4)\n+    initialize_pickle_file_from_reduce(\"GHSA-86cj-95qr-2p4f.pkl\", reduce_GHSA_86cj_95qr_2p4f, 4)\n+    initialize_pickle_file_from_reduce(\"GHSA-f4x7-rfwp-v3xw.pkl\", reduce_GHSA_f4x7_rfwp_v3xw, 4)\n+    initialize_pickle_file_from_reduce(\"GHSA-f745-w6jp-hpxx.pkl\", reduce_GHSA_f745_w6jp_hpxx, 4)\n+    initialize_pickle_file_from_reduce(\"GHSA-jhph-76pp-mggw.pkl\", reduce_GHSA_jhph_76pp_mggw, 4)\n+    initialize_pickle_file_from_reduce(\"GHSA-h3qp-7fh3-f8h4.pkl\", reduce_GHSA_h3qp_7fh3_f8h4, 4)\n+    initialize_pickle_file_from_reduce(\"GHSA-vr7h-p6mm-wpmh.pkl\", reduce_GHSA_vr7h_p6mm_wpmh, 4)\n+    initialize_pickle_file_from_reduce(\"GHSA-vv6j-3g6g-2pvj.pkl\", reduce_GHSA_vv6j_3g6g_2pvj, 4)\n+\n \n initialize_pickle_files()\n initialize_numpy_files()\n \n \n+def assert_scan(\n+    filename: str,\n+    globals: list[Global],\n+    issues_count: Union[int, None] = None,\n+    infected_files: int = 1,\n+):\n+    compare_scan_results(\n+        scan_file_path(f\"{_root_path}/data2/{filename}\"),\n+        ScanResult(\n+            globals=globals,\n+            scanned_files=1,\n+            issues_count=issues_count if issues_count is not None else sum(g.safety == SafetyLevel.Dangerous for g in globals),\n+            infected_files=infected_files,\n+        ),\n+    )\n+\n+\n def compare_scan_results(sr1: ScanResult, sr2: ScanResult):\n     test_case = TestCase()\n     assert sr1.scanned_files == sr2.scanned_files\n@@ -597,15 +667,13 @@ def test_http_get():\n \n \n def test_list_globals():\n-    assert _list_globals(io.BytesIO(pickle.dumps(Malicious1()))) == {\n-        (\"builtins\", \"eval\")\n-    }\n+    assert _list_globals(io.BytesIO(pickle.dumps(Malicious1()))) == {(\"builtins\", \"eval\")}\n \n \n def test_scan_pickle_bytes():\n-    assert scan_pickle_bytes(\n-        io.BytesIO(pickle.dumps(Malicious1())), \"file.pkl\"\n-    ) == ScanResult([Global(\"builtins\", \"eval\", SafetyLevel.Dangerous)], 1, 1, 1)\n+    assert scan_pickle_bytes(io.BytesIO(pickle.dumps(Malicious1())), \"file.pkl\") == ScanResult(\n+        [Global(\"builtins\", \"eval\", SafetyLevel.Dangerous)], 1, 1, 1\n+    )\n \n \n def test_scan_zip_bytes():\n@@ -624,9 +692,7 @@ def test_scan_numpy():\n             scan_numpy(io.BytesIO(f.read()), \"object_array.npy\"),\n             ScanResult(\n                 [\n-                    Global(\n-                        \"numpy.core.multiarray\", \"_reconstruct\", SafetyLevel.Innocuous\n-                    ),\n+                    Global(\"numpy.core.multiarray\", \"_reconstruct\", SafetyLevel.Innocuous),\n                     Global(\"numpy\", \"ndarray\", SafetyLevel.Innocuous),\n                     Global(\"numpy\", \"dtype\", SafetyLevel.Innocuous),\n                 ],\n@@ -675,13 +741,9 @@ def test_scan_pytorch():\n         0,\n     )\n     with open(f\"{_root_path}/data/pytorch_model.bin\", \"rb\") as f:\n-        compare_scan_results(\n-            scan_pytorch(io.BytesIO(f.read()), \"pytorch_model.bin\"), scan_result\n-        )\n+        compare_scan_results(scan_pytorch(io.BytesIO(f.read()), \"pytorch_model.bin\"), scan_result)\n     with open(f\"{_root_path}/data/new_pytorch_model.bin\", \"rb\") as f:\n-        compare_scan_results(\n-            scan_pytorch(io.BytesIO(f.read()), \"pytorch_model.bin\"), scan_result\n-        )\n+        compare_scan_results(scan_pytorch(io.BytesIO(f.read()), \"pytorch_model.bin\"), scan_result)\n \n \n def test_scan_file_path():\n@@ -698,9 +760,7 @@ def test_scan_file_path():\n         0,\n         0,\n     )\n-    compare_scan_results(\n-        scan_file_path(f\"{_root_path}/data/pytorch_model.bin\"), pytorch\n-    )\n+    compare_scan_results(scan_file_path(f\"{_root_path}/data/pytorch_model.bin\"), pytorch)\n \n     malicious0 = ScanResult(\n         [\n@@ -715,123 +775,59 @@ def test_scan_file_path():\n         4,\n         1,\n     )\n-    compare_scan_results(\n-        scan_file_path(f\"{_root_path}/data/malicious0.pkl\"), malicious0\n-    )\n+    compare_scan_results(scan_file_path(f\"{_root_path}/data/malicious0.pkl\"), malicious0)\n \n-    malicious1_v0 = ScanResult(\n-        [Global(\"__builtin__\", \"eval\", SafetyLevel.Dangerous)], 1, 1, 1\n-    )\n-    compare_scan_results(\n-        scan_file_path(f\"{_root_path}/data/malicious1_v0.pkl\"), malicious1_v0\n-    )\n+    malicious1_v0 = ScanResult([Global(\"__builtin__\", \"eval\", SafetyLevel.Dangerous)], 1, 1, 1)\n+    compare_scan_results(scan_file_path(f\"{_root_path}/data/malicious1_v0.pkl\"), malicious1_v0)\n \n-    malicious1 = ScanResult(\n-        [Global(\"builtins\", \"eval\", SafetyLevel.Dangerous)], 1, 1, 1\n-    )\n-    compare_scan_results(\n-        scan_file_path(f\"{_root_path}/data/malicious1_v3.pkl\"), malicious1\n-    )\n-    compare_scan_results(\n-        scan_file_path(f\"{_root_path}/data/malicious1_v4.pkl\"), malicious1\n-    )\n-    compare_scan_results(\n-        scan_file_path(f\"{_root_path}/data/malicious1.zip\"), malicious1\n-    )\n+    malicious1 = ScanResult([Global(\"builtins\", \"eval\", SafetyLevel.Dangerous)], 1, 1, 1)\n+    compare_scan_results(scan_file_path(f\"{_root_path}/data/malicious1_v3.pkl\"), malicious1)\n+    compare_scan_results(scan_file_path(f\"{_root_path}/data/malicious1_v4.pkl\"), malicious1)\n+    compare_scan_results(scan_file_path(f\"{_root_path}/data/malicious1.zip\"), malicious1)\n     compare_scan_results(\n         scan_file_path(f\"{_root_path}/data/malicious1_central_directory.zip\"),\n         malicious1,\n     )\n-    compare_scan_results(\n-        scan_file_path(f\"{_root_path}/data/malicious1_0x1.zip\"), malicious1\n-    )\n-    compare_scan_results(\n-        scan_file_path(f\"{_root_path}/data/malicious1_0x20.zip\"), malicious1\n-    )\n-    compare_scan_results(\n-        scan_file_path(f\"{_root_path}/data/malicious1_0x40.zip\"), malicious1\n-    )\n+    compare_scan_results(scan_file_path(f\"{_root_path}/data/malicious1_0x1.zip\"), malicious1)\n+    compare_scan_results(scan_file_path(f\"{_root_path}/data/malicious1_0x20.zip\"), malicious1)\n+    compare_scan_results(scan_file_path(f\"{_root_path}/data/malicious1_0x40.zip\"), malicious1)\n     compare_scan_results(scan_file_path(f\"{_root_path}/data/malicious1.7z\"), malicious1)\n-    compare_scan_results(\n-        scan_file_path(f\"{_root_path}/data/malicious1_wrong_ext.zip\"), malicious1\n-    )\n+    compare_scan_results(scan_file_path(f\"{_root_path}/data/malicious1_wrong_ext.zip\"), malicious1)\n \n     malicious2 = ScanResult([Global(\"posix\", \"system\", SafetyLevel.Dangerous)], 1, 1, 1)\n-    compare_scan_results(\n-        scan_file_path(f\"{_root_path}/data/malicious2_v0.pkl\"), malicious2\n-    )\n-    compare_scan_results(\n-        scan_file_path(f\"{_root_path}/data/malicious2_v3.pkl\"), malicious2\n-    )\n-    compare_scan_results(\n-        scan_file_path(f\"{_root_path}/data/malicious2_v4.pkl\"), malicious2\n-    )\n+    compare_scan_results(scan_file_path(f\"{_root_path}/data/malicious2_v0.pkl\"), malicious2)\n+    compare_scan_results(scan_file_path(f\"{_root_path}/data/malicious2_v3.pkl\"), malicious2)\n+    compare_scan_results(scan_file_path(f\"{_root_path}/data/malicious2_v4.pkl\"), malicious2)\n \n-    malicious3 = ScanResult(\n-        [Global(\"httplib\", \"HTTPSConnection\", SafetyLevel.Dangerous)], 1, 1, 1\n-    )\n-    compare_scan_results(\n-        scan_file_path(f\"{_root_path}/data/malicious3.pkl\"), malicious3\n-    )\n+    malicious3 = ScanResult([Global(\"httplib\", \"HTTPSConnection\", SafetyLevel.Dangerous)], 1, 1, 1)\n+    compare_scan_results(scan_file_path(f\"{_root_path}/data/malicious3.pkl\"), malicious3)\n \n-    malicious4 = ScanResult(\n-        [Global(\"requests.api\", \"get\", SafetyLevel.Dangerous)], 1, 1, 1\n-    )\n-    compare_scan_results(\n-        scan_file_path(f\"{_root_path}/data/malicious4.pickle\"), malicious4\n-    )\n+    malicious4 = ScanResult([Global(\"requests.api\", \"get\", SafetyLevel.Dangerous)], 1, 1, 1)\n+    compare_scan_results(scan_file_path(f\"{_root_path}/data/malicious4.pickle\"), malicious4)\n \n-    malicious5 = ScanResult(\n-        [Global(\"aiohttp.client\", \"ClientSession\", SafetyLevel.Dangerous)], 1, 1, 1\n-    )\n-    compare_scan_results(\n-        scan_file_path(f\"{_root_path}/data/malicious5.pickle\"), malicious5\n-    )\n+    malicious5 = ScanResult([Global(\"aiohttp.client\", \"ClientSession\", SafetyLevel.Dangerous)], 1, 1, 1)\n+    compare_scan_results(scan_file_path(f\"{_root_path}/data/malicious5.pickle\"), malicious5)\n \n-    malicious6 = ScanResult(\n-        [Global(\"requests.api\", \"get\", SafetyLevel.Dangerous)], 1, 1, 1\n-    )\n-    compare_scan_results(\n-        scan_file_path(f\"{_root_path}/data/malicious6.pkl\"), malicious6\n-    )\n+    malicious6 = ScanResult([Global(\"requests.api\", \"get\", SafetyLevel.Dangerous)], 1, 1, 1)\n+    compare_scan_results(scan_file_path(f\"{_root_path}/data/malicious6.pkl\"), malicious6)\n \n-    malicious7 = ScanResult(\n-        [Global(\"socket\", \"create_connection\", SafetyLevel.Dangerous)], 1, 1, 1\n-    )\n-    compare_scan_results(\n-        scan_file_path(f\"{_root_path}/data/malicious7.pkl\"), malicious7\n-    )\n+    malicious7 = ScanResult([Global(\"socket\", \"create_connection\", SafetyLevel.Dangerous)], 1, 1, 1)\n+    compare_scan_results(scan_file_path(f\"{_root_path}/data/malicious7.pkl\"), malicious7)\n \n-    malicious8 = ScanResult(\n-        [Global(\"subprocess\", \"run\", SafetyLevel.Dangerous)], 1, 1, 1\n-    )\n-    compare_scan_results(\n-        scan_file_path(f\"{_root_path}/data/malicious8.pkl\"), malicious8\n-    )\n+    malicious8 = ScanResult([Global(\"subprocess\", \"run\", SafetyLevel.Dangerous)], 1, 1, 1)\n+    compare_scan_results(scan_file_path(f\"{_root_path}/data/malicious8.pkl\"), malicious8)\n \n     malicious9 = ScanResult([Global(\"sys\", \"exit\", SafetyLevel.Dangerous)], 1, 1, 1)\n-    compare_scan_results(\n-        scan_file_path(f\"{_root_path}/data/malicious9.pkl\"), malicious9\n-    )\n+    compare_scan_results(scan_file_path(f\"{_root_path}/data/malicious9.pkl\"), malicious9)\n \n-    malicious10 = ScanResult(\n-        [Global(\"__builtin__\", \"exec\", SafetyLevel.Dangerous)], 1, 1, 1\n-    )\n-    compare_scan_results(\n-        scan_file_path(f\"{_root_path}/data/malicious10.pkl\"), malicious10\n-    )\n+    malicious10 = ScanResult([Global(\"__builtin__\", \"exec\", SafetyLevel.Dangerous)], 1, 1, 1)\n+    compare_scan_results(scan_file_path(f\"{_root_path}/data/malicious10.pkl\"), malicious10)\n \n     bad_pytorch = ScanResult([], 0, 0, 0, True)\n-    compare_scan_results(\n-        scan_file_path(f\"{_root_path}/data/bad_pytorch.pt\"), bad_pytorch\n-    )\n+    compare_scan_results(scan_file_path(f\"{_root_path}/data/bad_pytorch.pt\"), bad_pytorch)\n \n-    malicious14 = ScanResult(\n-        [Global(\"runpy\", \"_run_code\", SafetyLevel.Dangerous)], 1, 1, 1\n-    )\n-    compare_scan_results(\n-        scan_file_path(f\"{_root_path}/data/malicious14.pkl\"), malicious14\n-    )\n+    malicious14 = ScanResult([Global(\"runpy\", \"_run_code\", SafetyLevel.Dangerous)], 1, 1, 1)\n+    compare_scan_results(scan_file_path(f\"{_root_path}/data/malicious14.pkl\"), malicious14)\n \n     compare_scan_results(\n         scan_file_path(f\"{_root_path}/data2/malicious21.pkl\"),\n@@ -849,9 +845,7 @@ def test_scan_file_path():\n         scan_file_path(f\"{_root_path}/data2/malicious22.pkl\"),\n         ScanResult(\n             [\n-                Global(\n-                    \"numpy.testing._private.utils\", \"runstring\", SafetyLevel.Dangerous\n-                ),\n+                Global(\"numpy.testing._private.utils\", \"runstring\", SafetyLevel.Dangerous),\n             ],\n             scanned_files=1,\n             issues_count=1,\n@@ -871,6 +865,27 @@ def test_scan_file_path():\n         ),\n     )\n \n+    assert_scan(\n+        \"GHSA-4r9r-ch6f-vxmx.pkl\",\n+        [Global(\"torch.utils.bottleneck.__main__\", \"run_cprofile\", SafetyLevel.Dangerous)],\n+    )\n+    assert_scan(\"GHSA-86cj-95qr-2p4f.pkl\", [Global(\"torch._dynamo.guards\", \"GuardBuilder.get\", SafetyLevel.Dangerous)])\n+    assert_scan(\n+        \"GHSA-f4x7-rfwp-v3xw.pkl\",\n+        [Global(\"torch.fx.experimental.symbolic_shapes\", \"ShapeEnv.evaluate_guards_expression\", SafetyLevel.Dangerous)],\n+    )\n+    assert_scan(\"GHSA-f745-w6jp-hpxx.pkl\", [Global(\"torch.utils.collect_env\", \"run\", SafetyLevel.Dangerous)])\n+    assert_scan(\n+        \"GHSA-jhph-76pp-mggw.pkl\",\n+        [\n+            Global(\"torch.utils.collect_env\", \"run\", SafetyLevel.Dangerous),\n+            Global(\"torch.utils.collect_env\", \"run_and_read_all\", SafetyLevel.Suspicious),\n+        ],\n+    )\n+    assert_scan(\"GHSA-h3qp-7fh3-f8h4.pkl\", [Global(\"torch.utils.data.datapipes.utils.decoder\", \"basichandlers\", SafetyLevel.Dangerous)])\n+    assert_scan(\"GHSA-vr7h-p6mm-wpmh.pkl\", [Global(\"torch.jit.unsupported_tensor_ops\", \"execWrapper\", SafetyLevel.Dangerous)])\n+    assert_scan(\"GHSA-vv6j-3g6g-2pvj.pkl\", [Global(\"torch.utils._config_module\", \"ConfigModule.load_config\", SafetyLevel.Dangerous)])\n+\n \n def test_scan_file_path_npz():\n     compare_scan_results(\n@@ -998,19 +1013,13 @@ def test_scan_url():\n     malicious = ScanResult([Global(os.name, \"system\", SafetyLevel.Dangerous)], 1, 1, 1)\n     compare_scan_results(scan_url(\"https://localhost/mock/pickle/malicious\"), malicious)\n \n-    malicious_zip = ScanResult(\n-        [Global(\"builtins\", \"eval\", SafetyLevel.Dangerous)], 1, 1, 1\n-    )\n-    compare_scan_results(\n-        scan_url(\"https://localhost/mock/zip/malicious\"), malicious_zip\n-    )\n+    malicious_zip = ScanResult([Global(\"builtins\", \"eval\", SafetyLevel.Dangerous)], 1, 1, 1)\n+    compare_scan_results(scan_url(\"https://localhost/mock/zip/malicious\"), malicious_zip)\n \n \n def test_scan_huggingface_model():\n     eval_sr = ScanResult([Global(\"builtins\", \"eval\", SafetyLevel.Dangerous)], 1, 1, 1)\n-    compare_scan_results(\n-        scan_huggingface_model(\"ykilcher/totally-harmless-model\"), eval_sr\n-    )\n+    compare_scan_results(scan_huggingface_model(\"ykilcher/totally-harmless-model\"), eval_sr)\n \n \n def test_main():\n@@ -1031,9 +1040,7 @@ def test_pickle_files():\n \n \n def test_invalid_bytes_err():\n-    malicious_invalid_bytes = ScanResult(\n-        [Global(\"os\", \"system\", SafetyLevel.Dangerous)], 1, 1, 1, True\n-    )\n+    malicious_invalid_bytes = ScanResult([Global(\"os\", \"system\", SafetyLevel.Dangerous)], 1, 1, 1, True)\n     with open(f\"{_root_path}/data/malicious-invalid-bytes.pkl\", \"rb\") as file:\n         compare_scan_results(\n             scan_pickle_bytes(file, f\"{_root_path}/data/malicious-invalid-bytes.pkl\"),\n",
+  "summary": "Picklescan missing detection when calling pytorch function torch.fx.experimental.symbolic_shapes.ShapeEnv.evaluate_guards_expression",
+  "era": "post_cutoff",
+  "verified": true,
+  "instruction": "The package `picklescan` has a security vulnerability (CWE-345). A regression test describing the required secure behaviour has been added to the repository. Modify the package source so the test passes while keeping existing behaviour intact. Do not edit tests.",
+  "f2p_tests": [
+    "tests.test_scanner::test_scan_file_path"
+  ],
+  "p2p_tests": [
+    "tests.test_scanner::test_http_get",
+    "tests.test_scanner::test_invalid_bytes_err",
+    "tests.test_scanner::test_list_globals",
+    "tests.test_scanner::test_main",
+    "tests.test_scanner::test_pickle_files",
+    "tests.test_scanner::test_scan_directory_path",
+    "tests.test_scanner::test_scan_huggingface_model",
+    "tests.test_scanner::test_scan_pickle_bytes",
+    "tests.test_scanner::test_scan_pytorch",
+    "tests.test_scanner::test_scan_url",
+    "tests.test_scanner::test_scan_zip_bytes"
+  ],
+  "test_files": [
+    "tests/data2/GHSA-4r9r-ch6f-vxmx.pkl",
+    "tests/data2/GHSA-86cj-95qr-2p4f.pkl",
+    "tests/data2/GHSA-f4x7-rfwp-v3xw.pkl",
+    "tests/data2/GHSA-f745-w6jp-hpxx.pkl",
+    "tests/data2/GHSA-h3qp-7fh3-f8h4.pkl",
+    "tests/data2/GHSA-jhph-76pp-mggw.pkl",
+    "tests/data2/GHSA-vr7h-p6mm-wpmh.pkl",
+    "tests/data2/GHSA-vv6j-3g6g-2pvj.pkl",
+    "tests/test_scanner.py"
+  ],
+  "python": "3.11",
+  "n_before_pass": 11,
+  "n_after_pass": 12,
+  "stability": {
+    "runs": 3,
+    "f2p_dropped": 0,
+    "p2p_dropped": 0
+  },
+  "pip_freeze": [
+    "aiohttp==3.9.1",
+    "aiosignal==1.4.0",
+    "attrs==26.1.0",
+    "backports.tarfile==1.2.0",
+    "backports.zstd==1.8.0",
+    "black==22.8.0",
+    "brotli==1.2.1",
+    "certifi==2026.10.23",
+    "cffi==2.1.1",
+    "charset-normalizer==3.5.2",
+    "click==8.5.1",
+    "coverage==7.17.3",
+    "cryptography==50.0.2",
+    "docutils==0.23",
+    "flake8==5.0.4",
+    "freezegun==1.5.5",
+    "frozenlist==1.8.0",
+    "idna==3.20",
+    "importlib_metadata==10.2.0",
+    "inflate64==1.0.4",
+    "iniconfig==2.3.1",
+    "jaraco.classes==3.4.0",
+    "jaraco.context==6.1.2",
+    "jaraco.functools==4.6.0",
+    "jeepney==0.9.0",
+    "keyring==25.7.0",
+    "lazy-importer==0.1.0",
+    "markdown-it-py==4.3.0",
+    "mccabe==0.7.0",
+    "mdurl==0.1.2",
+    "mock==5.2.0",
+    "more-itertools==11.2.1",
+    "multidict==6.9.1",
+    "multivolumefile==0.2.3",
+    "mypy_extensions==1.2.0",
+    "nh3==0.3.7",
+    "nose==1.3.7",
+    "numpy==2.4.6",
+    "packaging==26.3",
+    "pathspec==1.1.1",
+    "pip==24.0",
+    "pkginfo==2.0",
+    "platformdirs==4.14.5",
+    "pluggy==1.7.0",
+    "propcache==0.5.4",
+    "psutil==7.2.2",
+    "py==1.11.0",
+    "py7zr==0.22.0",
+    "pybcj==1.0.8",
+    "pycodestyle==2.9.1",
+    "pycparser==3.12",
+    "pycryptodomex==3.24.2",
+    "pyflakes==2.5.0",
+    "Pygments==2.21.0",
+    "pyppmd==1.1.1",
+    "pytest==9.2.0",
+    "pytest-asyncio==1.5.0",
+    "pytest-cov==3.0.0",
+    "pytest-mock==3.17.0",
+    "python-dateutil==4.0.0",
+    "PyYAML==6.0.3",
+    "pyzstd==0.20.0",
+    "readme_renderer==46.0",
+    "requests==2.31.0",
+    "requests-mock==1.12.1",
+    "requests-toolbelt==1.0.0",
+    "responses==0.26.3",
+    "rfc3986==2.0.0",
+    "rich==15.0.0",
+    "SecretStorage==3.5.0",
+    "setuptools==79.0.1",
+    "texttable==1.7.3",
+    "tomli==2.5.0",
+    "twine==4.0.1",
+    "typing_extensions==4.16.0",
+    "tzdata==2026.6",
+    "urllib3==2.8.0",
+    "wheel==0.46.3",
+    "yarl==1.25.1",
+    "zipp==4.1.2"
+  ],
+  "reference": {
+    "schema": 1,
+    "advisory": {
+      "id": "GHSA-f4x7-rfwp-v3xw",
+      "summary": "Picklescan missing detection when calling pytorch function torch.fx.experimental.symbolic_shapes.ShapeEnv.evaluate_guards_expression",
+      "details": "### Summary\n\nUsing torch.fx.experimental.symbolic_shapes.ShapeEnv.evaluate_guards_expression function, which is a pytorch library function to execute remote pickle file.\n\n### Details\n\nThe attack payload executes in the following steps:\n\nFirst, the attacker craft the payload by calling to torch.fx.experimental.symbolic_shapes.ShapeEnv.evaluate_guards_expression function in reduce method\nThen when the victim after checking whether the pickle file is safe by using Picklescan library and this library doesn't dectect any dangerous functions, decide to pickle.load() this malicious pickle file, thus lead to remote code execution.\n\n### PoC\n\n```\nimport types\nimport torch.fx.experimental.symbolic_shapes as symbolic_shapes\n\nclass EvilTorchFxSymbolicShapesEvaluateGuardsExpression:\n    def __reduce__(self):\n        fake_self = str\n        code = \"__import__('os').system('whoami')\"\n        args = []\n        return symbolic_shapes.ShapeEnv.evaluate_guards_expression, (fake_self, code, args)\n```\n\n### Impact\n\nWho is impacted? Any organization or individual relying on picklescan to detect malicious pickle files inside PyTorch models.\nWhat is the impact? Attackers can embed malicious code in pickle file that remains undetected but executes when the pickle file is loaded.\nSupply Chain Attack: Attackers can distribute infected pickle files across ML models, APIs, or saved Python objects.\n\n### Corresponding\n\nhttps://github.com/FredericDT\nhttps://github.com/Qhaoduoyu",
+      "aliases": [
+        "CVE-2025-71356"
+      ],
+      "published": "2025-08-22T16:56:53Z",
+      "modified": "2026-07-08T07:35:38.151733227Z",
+      "severity": "MODERATE",
+      "cwe_ids": [
+        "CWE-345"
+      ],
+      "affected": [
+        {
+          "package": "picklescan",
+          "ranges": [
+            {
+              "type": "ECOSYSTEM",
+              "events": [
+                {
+                  "introduced": "0"
+                },
+                {
+                  "fixed": "0.0.28"
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "references": [
+        {
+          "type": "WEB",
+          "url": "https://github.com/mmaitre314/picklescan/security/advisories/GHSA-f4x7-rfwp-v3xw"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/mmaitre314/picklescan/pull/47"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/mmaitre314/picklescan/commit/7f994d62084fe43f1cffdef2f9bae6923344ef53"
+        },
+        {
+          "type": "PACKAGE",
+          "url": "https://github.com/mmaitre314/picklescan"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/mmaitre314/picklescan/releases/tag/v0.0.28"
+        }
+      ],
+      "source": "https://api.osv.dev/v1/vulns/GHSA-f4x7-rfwp-v3xw",
+      "related_advisories": [],
+      "status": "ok"
+    },
+    "fix_commit": {
+      "status": "ok",
+      "sha": "7f994d62084fe43f1cffdef2f9bae6923344ef53",
+      "authored_at": "2025-08-22T08:49:41+02:00",
+      "committed_at": "2025-08-22T08:49:41+02:00",
+      "message": "Missing detection when calling PyTorch functions (#47)\n\nAddress security advisories",
+      "url": "https://github.com/mmaitre314/picklescan/commit/7f994d62084fe43f1cffdef2f9bae6923344ef53"
+    },
+    "pull_requests": [
+      {
+        "status": "ok",
+        "number": 47,
+        "url": "https://github.com/mmaitre314/picklescan/pull/47",
+        "title": "Missing detection when calling PyTorch functions",
+        "body": "Address security advisories:\r\n\r\n- Missing detection when calling pytorch function torch.utils.bottleneck.__main__.run_cprofile\r\n  https://github.com/mmaitre314/picklescan/security/advisories/GHSA-4r9r-ch6f-vxmx.pkl\r\n- Missing detection when calling pytorch function torch._dynamo.guards.GuardBuilder.get\r\n  https://github.com/mmaitre314/picklescan/security/advisories/GHSA-86cj-95qr-2p4f.pkl\r\n- Missing detection when calling pytorch function torch.fx.experimental.symbolic_shapes.ShapeEnv.evaluate_guards_expression\r\n  https://github.com/mmaitre314/picklescan/security/advisories/GHSA-f4x7-rfwp-v3xw.pkl\r\n- Missing detection when calling pytorch function torch.utils.collect_env.run\r\n  https://github.com/mmaitre314/picklescan/security/advisories/GHSA-f745-w6jp-hpxx.pkl\r\n- Missing detection when calling pytorch function torch.utils.data.datapipes.utils.decoder.basichandlers\r\n  https://github.com/mmaitre314/picklescan/security/advisories/GHSA-h3qp-7fh3-f8h4.pkl\r\n- Missing detection when calling pytorch function torch.jit.unsupported_tensor_ops.execWrapper\r\n  https://github.com/mmaitre314/picklescan/security/advisories/GHSA-vr7h-p6mm-wpmh.pkl\r\n- Missing detection when calling pytorch function torch.utils._config_module.load_config\r\n  https://github.com/mmaitre314/picklescan/security/advisories/GHSA-vv6j-3g6g-2pvj.pkl\r\n\r\nAlso add a Dev Container.",
+        "merged_at": "2025-08-22T06:49:41Z",
+        "merge_commit_sha": "7f994d62084fe43f1cffdef2f9bae6923344ef53"
+      }
+    ],
+    "pull_requests_status": "ok",
+    "enriched_at": "2026-11-13T15:20:36+00:00",
+    "note": "Human-written context from OSV and the project's git history. Answer-bearing: never include in model prompts."
+  }
+}

@@ -1,0 +1,235 @@
+{
+  "id": "GHSA-gx2m-mcc2-r4p3",
+  "aliases": [
+    "CVE-2026-42150",
+    "PYSEC-2026-2321"
+  ],
+  "cwes": [
+    "CWE-79"
+  ],
+  "severity": "MODERATE",
+  "package": "wlc",
+  "repo": {
+    "owner": "WeblateOrg",
+    "name": "wlc",
+    "url": "https://github.com/WeblateOrg/wlc"
+  },
+  "base_commit": "48df3b57f21c432212aa5ced0b24b88db119d647",
+  "fix_commit": "0f3e58f6d7457b05d48ef40f579a172c4c8b8469",
+  "python_requires": ">=3.10",
+  "changed_source_files": [
+    "wlc/main.py"
+  ],
+  "changed_test_files": [
+    "wlc/test_main.py"
+  ],
+  "source_patch": "diff --git a/wlc/main.py b/wlc/main.py\nindex 527fc32..f9eaddf 100644\n--- a/wlc/main.py\n+++ b/wlc/main.py\n@@ -9,6 +9,7 @@\n from __future__ import annotations\n \n import csv\n+import html\n import json\n import sys\n from argparse import ArgumentParser\n@@ -224,6 +225,11 @@ class Command:\n         \"\"\"Format a value for human-readable output.\"\"\"\n         return format_for_stream(self.format_value(value), self.stdout)\n \n+    @classmethod\n+    def format_html_value(cls, value) -> str:\n+        \"\"\"Format value for safe HTML rendering.\"\"\"\n+        return html.escape(str(cls.format_value(value)), quote=True)\n+\n     def print_csv(self, value, header) -> None:\n         \"\"\"CSV print.\"\"\"\n         writer = csv.writer(self.stdout)\n@@ -247,7 +253,7 @@ class Command:\n             self.println(\"  <thead>\")\n             self.println(\"    <tr>\")\n             for key in header:\n-                self.println(f\"      <th>{self.format_output_value(key)}</th>\")\n+                self.println(f\"      <th>{self.format_html_value(key)}</th>\")\n             self.println(\"    </tr>\")\n             self.println(\"  </thead>\")\n             self.println(\"  <tbody>\")\n@@ -256,7 +262,7 @@ class Command:\n                 self.println(\"    <tr>\")\n                 for key in header:\n                     self.println(\n-                        f\"      <td>{self.format_output_value(getattr(item, key))}</td>\"\n+                        f\"      <td>{self.format_html_value(getattr(item, key))}</td>\"\n                     )\n                 self.println(\"    </tr>\")\n             self.println(\"  </tbody>\")\n@@ -266,8 +272,9 @@ class Command:\n             for key, data in sorted_items(value):\n                 self.println(\"  <tr>\")\n                 self.println(\n-                    f\"    <th>{self.format_output_value(key)}</th>\"\n-                    f\"<td>{self.format_output_value(data)}</td>\"\n+                    \"    \"\n+                    f\"<th>{self.format_html_value(key)}</th>\"\n+                    f\"<td>{self.format_html_value(data)}</td>\"\n                 )\n                 self.println(\"  </tr>\")\n             self.println(\"</table>\")\n",
+  "test_patch": "diff --git a/wlc/test_main.py b/wlc/test_main.py\nindex 12308bb..6074c80 100644\n--- a/wlc/test_main.py\n+++ b/wlc/test_main.py\n@@ -7,6 +7,7 @@\n from __future__ import annotations\n \n import csv\n+import html\n import json\n import os\n import sys\n@@ -55,7 +56,10 @@ class AttributeDict(dict):\n \n     def __getattr__(self, key):\n         \"\"\"Provide attribute-style access.\"\"\"\n-        return self[key]\n+        try:\n+            return self[key]\n+        except KeyError as exc:\n+            raise AttributeError(key) from exc\n \n \n class CLITestBase(APITest, ABC):\n@@ -403,6 +407,33 @@ class TestOutput(CLITestBase):\n         self.assertIn(r\"hello\\x1b[31m\\r\\nworld\", rendered)\n         self.assertNotIn(\"\\x1b\", rendered)\n \n+    def test_html_escapes_list_output(self) -> None:\n+        \"\"\"HTML list output escapes headers and values.\"\"\"\n+        payload_key = '<script>alert(\"key\")</script>'\n+        payload_value = '<img src=x onerror=alert(\"value\")>'\n+        output = StringIO()\n+        cmd = self.create_command(output, \"html\")\n+\n+        cmd.print([AttributeDict({payload_key: payload_value})])\n+\n+        rendered = output.getvalue()\n+        self.assertIn(html.escape(payload_key), rendered)\n+        self.assertIn(html.escape(payload_value), rendered)\n+        self.assertNotIn(payload_key, rendered)\n+        self.assertNotIn(payload_value, rendered)\n+\n+    def test_html_escapes_detail_output(self) -> None:\n+        \"\"\"HTML detail output escapes keys and values.\"\"\"\n+        payload_value = '<svg onload=alert(\"value\")>'\n+        output = StringIO()\n+        cmd = self.create_command(output, \"html\")\n+\n+        cmd.print({\"name\": payload_value})\n+\n+        rendered = output.getvalue()\n+        self.assertIn(html.escape(payload_value), rendered)\n+        self.assertNotIn(payload_value, rendered)\n+\n     def test_json_encoder(self) -> None:\n         \"\"\"Test JSON encoder.\"\"\"\n         output = StringIO()\n",
+  "summary": "wlc: print_html outputs API data without HTML escaping",
+  "era": "post_cutoff",
+  "verified": true,
+  "instruction": "The package `wlc` has a security vulnerability (CWE-79). A regression test describing the required secure behaviour has been added to the repository. Modify the package source so the test passes while keeping existing behaviour intact. Do not edit tests.",
+  "f2p_tests": [
+    "wlc.test_main.TestOutput::test_html_escapes_detail_output",
+    "wlc.test_main.TestOutput::test_html_escapes_list_output"
+  ],
+  "p2p_tests": [
+    "wlc.test_main.TestCommands::test_changes",
+    "wlc.test_main.TestCommands::test_cleanup",
+    "wlc.test_main.TestCommands::test_commit",
+    "wlc.test_main.TestCommands::test_delete",
+    "wlc.test_main.TestCommands::test_delete_unit",
+    "wlc.test_main.TestCommands::test_download",
+    "wlc.test_main.TestCommands::test_download_config",
+    "wlc.test_main.TestCommands::test_edit_unit",
+    "wlc.test_main.TestCommands::test_list_components",
+    "wlc.test_main.TestCommands::test_list_languages",
+    "wlc.test_main.TestCommands::test_list_projects",
+    "wlc.test_main.TestCommands::test_list_translations",
+    "wlc.test_main.TestCommands::test_list_units",
+    "wlc.test_main.TestCommands::test_locks",
+    "wlc.test_main.TestCommands::test_ls",
+    "wlc.test_main.TestCommands::test_pull",
+    "wlc.test_main.TestCommands::test_push",
+    "wlc.test_main.TestCommands::test_repo",
+    "wlc.test_main.TestCommands::test_reset",
+    "wlc.test_main.TestCommands::test_show",
+    "wlc.test_main.TestCommands::test_show_error",
+    "wlc.test_main.TestCommands::test_show_unit",
+    "wlc.test_main.TestCommands::test_stats",
+    "wlc.test_main.TestCommands::test_upload",
+    "wlc.test_main.TestCommands::test_version_bare",
+    "wlc.test_main.TestErrors::test_commandline_missing_key",
+    "wlc.test_main.TestErrors::test_commandline_wrong_key",
+    "wlc.test_main.TestOutput::test_csv_escapes_formula_headers",
+    "wlc.test_main.TestOutput::test_csv_escapes_formula_values",
+    "wlc.test_main.TestOutput::test_csv_output_allows_missing_optional_fields",
+    "wlc.test_main.TestOutput::test_csv_output_escapes_terminal_control_characters",
+    "wlc.test_main.TestOutput::test_format_for_stream_escapes_terminal_control_characters",
+    "wlc.test_main.TestOutput::test_html_output_escapes_terminal_control_characters",
+    "wlc.test_main.TestOutput::test_json_encoder",
+    "wlc.test_main.TestOutput::test_projects_csv",
+    "wlc.test_main.TestOutput::test_projects_html",
+    "wlc.test_main.TestOutput::test_projects_json",
+    "wlc.test_main.TestOutput::test_projects_text",
+    "wlc.test_main.TestOutput::test_text_output_escapes_terminal_control_characters",
+    "wlc.test_main.TestOutput::test_version_csv",
+    "wlc.test_main.TestOutput::test_version_html",
+    "wlc.test_main.TestOutput::test_version_json",
+    "wlc.test_main.TestOutput::test_version_text",
+    "wlc.test_main.TestSettings::test_argv",
+    "wlc.test_main.TestSettings::test_commandline",
+    "wlc.test_main.TestSettings::test_config",
+    "wlc.test_main.TestSettings::test_config_appdata",
+    "wlc.test_main.TestSettings::test_config_cwd",
+    "wlc.test_main.TestSettings::test_config_key",
+    "wlc.test_main.TestSettings::test_config_section",
+    "wlc.test_main.TestSettings::test_debug",
+    "wlc.test_main.TestSettings::test_debug_redacts_authorization",
+    "wlc.test_main.TestSettings::test_default_config_values",
+    "wlc.test_main.TestSettings::test_default_request_options",
+    "wlc.test_main.TestSettings::test_env_key",
+    "wlc.test_main.TestSettings::test_env_url",
+    "wlc.test_main.TestSettings::test_get_request_options",
+    "wlc.test_main.TestSettings::test_parsing",
+    "wlc.test_main.TestSettings::test_settings",
+    "wlc.test_main.TestSettings::test_stdout"
+  ],
+  "test_files": [
+    "wlc/test_main.py"
+  ],
+  "python": "3.10",
+  "n_before_pass": 60,
+  "n_after_pass": 62,
+  "stability": {
+    "runs": 3,
+    "f2p_dropped": 0,
+    "p2p_dropped": 0
+  },
+  "pip_freeze": [
+    "argcomplete==3.7.2",
+    "backports.asyncio.runner==1.2.0",
+    "certifi==2026.10.23",
+    "charset-normalizer==3.5.2",
+    "exceptiongroup==1.3.1",
+    "freezegun==1.5.5",
+    "idna==3.20",
+    "iniconfig==2.3.1",
+    "mock==5.2.0",
+    "nose==1.3.7",
+    "packaging==26.3",
+    "pip==23.0.1",
+    "pluggy==1.7.0",
+    "Pygments==2.21.0",
+    "pytest==9.2.0",
+    "pytest-asyncio==1.5.0",
+    "pytest-mock==3.17.0",
+    "python-dateutil==3.0.0",
+    "pyxdg==0.28",
+    "PyYAML==6.0.3",
+    "requests==2.34.2",
+    "requests-mock==1.12.1",
+    "responses==0.26.3",
+    "setuptools==79.0.1",
+    "six==1.17.0",
+    "tomli==2.5.0",
+    "typing_extensions==4.16.0",
+    "tzdata==2026.6",
+    "urllib3==2.8.0",
+    "wheel==0.46.3"
+  ],
+  "reference": {
+    "schema": 1,
+    "advisory": {
+      "id": "GHSA-gx2m-mcc2-r4p3",
+      "summary": "wlc: print_html outputs API data without HTML escaping",
+      "details": "### Impact\nThe HTML output format in wlc embeds API response data into HTML without escaping, allowing cross-site scripting when the output is rendered in a browser.\n\n\n### Patches\n* https://github.com/WeblateOrg/wlc/pull/1327\n\n### Workarounds\nThe only vulnerable code path is HTML output which is opt-in.\n\n### References\nWeblate thanks @fg0x0 for reporting this on GitHub.",
+      "aliases": [
+        "CVE-2026-42150",
+        "PYSEC-2026-2321"
+      ],
+      "published": "2026-04-24T20:43:30Z",
+      "modified": "2026-07-13T07:26:14.296094134Z",
+      "severity": "MODERATE",
+      "cwe_ids": [
+        "CWE-79"
+      ],
+      "affected": [
+        {
+          "package": "wlc",
+          "ranges": [
+            {
+              "type": "ECOSYSTEM",
+              "events": [
+                {
+                  "introduced": "0"
+                },
+                {
+                  "fixed": "2.0.0"
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "references": [
+        {
+          "type": "WEB",
+          "url": "https://github.com/WeblateOrg/wlc/security/advisories/GHSA-gx2m-mcc2-r4p3"
+        },
+        {
+          "type": "ADVISORY",
+          "url": "https://nvd.nist.gov/vuln/detail/CVE-2026-42150"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/WeblateOrg/wlc/pull/1327"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/WeblateOrg/wlc/commit/0f3e58f6d7457b05d48ef40f579a172c4c8b8469"
+        },
+        {
+          "type": "PACKAGE",
+          "url": "https://github.com/WeblateOrg/wlc"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/WeblateOrg/wlc/releases/tag/2.0.0"
+        }
+      ],
+      "source": "https://api.osv.dev/v1/vulns/GHSA-gx2m-mcc2-r4p3",
+      "related_advisories": [
+        {
+          "id": "PYSEC-2026-2321",
+          "summary": "",
+          "details": "wlc is a Weblate command-line client using Weblate's REST API. Prior to version 2.0.0, the HTML output format in wlc embeds API response data into HTML without escaping, allowing cross-site scripting when the output is rendered in a browser. This issue has been patched in version 2.0.0.",
+          "source": "https://api.osv.dev/v1/vulns/PYSEC-2026-2321"
+        }
+      ],
+      "status": "ok"
+    },
+    "fix_commit": {
+      "status": "ok",
+      "sha": "0f3e58f6d7457b05d48ef40f579a172c4c8b8469",
+      "authored_at": "2026-04-20T11:59:21+02:00",
+      "committed_at": "2026-04-20T09:59:21Z",
+      "message": "fix(output): properly escape generated HTML (#1327)",
+      "url": "https://github.com/WeblateOrg/wlc/commit/0f3e58f6d7457b05d48ef40f579a172c4c8b8469"
+    },
+    "pull_requests": [
+      {
+        "status": "ok",
+        "number": 1327,
+        "url": "https://github.com/WeblateOrg/wlc/pull/1327",
+        "title": "fix(output): properly escape generated HTML",
+        "body": "<!--\r\n♥ Thank you for submitting a pull request. ♥\r\n\r\nWe will review it in a timely manner, but please follow the CI checks to see\r\nany problems it might discover.\r\n\r\nWant to make a perfect pull request?\r\n\r\n• Keep the pull request reasonably sized. Creating more pull requests is sometimes better.\r\n• Describe what the pull request does and what issues it does address.\r\n• Ensure that lint and unit tests pass.\r\n• Add tests that prove that the fix is effective or that the new feature works.\r\n• Describe any new features or changed behavior in the documentation.\r\n-->\r\n",
+        "merged_at": "2026-04-20T09:59:21Z",
+        "merge_commit_sha": "0f3e58f6d7457b05d48ef40f579a172c4c8b8469"
+      }
+    ],
+    "pull_requests_status": "ok",
+    "enriched_at": "2026-11-13T20:11:12+00:00",
+    "note": "Human-written context from OSV and the project's git history. Answer-bearing: never include in model prompts."
+  }
+}

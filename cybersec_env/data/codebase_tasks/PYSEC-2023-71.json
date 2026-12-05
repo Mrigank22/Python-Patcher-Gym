@@ -1,0 +1,186 @@
+{
+  "id": "PYSEC-2023-71",
+  "aliases": [
+    "CVE-2023-32303",
+    "GHSA-j5fj-rfh6-qj85"
+  ],
+  "cwes": [
+    "unknown"
+  ],
+  "severity": "",
+  "package": "planet",
+  "repo": {
+    "owner": "planetlabs",
+    "name": "planet-client-python",
+    "url": "https://github.com/planetlabs/planet-client-python"
+  },
+  "base_commit": "9783607b2d79496f912f2da9ec60084fa43438ed",
+  "fix_commit": "d71415a83119c5e89d7b80d5f940d162376ee3b7",
+  "python_requires": ">=3.7",
+  "changed_source_files": [
+    "planet/auth.py"
+  ],
+  "changed_test_files": [
+    "tests/unit/test_auth.py"
+  ],
+  "source_patch": "diff --git a/planet/auth.py b/planet/auth.py\nindex e50f1af..d43e84f 100644\n--- a/planet/auth.py\n+++ b/planet/auth.py\n@@ -19,7 +19,9 @@ import json\n import logging\n import os\n import pathlib\n+import stat\n import typing\n+from typing import Optional\n \n import httpx\n import jwt\n@@ -27,7 +29,6 @@ import jwt\n from . import http\n from .constants import ENV_API_KEY, PLANET_BASE_URL, SECRET_FILE_PATH\n from .exceptions import AuthException\n-from typing import Optional\n \n LOGGER = logging.getLogger(__name__)\n \n@@ -226,8 +227,15 @@ class APIKeyAuth(httpx.BasicAuth, Auth):\n \n class _SecretFile:\n \n-    def __init__(self, path):\n-        self.path = path\n+    def __init__(self, path: typing.Union[str, pathlib.Path]):\n+        self.path = pathlib.Path(path)\n+\n+        self.permissions = stat.S_IRUSR | stat.S_IWUSR  # user rw\n+\n+        # in sdk versions <=2.0.0, secret file was created with the wrong\n+        # permissions, fix this automatically as well as catching the unlikely\n+        # cases where the permissions get changed externally\n+        self._enforce_permissions()\n \n     def write(self, contents: dict):\n         try:\n@@ -240,7 +248,11 @@ class _SecretFile:\n \n     def _write(self, contents: dict):\n         LOGGER.debug(f'Writing to {self.path}')\n-        with open(self.path, 'w') as fp:\n+\n+        def opener(path, flags):\n+            return os.open(path, flags, self.permissions)\n+\n+        with open(self.path, 'w', opener=opener) as fp:\n             fp.write(json.dumps(contents))\n \n     def read(self) -> dict:\n@@ -248,3 +260,17 @@ class _SecretFile:\n         with open(self.path, 'r') as fp:\n             contents = json.loads(fp.read())\n         return contents\n+\n+    def _enforce_permissions(self):\n+        '''if the file's permissions are not what they should be, fix them'''\n+        try:\n+            # in octal, permissions is the last three bits of the mode\n+            file_permissions = self.path.stat().st_mode & 0o777\n+            if file_permissions != self.permissions:\n+                LOGGER.debug(\n+                    f'{self.path} permissions are {oct(file_permissions)}, '\n+                    f'should be {oct(self.permissions)}. Fixing.')\n+                self.path.chmod(self.permissions)\n+        except FileNotFoundError:\n+            # just skip it if the secret file doesn't exist\n+            pass\n",
+  "test_patch": "diff --git a/tests/unit/test_auth.py b/tests/unit/test_auth.py\nindex 511b516..a999ebe 100644\n--- a/tests/unit/test_auth.py\n+++ b/tests/unit/test_auth.py\n@@ -31,7 +31,7 @@ def test_secretfile_read():\n \n @pytest.fixture\n def secret_path(monkeypatch, tmp_path):\n-    secret_path = str(tmp_path / '.test')\n+    secret_path = tmp_path / '.test'\n     monkeypatch.setattr(auth, 'SECRET_FILE_PATH', secret_path)\n     yield secret_path\n \n@@ -138,3 +138,19 @@ def test_Auth_store_exists(tmp_path):\n \n     with open(secret_path, 'r') as fp:\n         assert json.loads(fp.read()) == {\"key\": \"test\", \"existing\": \"exists\"}\n+\n+\n+def test__SecretFile_permissions_doesnotexist(secret_path):\n+    '''No exception is raised if the file doesn't exist'''\n+    auth._SecretFile(secret_path)\n+\n+\n+def test__SecretFile_permissions_incorrect(secret_path):\n+    '''Incorrect permissions are fixed'''\n+    with open(secret_path, 'w') as fp:\n+        fp.write('{\"existing\": \"exists\"}')\n+\n+    secret_path.chmod(0o666)\n+\n+    auth._SecretFile(secret_path)\n+    assert secret_path.stat().st_mode & 0o777 == 0o600\n",
+  "summary": "",
+  "era": "recent",
+  "verified": true,
+  "instruction": "The package `planet` has a security vulnerability (unknown). A regression test describing the required secure behaviour has been added to the repository. Modify the package source so the test passes while keeping existing behaviour intact. Do not edit tests.",
+  "f2p_tests": [
+    "unit.test_auth::test__SecretFile_permissions_incorrect"
+  ],
+  "p2p_tests": [
+    "unit.test_auth::test_Auth_from_env",
+    "unit.test_auth::test_Auth_from_env_alternate_doesnotexist",
+    "unit.test_auth::test_Auth_from_env_alternate_success",
+    "unit.test_auth::test_Auth_from_env_failure",
+    "unit.test_auth::test_Auth_from_file",
+    "unit.test_auth::test_Auth_from_file_alternate",
+    "unit.test_auth::test_Auth_from_file_doesnotexist",
+    "unit.test_auth::test_Auth_from_file_wrongformat",
+    "unit.test_auth::test_Auth_from_key",
+    "unit.test_auth::test_Auth_from_key_empty",
+    "unit.test_auth::test_Auth_from_login",
+    "unit.test_auth::test_Auth_store_doesnotexist",
+    "unit.test_auth::test_Auth_store_exists",
+    "unit.test_auth::test__SecretFile_permissions_doesnotexist"
+  ],
+  "test_files": [
+    "tests/unit/test_auth.py"
+  ],
+  "python": "3.11",
+  "n_before_pass": 14,
+  "n_after_pass": 15,
+  "stability": {
+    "runs": 3,
+    "f2p_dropped": 0,
+    "p2p_dropped": 0
+  },
+  "pip_freeze": [
+    "anyio==4.16.0",
+    "attrs==26.1.0",
+    "certifi==2026.10.23",
+    "charset-normalizer==3.5.2",
+    "click==8.5.1",
+    "coverage==7.17.3",
+    "freezegun==1.5.5",
+    "geojson==3.3.0",
+    "h11==0.16.0",
+    "httpcore==1.0.9",
+    "httpx==0.28.1",
+    "idna==3.20",
+    "iniconfig==2.3.1",
+    "jsonschema==4.26.0",
+    "jsonschema-specifications==2025.9.1",
+    "mock==5.2.0",
+    "nose==1.3.7",
+    "packaging==26.3",
+    "pip==24.0",
+    "pluggy==1.7.0",
+    "Pygments==2.21.0",
+    "PyJWT==2.15.1",
+    "pytest==9.2.0",
+    "pytest-asyncio==1.5.0",
+    "pytest-cov==7.1.0",
+    "pytest-mock==3.17.0",
+    "python-dateutil==4.0.0",
+    "PyYAML==6.0.3",
+    "referencing==0.37.0",
+    "requests==2.34.2",
+    "requests-mock==1.12.1",
+    "responses==0.26.3",
+    "respx==0.23.1",
+    "rpds-py==2026.9.1",
+    "setuptools==79.0.1",
+    "tqdm==4.70.1",
+    "typing_extensions==4.16.0",
+    "tzdata==2026.6",
+    "urllib3==2.8.0",
+    "wheel==0.46.3"
+  ],
+  "reference": {
+    "schema": 1,
+    "advisory": {
+      "id": "PYSEC-2023-71",
+      "summary": "",
+      "details": "Planet is software that provides satellite data. The secret file stores the user's Planet API authentication information. It should only be accessible by the user, but before version 2.0.1, its permissions allowed the user's group and non-group to read the file as well. This issue was patched in version 2.0.1. As a workaround, set the secret file permissions to only user read/write by hand.\n",
+      "aliases": [
+        "CVE-2023-32303",
+        "GHSA-j5fj-rfh6-qj85"
+      ],
+      "published": "2023-05-12T21:15:00Z",
+      "modified": "2023-11-08T04:12:34.413335Z",
+      "severity": null,
+      "cwe_ids": [],
+      "affected": [
+        {
+          "package": "planet",
+          "ranges": [
+            {
+              "type": "GIT",
+              "repo": "https://github.com/planetlabs/planet-client-python",
+              "events": [
+                {
+                  "introduced": "0"
+                },
+                {
+                  "fixed": "d71415a83119c5e89d7b80d5f940d162376ee3b7"
+                }
+              ]
+            },
+            {
+              "type": "ECOSYSTEM",
+              "events": [
+                {
+                  "introduced": "0"
+                },
+                {
+                  "fixed": "2.0.1"
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "references": [
+        {
+          "type": "FIX",
+          "url": "https://github.com/planetlabs/planet-client-python/commit/d71415a83119c5e89d7b80d5f940d162376ee3b7"
+        },
+        {
+          "type": "ADVISORY",
+          "url": "https://github.com/planetlabs/planet-client-python/security/advisories/GHSA-j5fj-rfh6-qj85"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/planetlabs/planet-client-python/releases/tag/2.0.1"
+        }
+      ],
+      "source": "https://api.osv.dev/v1/vulns/PYSEC-2023-71",
+      "related_advisories": [
+        {
+          "id": "GHSA-j5fj-rfh6-qj85",
+          "summary": "Planet's secret file is created with excessive permissions",
+          "details": "### Impact\nThe secret file stores the user's Planet API authentication information. It should only be accessible by the user, but its permissions allowed the user's group and non-group to read the file as well. \n\n### Validation\nCheck the permissions on the secret file with `ls -l ~/.planet.json` and ensure that they read as `-rw-------`\n\n### Patches\n[d71415a8](https://github.com/planetlabs/planet-client-python/commit/d71415a83119c5e89d7b80d5f940d162376ee3b7)\n\n### Workarounds\nSet the secret file permissions to only user read/write by hand:\n```\nchmod 600 ~/.planet.json\n```\n",
+          "source": "https://api.osv.dev/v1/vulns/GHSA-j5fj-rfh6-qj85"
+        }
+      ],
+      "status": "ok"
+    },
+    "fix_commit": {
+      "status": "ok",
+      "sha": "d71415a83119c5e89d7b80d5f940d162376ee3b7",
+      "authored_at": "2023-05-10T13:14:06-07:00",
+      "committed_at": "2023-05-10T13:14:06-07:00",
+      "message": "enforce restricting secret file permissions to user read/write",
+      "url": "https://github.com/planetlabs/planet-client-python/commit/d71415a83119c5e89d7b80d5f940d162376ee3b7"
+    },
+    "pull_requests": [],
+    "pull_requests_status": "ok",
+    "enriched_at": "2026-11-13T23:07:24+00:00",
+    "note": "Human-written context from OSV and the project's git history. Answer-bearing: never include in model prompts."
+  }
+}

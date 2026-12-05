@@ -1,0 +1,196 @@
+{
+  "id": "PYSEC-2026-3863",
+  "aliases": [
+    "CVE-2026-76098",
+    "GHSA-6m44-fpc8-c3rq"
+  ],
+  "cwes": [
+    "unknown"
+  ],
+  "severity": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:N/I:N/A:H",
+  "package": "mistune",
+  "repo": {
+    "owner": "lepture",
+    "name": "mistune",
+    "url": "https://github.com/lepture/mistune"
+  },
+  "base_commit": "9946c9207d74a55eed872483ab3c9cdc698b89cc",
+  "fix_commit": "0938fb781d0aded99de801b340ec1f8debeae5b2",
+  "python_requires": ">=3.8",
+  "changed_source_files": [
+    "src/mistune/inline_parser.py"
+  ],
+  "changed_test_files": [
+    "tests/test_misc.py",
+    "tests/test_security_inline.py"
+  ],
+  "source_patch": "diff --git a/src/mistune/inline_parser.py b/src/mistune/inline_parser.py\nindex 8ccddbc..a58a994 100644\n--- a/src/mistune/inline_parser.py\n+++ b/src/mistune/inline_parser.py\n@@ -27,6 +27,7 @@ from .util import escape_url, unikey\n \n _REGEX_META_CHARS = set(r\"()[]{}?*+|.^$\")\n _CHARREF_PREFIX = re.compile(r\"(#[0-9]{1,7};|#[xX][0-9a-fA-F]+;|[^\\t\\n\\f <&#;]{1,32};)\")\n+DEFAULT_MAX_EMPHASIS_DEPTH = 20\n \n AUTO_EMAIL = (\n     r\"\"\"<[a-zA-Z0-9.!#$%&'*+\\/=?^_`{|}~-]+@[a-zA-Z0-9]\"\"\"\n@@ -84,10 +85,11 @@ class InlineParser(Parser[InlineState]):\n         \"linebreak\",\n     )\n \n-    def __init__(self, hard_wrap: bool = False) -> None:\n+    def __init__(self, hard_wrap: bool = False, max_emphasis_depth: int = DEFAULT_MAX_EMPHASIS_DEPTH) -> None:\n         super(InlineParser, self).__init__()\n \n         self.hard_wrap = hard_wrap\n+        self.max_emphasis_depth = max_emphasis_depth\n         self._fast_trigger_chars: Optional[Set[str]] = None\n         self._fast_trigger_re: Optional[re.Pattern[str]] = None\n         self._fast_trigger_re_chars: Optional[Tuple[str, ...]] = None\n@@ -380,7 +382,11 @@ class InlineParser(Parser[InlineState]):\n             self.process_text(state.src, state)\n         elif pos < len(state.src):\n             self.process_text(state.src[pos:], state)\n-        state.tokens = _finalize_emphasis_tokens(state.tokens, \"emphasis\" in self.rules)\n+        state.tokens = _finalize_emphasis_tokens(\n+            state.tokens,\n+            \"emphasis\" in self.rules,\n+            self.max_emphasis_depth,\n+        )\n         return state.tokens\n \n     def _find_fast_text_end(self, src: str, pos: int) -> Optional[int]:\n@@ -542,7 +548,11 @@ class _Delimiter:\n     orig_length: int = 0\n \n \n-def _finalize_emphasis_tokens(tokens: List[Dict[str, Any]], enabled: bool) -> List[Dict[str, Any]]:\n+def _finalize_emphasis_tokens(\n+    tokens: List[Dict[str, Any]],\n+    enabled: bool,\n+    max_depth: int = DEFAULT_MAX_EMPHASIS_DEPTH,\n+) -> List[Dict[str, Any]]:\n     if not enabled:\n         return _clean_emphasis_tokens(tokens)\n     if not _contains_emphasis_marker(tokens):\n@@ -559,7 +569,7 @@ def _finalize_emphasis_tokens(tokens: List[Dict[str, Any]], enabled: bool) -> Li\n             parts.append(_clean_emphasis_token(token))\n         source_pos += _emphasis_source_length(token)\n \n-    _process_emphasis_delimiters(parts, delimiters)\n+    _process_emphasis_delimiters(parts, delimiters, max_depth)\n     return _merge_text_tokens(parts)\n \n \n@@ -639,7 +649,11 @@ def _next_delimiter_run(text: str, pos: int) -> int:\n     return pos\n \n \n-def _process_emphasis_delimiters(parts: List[Dict[str, Any]], delimiters: List[_Delimiter]) -> None:\n+def _process_emphasis_delimiters(\n+    parts: List[Dict[str, Any]],\n+    delimiters: List[_Delimiter],\n+    max_depth: int,\n+) -> None:\n     closer_pos = 0\n     openers_bottom: Dict[Tuple[str, int, bool], int] = {}\n     while closer_pos < len(delimiters):\n@@ -688,9 +702,12 @@ def _process_emphasis_delimiters(parts: List[Dict[str, Any]], delimiters: List[_\n             closer_pos += 1\n             continue\n \n+        children = parts[opener.index + 1 : closer.index]\n+        if max_depth > 0 and _emphasis_depth(children) >= max_depth:\n+            closer_pos += 1\n+            continue\n         opener_text[\"raw\"] = opener_text[\"raw\"][:-use_length]\n         closer_text[\"raw\"] = closer_text[\"raw\"][use_length:]\n-        children = parts[opener.index + 1 : closer.index]\n         if use_length == 2:\n             node = {\"type\": \"strong\", \"children\": children}\n         else:\n@@ -721,6 +738,21 @@ def _process_emphasis_delimiters(parts: List[Dict[str, Any]], delimiters: List[_\n             closer_pos += 1\n \n \n+def _emphasis_depth(tokens: List[Dict[str, Any]]) -> int:\n+    max_depth = 0\n+    stack = [(token, 0) for token in tokens]\n+    while stack:\n+        token, depth = stack.pop()\n+        token_type = token[\"type\"]\n+        if token_type in (\"emphasis\", \"strong\"):\n+            depth += 1\n+            if depth > max_depth:\n+                max_depth = depth\n+        for child in token.get(\"children\", ()):\n+            stack.append((child, depth))\n+    return max_depth\n+\n+\n def _has_strong_enabled(parts: List[Dict[str, Any]], opener: _Delimiter, closer: _Delimiter) -> bool:\n     return len(_text_raw(parts[opener.index])) >= 2 and len(_text_raw(parts[closer.index])) >= 2\n \n",
+  "test_patch": "diff --git a/tests/test_misc.py b/tests/test_misc.py\nindex 6d337fd..eab869c 100644\n--- a/tests/test_misc.py\n+++ b/tests/test_misc.py\n@@ -289,6 +289,12 @@ class TestMiscCases(TestCase):\n         md = mistune.Markdown(block=mistune.BlockParser(max_nested_level=7))\n         self.assertEqual(md.block.max_nested_level, 7)\n \n+    def test_max_emphasis_depth_setting(self):\n+        self.assertEqual(mistune.InlineParser().max_emphasis_depth, 20)\n+        self.assertEqual(mistune.create_markdown().inline.max_emphasis_depth, 20)\n+        md = mistune.Markdown(inline=mistune.InlineParser(max_emphasis_depth=7))\n+        self.assertEqual(md.inline.max_emphasis_depth, 7)\n+\n     def test_deeply_nested_block_quote_and_list(self):\n         # Block quotes and lists each capped their own nesting at the limit but\n         # not each other's, so alternating them recursed without bound. This\ndiff --git a/tests/test_security_inline.py b/tests/test_security_inline.py\nindex 837b0e8..fd3a6f9 100644\n--- a/tests/test_security_inline.py\n+++ b/tests/test_security_inline.py\n@@ -59,3 +59,16 @@ class TestInlineParserSecurity(TestCase):\n \n         self.assertLess(elapsed, DEADLINE)\n         self.assertIn(\"[\", html)\n+\n+    def test_deep_emphasis_input_does_not_recurse_forever(self):\n+        marks = \"*\" * 1000\n+        text = marks + \"a\" + marks\n+\n+        start = time.monotonic()\n+        html = create_markdown()(text)\n+        ast = create_markdown(renderer=\"ast\")(text)\n+        elapsed = time.monotonic() - start\n+\n+        self.assertLess(elapsed, DEADLINE)\n+        self.assertLessEqual(html.count(\"<strong>\") + html.count(\"<em>\"), 20)\n+        self.assertTrue(ast)\n",
+  "summary": "Mistune: Denial of Service — RecursionError via Excessive Emphasis Markers in Markdown",
+  "era": "post_cutoff",
+  "verified": true,
+  "instruction": "The package `mistune` has a security vulnerability (unknown). A regression test describing the required secure behaviour has been added to the repository. Modify the package source so the test passes while keeping existing behaviour intact. Do not edit tests.",
+  "f2p_tests": [
+    "tests.test_misc.TestMiscCases::test_max_emphasis_depth_setting",
+    "tests.test_security_inline.TestInlineParserSecurity::test_deep_emphasis_input_does_not_recurse_forever"
+  ],
+  "p2p_tests": [
+    "tests.test_misc.TestMiscCases::test_allow_data_protocols",
+    "tests.test_misc.TestMiscCases::test_allow_harmful_protocols",
+    "tests.test_misc.TestMiscCases::test_ast_output",
+    "tests.test_misc.TestMiscCases::test_ast_url",
+    "tests.test_misc.TestMiscCases::test_before_parse_hooks",
+    "tests.test_misc.TestMiscCases::test_block_plain_paragraph_fast_path_interrupts",
+    "tests.test_misc.TestMiscCases::test_block_quote_line_based_boundaries",
+    "tests.test_misc.TestMiscCases::test_cli_output_file_uses_utf8",
+    "tests.test_misc.TestMiscCases::test_control_char_scheme_not_executable",
+    "tests.test_misc.TestMiscCases::test_deeply_nested_block_quote_and_list",
+    "tests.test_misc.TestMiscCases::test_def_list_plugin_redos_candidate",
+    "tests.test_misc.TestMiscCases::test_emphasis_default",
+    "tests.test_misc.TestMiscCases::test_emsp",
+    "tests.test_misc.TestMiscCases::test_escape_html",
+    "tests.test_misc.TestMiscCases::test_hard_wrap",
+    "tests.test_misc.TestMiscCases::test_harmful_links",
+    "tests.test_misc.TestMiscCases::test_harmful_links_variants",
+    "tests.test_misc.TestMiscCases::test_html_tag_text_following_list",
+    "tests.test_misc.TestMiscCases::test_image_alt_no_double_encoding",
+    "tests.test_misc.TestMiscCases::test_inline_plugin_refreshes_fast_trigger_cache",
+    "tests.test_misc.TestMiscCases::test_inline_plugin_with_untracked_trigger_uses_regex_scanner",
+    "tests.test_misc.TestMiscCases::test_link_bracket_cache_cases",
+    "tests.test_misc.TestMiscCases::test_list_tab_continuation_columns",
+    "tests.test_misc.TestMiscCases::test_markdown_func",
+    "tests.test_misc.TestMiscCases::test_max_nested_level_setting",
+    "tests.test_misc.TestMiscCases::test_none",
+    "tests.test_misc.TestMiscCases::test_project_script_entrypoint",
+    "tests.test_misc.TestMiscCases::test_ref_link",
+    "tests.test_misc.TestMiscCases::test_speedup_plugin_is_compat_noop",
+    "tests.test_misc.TestMiscCases::test_table_plugin_redos_candidates",
+    "tests.test_misc.TestMiscCases::test_unicode_whitespace",
+    "tests.test_misc.TestMiscCases::test_use_plugin",
+    "tests.test_security_inline.TestInlineParserSecurity::test_failed_outer_bracket_preserves_nested_link",
+    "tests.test_security_inline.TestInlineParserSecurity::test_failed_reference_after_nested_brackets_returns_quickly",
+    "tests.test_security_inline.TestInlineParserSecurity::test_failed_reference_does_not_hide_following_inline_link",
+    "tests.test_security_inline.TestInlineParserSecurity::test_link_title_redos_payload_returns_quickly",
+    "tests.test_security_inline.TestInlineParserSecurity::test_nested_bracket_link_input_does_not_recurse_forever",
+    "tests.test_security_inline.TestInlineParserSecurity::test_unmatched_bracket_input_returns_quickly"
+  ],
+  "test_files": [
+    "tests/test_misc.py",
+    "tests/test_security_inline.py"
+  ],
+  "python": "3.8",
+  "n_before_pass": 38,
+  "n_after_pass": 40,
+  "stability": {
+    "runs": 3,
+    "f2p_dropped": 0,
+    "p2p_dropped": 0
+  },
+  "pip_freeze": [
+    "certifi==2026.10.23",
+    "charset-normalizer==3.5.2",
+    "exceptiongroup==1.3.1",
+    "freezegun==1.5.5",
+    "idna==3.15",
+    "iniconfig==2.1.0",
+    "mock==5.2.0",
+    "nose==1.3.7",
+    "packaging==26.2",
+    "pip==23.0.1",
+    "pluggy==1.5.0",
+    "pytest==8.3.5",
+    "pytest-asyncio==0.24.0",
+    "pytest-mock==3.14.1",
+    "python-dateutil==3.0.0",
+    "PyYAML==6.0.3",
+    "requests==2.32.4",
+    "requests-mock==1.12.1",
+    "responses==0.26.3",
+    "setuptools==57.5.0",
+    "six==1.17.0",
+    "tomli==2.5.0",
+    "typing_extensions==4.13.2",
+    "tzdata==2026.6",
+    "urllib3==2.2.3",
+    "wheel==0.44.0"
+  ],
+  "reference": {
+    "schema": 1,
+    "advisory": {
+      "id": "PYSEC-2026-3863",
+      "summary": "Mistune: Denial of Service — RecursionError via Excessive Emphasis Markers in Markdown",
+      "details": "## Summary\nMistune v3.3.2 is vulnerable to a Denial of Service (DoS) attack via uncontrolled recursion in the HTML rendering of deeply-nested emphasis tokens. By submitting Markdown containing approximately 1,000 consecutive asterisk characters, an attacker causes the Python process to crash with RecursionError.\n\n## Details\nThe InlineParser's _process_emphasis_delimiters() creates deeply nested <strong> tokens from consecutive emphasis markers (every 2 asterisks add one nesting level). With 1,000 consecutive asterisks, approximately 500 levels of nesting are produced. The HTMLRenderer.render_token() method (src/mistune/renderers/html.py:40-57) renders these tokens recursively: when a token has children, line 48 calls self.render_tokens(token['children'], state), entering child rendering. Each nesting level produces ~2 stack frames, so 500 levels ≈ 1,000 frames, exceeding Python's default recursion limit (sys.getrecursionlimit() = 1000). The emphasis() and strong() methods (lines 80-84) wrap recursively rendered child content in <em> and <strong> tags, perpetuating the recursion. This vulnerability affects all mistune APIs including markdown() and html().\n\nCore vulnerable code path:\n\n```python\n# src/mistune/renderers/html.py:40-57\ndef render_token(self, token: Dict[str, Any], state: BlockState) -> str:\n    func = self._get_method(token[\"type\"])\n    attrs = token.get(\"attrs\")\n    if \"raw\" in token:\n        text = token[\"raw\"]\n    elif \"children\" in token:\n        text = self.render_tokens(token[\"children\"], state)\n    else:\n        if attrs:\n            return func(**attrs)\n        else:\n            return func()\n    if attrs:\n        return func(text, **attrs)\n    else:\n        return func(text)\n```\n\nThe recursive call to render_tokens() on line 48 processes nested child tokens. With 500 levels of nested emphasis/strong tokens, this recursion exceeds Python's default recursion limit of 1000, causing a RecursionError.\n\n```python\n# src/mistune/renderers/html.py:80-84\ndef emphasis(self, text: str) -> str:\n    return \"<em>\" + text + \"</em>\"\n\ndef strong(self, text: str) -> str:\n    return \"<strong>\" + text + \"</strong>\"\n```\n\nThe emphasis() and strong() methods wrap their text content (which is itself the recursively-rendered output of nested child tokens) in HTML tags, creating the chain of recursion: each call to strong() includes rendered children that themselves call strong(), etc.\n\n## POC\n\n``` wiki\nfrom mistune import html\n\npayload = '*' * 1000\ntry:\n    result = html(payload)\n    print('No crash - recursion handled')\nexcept RecursionError as e:\n    print(f'[VULN] RecursionError: {e} - Process would crash!')\nexcept Exception as e:\n    print(f'Error: {type(e).__name__}: {e}')\n```\n\n<img width=\"1139\" height=\"664\" alt=\"1\" src=\"https://github.com/user-attachments/assets/d2095b9f-0a6a-4bef-8013-cbc6946cf8f1\" />\n\n\n\n## Impact\nCVSS 3.1: 7.5 (High) — AV:N/AC:L/PR:N/UI:N/S:U/C:N/I:N/A:H. An attacker can crash any server process using mistune with approximately 2KB of Markdown input. In web applications, this can be triggered through user-generated content such as forum posts or comments, causing denial of service for all concurrent users sharing the same Python process. Both mistune.markdown() and mistune.html() are affected.\n\n## Remediation\n1. Add a maximum nesting depth limit in the emphasis parsing stage, similar to BlockParser's max_nested_level mechanism (currently at DEFAULT_MAX_NESTED_LEVEL = 20). When the limit is exceeded, treat excess emphasis markers as literal text. 2. Alternatively, refactor HTMLRenderer to use an explicit stack-based iterative approach instead of recursive calls for rendering nested tokens. 3. As a defense-in-depth measure, document the recursion risk and recommend that applications deploying mistune set a higher recursion limit or implement request-level timeouts.",
+      "aliases": [
+        "CVE-2026-76098",
+        "GHSA-6m44-fpc8-c3rq"
+      ],
+      "published": "2026-09-10T09:44:59.543987Z",
+      "modified": "2026-09-10T12:15:09.113441250Z",
+      "severity": null,
+      "cwe_ids": [],
+      "affected": [
+        {
+          "package": "mistune",
+          "ranges": [
+            {
+              "type": "ECOSYSTEM",
+              "events": [
+                {
+                  "introduced": "3.3.0"
+                },
+                {
+                  "fixed": "3.3.3"
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "references": [
+        {
+          "type": "WEB",
+          "url": "https://github.com/lepture/mistune/security/advisories/GHSA-6m44-fpc8-c3rq"
+        },
+        {
+          "type": "ADVISORY",
+          "url": "https://nvd.nist.gov/vuln/detail/CVE-2026-76098"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/lepture/mistune/commit/0938fb781d0aded99de801b340ec1f8debeae5b2"
+        },
+        {
+          "type": "PACKAGE",
+          "url": "https://github.com/lepture/mistune"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/lepture/mistune/releases/tag/v3.3.3"
+        },
+        {
+          "type": "PACKAGE",
+          "url": "https://pypi.org/project/mistune"
+        },
+        {
+          "type": "ADVISORY",
+          "url": "https://github.com/advisories/GHSA-6m44-fpc8-c3rq"
+        }
+      ],
+      "source": "https://api.osv.dev/v1/vulns/PYSEC-2026-3863",
+      "related_advisories": [],
+      "status": "ok"
+    },
+    "fix_commit": {
+      "status": "ok",
+      "sha": "0938fb781d0aded99de801b340ec1f8debeae5b2",
+      "authored_at": "2026-07-09T14:22:26+09:00",
+      "committed_at": "2026-07-09T14:22:26+09:00",
+      "message": "fix: add max_emphasis_depth",
+      "url": "https://github.com/lepture/mistune/commit/0938fb781d0aded99de801b340ec1f8debeae5b2"
+    },
+    "pull_requests": [],
+    "pull_requests_status": "ok",
+    "enriched_at": "2026-11-14T13:43:25+00:00",
+    "note": "Human-written context from OSV and the project's git history. Answer-bearing: never include in model prompts."
+  }
+}

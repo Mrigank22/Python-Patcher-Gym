@@ -1,0 +1,241 @@
+{
+  "id": "PYSEC-2025-267",
+  "aliases": [
+    "CVE-2025-67726",
+    "GHSA-jhmp-mqwm-3gq8"
+  ],
+  "cwes": [
+    "unknown"
+  ],
+  "severity": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:N/I:N/A:H",
+  "package": "tornado",
+  "repo": {
+    "owner": "tornadoweb",
+    "name": "tornado",
+    "url": "https://github.com/tornadoweb/tornado"
+  },
+  "base_commit": "ed47b431a5ec38aa61f504148afae2cb8f981332",
+  "fix_commit": "771472cfdaeebc0d89a9cc46e249f8891a6b29cd",
+  "python_requires": ">= 3.9",
+  "changed_source_files": [
+    "tornado/httputil.py"
+  ],
+  "changed_test_files": [
+    "tornado/test/httputil_test.py"
+  ],
+  "source_patch": "diff --git a/tornado/httputil.py b/tornado/httputil.py\nindex 1c48db4..7fa3097 100644\n--- a/tornado/httputil.py\n+++ b/tornado/httputil.py\n@@ -1094,19 +1094,34 @@ def parse_response_start_line(line: str) -> ResponseStartLine:\n # It has also been modified to support valueless parameters as seen in\n # websocket extension negotiations, and to support non-ascii values in\n # RFC 2231/5987 format.\n+#\n+# _parseparam has been further modified with the logic from\n+# https://github.com/python/cpython/pull/136072/files\n+# to avoid quadratic behavior when parsing semicolons in quoted strings.\n+#\n+# TODO: See if we can switch to email.message.Message for this functionality.\n+# This is the suggested replacement for the cgi.py module now that cgi has\n+# been removed from recent versions of Python.  We need to verify that\n+# the email module is consistent with our existing behavior (and all relevant\n+# RFCs for multipart/form-data) before making this change.\n \n \n def _parseparam(s: str) -> Generator[str, None, None]:\n-    while s[:1] == \";\":\n-        s = s[1:]\n-        end = s.find(\";\")\n-        while end > 0 and (s.count('\"', 0, end) - s.count('\\\\\"', 0, end)) % 2:\n-            end = s.find(\";\", end + 1)\n+    start = 0\n+    while s.find(\";\", start) == start:\n+        start += 1\n+        end = s.find(\";\", start)\n+        ind, diff = start, 0\n+        while end > 0:\n+            diff += s.count('\"', ind, end) - s.count('\\\\\"', ind, end)\n+            if diff % 2 == 0:\n+                break\n+            end, ind = ind, s.find(\";\", end + 1)\n         if end < 0:\n             end = len(s)\n-        f = s[:end]\n+        f = s[start:end]\n         yield f.strip()\n-        s = s[end:]\n+        start = end\n \n \n def _parse_header(line: str) -> Tuple[str, Dict[str, str]]:\n",
+  "test_patch": "diff --git a/tornado/test/httputil_test.py b/tornado/test/httputil_test.py\nindex dbe072f..70ccbe1 100644\n--- a/tornado/test/httputil_test.py\n+++ b/tornado/test/httputil_test.py\n@@ -279,6 +279,29 @@ Foo\n         self.assertEqual(file[\"filename\"], \"ab.txt\")\n         self.assertEqual(file[\"body\"], b\"Foo\")\n \n+    def test_disposition_param_linear_performance(self):\n+        # This is a regression test for performance of parsing parameters\n+        # to the content-disposition header, specifically for semicolons within\n+        # quoted strings.\n+        def f(n):\n+            start = time.time()\n+            message = (\n+                b\"--1234\\r\\nContent-Disposition: form-data; \"\n+                + b'x=\"'\n+                + b\";\" * n\n+                + b'\"; '\n+                + b'name=\"files\"; filename=\"a.txt\"\\r\\n\\r\\nFoo\\r\\n--1234--\\r\\n'\n+            )\n+            args: dict[str, list[bytes]] = {}\n+            files: dict[str, list[HTTPFile]] = {}\n+            parse_multipart_form_data(b\"1234\", message, args, files)\n+            return time.time() - start\n+\n+        d1 = f(1_000)\n+        d2 = f(10_000)\n+        if d2 / d1 > 20:\n+            self.fail(f\"Disposition param parsing is not linear: {d1=} vs {d2=}\")\n+\n \n class HTTPHeadersTest(unittest.TestCase):\n     def test_multi_line(self):\n",
+  "summary": "",
+  "era": "post_cutoff",
+  "verified": true,
+  "instruction": "The package `tornado` has a security vulnerability (unknown). A regression test describing the required secure behaviour has been added to the repository. Modify the package source so the test passes while keeping existing behaviour intact. Do not edit tests.",
+  "f2p_tests": [
+    "tornado.test.httputil_test.MultipartFormDataTest::test_disposition_param_linear_performance"
+  ],
+  "p2p_tests": [
+    "tornado.test.httputil_test.FormatTimestampTest::test_other_aware_datetime",
+    "tornado.test.httputil_test.FormatTimestampTest::test_struct_time",
+    "tornado.test.httputil_test.FormatTimestampTest::test_time_tuple",
+    "tornado.test.httputil_test.FormatTimestampTest::test_unix_time_float",
+    "tornado.test.httputil_test.FormatTimestampTest::test_unix_time_int",
+    "tornado.test.httputil_test.FormatTimestampTest::test_utc_aware_datetime",
+    "tornado.test.httputil_test.FormatTimestampTest::test_utc_naive_datetime",
+    "tornado.test.httputil_test.FormatTimestampTest::test_utc_naive_datetime_deprecated",
+    "tornado.test.httputil_test.HTTPHeadersTest::test_continuation",
+    "tornado.test.httputil_test.HTTPHeadersTest::test_copy",
+    "tornado.test.httputil_test.HTTPHeadersTest::test_forbidden_ascii_characters",
+    "tornado.test.httputil_test.HTTPHeadersTest::test_invalid_header_names",
+    "tornado.test.httputil_test.HTTPHeadersTest::test_linear_performance",
+    "tornado.test.httputil_test.HTTPHeadersTest::test_multi_line",
+    "tornado.test.httputil_test.HTTPHeadersTest::test_optional_cr",
+    "tornado.test.httputil_test.HTTPHeadersTest::test_pickle_roundtrip",
+    "tornado.test.httputil_test.HTTPHeadersTest::test_setdefault",
+    "tornado.test.httputil_test.HTTPHeadersTest::test_string",
+    "tornado.test.httputil_test.HTTPHeadersTest::test_unicode_newlines",
+    "tornado.test.httputil_test.HTTPHeadersTest::test_unicode_whitespace",
+    "tornado.test.httputil_test.HTTPServerRequestTest::test_body_is_a_byte_string",
+    "tornado.test.httputil_test.HTTPServerRequestTest::test_default_constructor",
+    "tornado.test.httputil_test.HTTPServerRequestTest::test_repr_does_not_contain_headers",
+    "tornado.test.httputil_test.MultipartFormDataTest::test_boundary_starts_and_ends_with_quotes",
+    "tornado.test.httputil_test.MultipartFormDataTest::test_content_disposition_header_without_name_parameter",
+    "tornado.test.httputil_test.MultipartFormDataTest::test_data_after_final_boundary",
+    "tornado.test.httputil_test.MultipartFormDataTest::test_file_upload",
+    "tornado.test.httputil_test.MultipartFormDataTest::test_invalid_content_disposition",
+    "tornado.test.httputil_test.MultipartFormDataTest::test_line_does_not_end_with_correct_line_break",
+    "tornado.test.httputil_test.MultipartFormDataTest::test_missing_headers",
+    "tornado.test.httputil_test.MultipartFormDataTest::test_non_ascii_filename_raw",
+    "tornado.test.httputil_test.MultipartFormDataTest::test_non_ascii_filename_rfc5987",
+    "tornado.test.httputil_test.MultipartFormDataTest::test_special_filenames",
+    "tornado.test.httputil_test.MultipartFormDataTest::test_unquoted_names",
+    "tornado.test.httputil_test.ParseCookieTest::test_cookie_edgecases",
+    "tornado.test.httputil_test.ParseCookieTest::test_invalid_cookies",
+    "tornado.test.httputil_test.ParseCookieTest::test_python_cookies",
+    "tornado.test.httputil_test.ParseCookieTest::test_unquote",
+    "tornado.test.httputil_test.ParseCookieTest::test_unquote_large",
+    "tornado.test.httputil_test.ParseRequestStartLineTest::test_parse_request_start_line",
+    "tornado.test.httputil_test.QsParseTest::test_parsing",
+    "tornado.test.httputil_test.TestUrlConcat::test_url_concat_dict_params",
+    "tornado.test.httputil_test.TestUrlConcat::test_url_concat_encode_args",
+    "tornado.test.httputil_test.TestUrlConcat::test_url_concat_mult_params",
+    "tornado.test.httputil_test.TestUrlConcat::test_url_concat_multi_same_params",
+    "tornado.test.httputil_test.TestUrlConcat::test_url_concat_multi_same_query_params",
+    "tornado.test.httputil_test.TestUrlConcat::test_url_concat_no_params",
+    "tornado.test.httputil_test.TestUrlConcat::test_url_concat_no_query_params",
+    "tornado.test.httputil_test.TestUrlConcat::test_url_concat_none_params",
+    "tornado.test.httputil_test.TestUrlConcat::test_url_concat_q_with_no_trailing_amp",
+    "tornado.test.httputil_test.TestUrlConcat::test_url_concat_trailing_amp",
+    "tornado.test.httputil_test.TestUrlConcat::test_url_concat_trailing_q",
+    "tornado.test.httputil_test.TestUrlConcat::test_url_concat_with_frag"
+  ],
+  "test_files": [
+    "tornado/test/httputil_test.py"
+  ],
+  "python": "3.9",
+  "n_before_pass": 53,
+  "n_after_pass": 54,
+  "stability": {
+    "runs": 3,
+    "f2p_dropped": 0,
+    "p2p_dropped": 0
+  },
+  "pip_freeze": [
+    "alabaster==0.7.16",
+    "Babel==2.15.0",
+    "backports.asyncio.runner==1.2.0",
+    "black==24.4.2",
+    "build==1.2.1",
+    "cachetools==5.5.2",
+    "certifi==2024.7.4",
+    "chardet==5.2.0",
+    "charset-normalizer==3.3.2",
+    "click==8.1.7",
+    "colorama==0.4.6",
+    "distlib==0.3.8",
+    "docutils==0.20.1",
+    "exceptiongroup==1.3.1",
+    "filelock==3.18.0",
+    "flake8==7.0.0",
+    "freezegun==1.5.5",
+    "idna==3.7",
+    "imagesize==1.4.1",
+    "importlib_metadata==8.7.1",
+    "iniconfig==2.1.0",
+    "Jinja2==3.1.6",
+    "MarkupSafe==2.1.5",
+    "mccabe==0.7.0",
+    "mock==5.2.0",
+    "mypy==1.10.0",
+    "mypy-extensions==1.0.0",
+    "nose==1.3.7",
+    "packaging==25.0",
+    "pathspec==0.12.1",
+    "pip==23.0.1",
+    "pip-tools==7.4.1",
+    "platformdirs==4.3.8",
+    "pluggy==1.5.0",
+    "pycodestyle==2.11.1",
+    "pyflakes==3.2.0",
+    "Pygments==2.18.0",
+    "pyproject-api==1.9.1",
+    "pyproject_hooks==1.1.0",
+    "pytest==8.4.2",
+    "pytest-asyncio==1.2.0",
+    "pytest-mock==3.15.1",
+    "python-dateutil==3.0.0",
+    "PyYAML==6.0.3",
+    "requests==2.32.3",
+    "requests-mock==1.12.1",
+    "responses==0.26.3",
+    "setuptools==79.0.1",
+    "six==1.17.0",
+    "snowballstemmer==2.2.0",
+    "Sphinx==7.3.7",
+    "sphinx-rtd-theme==2.0.0",
+    "sphinxcontrib-applehelp==1.0.8",
+    "sphinxcontrib-devhelp==1.0.6",
+    "sphinxcontrib-htmlhelp==2.0.5",
+    "sphinxcontrib-jquery==4.1",
+    "sphinxcontrib-jsmath==1.0.1",
+    "sphinxcontrib-qthelp==1.0.7",
+    "sphinxcontrib-serializinghtml==1.1.10",
+    "tomli==2.5.0",
+    "tox==4.26.0",
+    "types-pycurl==7.45.3.20240421",
+    "typing_extensions==4.12.2",
+    "tzdata==2026.6",
+    "urllib3==2.2.2",
+    "virtualenv==20.31.2",
+    "wheel==0.43.0",
+    "zipp==3.23.1"
+  ],
+  "reference": {
+    "schema": 1,
+    "advisory": {
+      "id": "PYSEC-2025-267",
+      "summary": "",
+      "details": "Tornado is a Python web framework and asynchronous networking library. Versions 6.5.2 and below use an inefficient algorithm when parsing parameters for HTTP header values, potentially causing a DoS. The _parseparam function in httputil.py is used to parse specific HTTP header values, such as those in multipart/form-data and repeatedly calls string.count() within a nested loop while processing quoted semicolons. If an attacker sends a request with a large number of maliciously crafted parameters in a Content-Disposition header, the server's CPU usage increases quadratically (O(n²)) during parsing. Due to Tornado's single event loop architecture, a single malicious request can cause the entire server to become unresponsive for an extended period. This issue is fixed in version 6.5.3.",
+      "aliases": [
+        "CVE-2025-67726",
+        "GHSA-jhmp-mqwm-3gq8"
+      ],
+      "published": "2025-12-12T07:15:44.920Z",
+      "modified": "2026-07-13T07:15:45.375541292Z",
+      "severity": null,
+      "cwe_ids": [],
+      "affected": [
+        {
+          "package": "tornado",
+          "ranges": [
+            {
+              "type": "ECOSYSTEM",
+              "events": [
+                {
+                  "introduced": "0"
+                },
+                {
+                  "fixed": "6.5.3"
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "references": [
+        {
+          "type": "ADVISORY",
+          "url": "https://github.com/tornadoweb/tornado/releases/tag/v6.5.3"
+        },
+        {
+          "type": "ADVISORY",
+          "url": "https://github.com/tornadoweb/tornado/security/advisories/GHSA-jhmp-mqwm-3gq8"
+        },
+        {
+          "type": "FIX",
+          "url": "https://github.com/tornadoweb/tornado/commit/771472cfdaeebc0d89a9cc46e249f8891a6b29cd"
+        }
+      ],
+      "source": "https://api.osv.dev/v1/vulns/PYSEC-2025-267",
+      "related_advisories": [
+        {
+          "id": "GHSA-jhmp-mqwm-3gq8",
+          "summary": "Tornado: Quadratic DoS via Crafted Multipart Parameters",
+          "details": "## Summary\n\nThe `_parseparam` function in Tornado's `httputil.py` is used to parse specific HTTP header values, such as those in `multipart/form-data`. This function uses an inefficient algorithm that repeatedly calls `string.count()` within a nested loop while processing quoted semicolons (e.g., `param=\";\"`).\n\nAs a result, if an attacker sends a request with a large number of maliciously crafted parameters in a `Content-Disposition` header, the server's CPU usage increases quadratically (O(n²)) during parsing. Due to Tornado's single event loop architecture, a single malicious request can cause the entire server to become unresponsive for an extended period, leading to a Denial of Service (DoS).\n\n**Severity: High**",
+          "source": "https://api.osv.dev/v1/vulns/GHSA-jhmp-mqwm-3gq8"
+        }
+      ],
+      "status": "ok"
+    },
+    "fix_commit": {
+      "status": "ok",
+      "sha": "771472cfdaeebc0d89a9cc46e249f8891a6b29cd",
+      "authored_at": "2025-12-10T10:55:02-05:00",
+      "committed_at": "2025-12-10T15:57:36-05:00",
+      "message": "httputil: Fix quadratic behavior in _parseparam\n\nPrior to this change, _parseparam had O(n^2) behavior when parsing\ncertain inputs, which could be a DoS vector. This change adapts\nlogic from the equivalent function in the python standard library\nin https://github.com/python/cpython/pull/136072/files",
+      "url": "https://github.com/tornadoweb/tornado/commit/771472cfdaeebc0d89a9cc46e249f8891a6b29cd"
+    },
+    "pull_requests": [],
+    "pull_requests_status": "ok",
+    "enriched_at": "2026-11-13T13:47:39+00:00",
+    "note": "Human-written context from OSV and the project's git history. Answer-bearing: never include in model prompts."
+  }
+}

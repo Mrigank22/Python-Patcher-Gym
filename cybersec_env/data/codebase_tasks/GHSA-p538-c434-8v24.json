@@ -1,0 +1,201 @@
+{
+  "id": "GHSA-p538-c434-8v24",
+  "aliases": [
+    "CVE-2026-73621",
+    "PYSEC-2026-3950"
+  ],
+  "cwes": [
+    "CWE-88"
+  ],
+  "severity": "MODERATE",
+  "package": "gitpython",
+  "repo": {
+    "owner": "gitpython-developers",
+    "name": "GitPython",
+    "url": "https://github.com/gitpython-developers/GitPython"
+  },
+  "base_commit": "be5031df99d8d499ea2a469e0312fe6cf7ec30a5",
+  "fix_commit": "38553b6fddc7f6a667cdb45a6762343a08fc72b2",
+  "python_requires": ">=3.7",
+  "changed_source_files": [
+    "git/objects/commit.py"
+  ],
+  "changed_test_files": [
+    "test/test_commit.py"
+  ],
+  "source_patch": "diff --git a/git/objects/commit.py b/git/objects/commit.py\nindex 1d8e8f0..3e43545 100644\n--- a/git/objects/commit.py\n+++ b/git/objects/commit.py\n@@ -269,13 +269,21 @@ class Commit(base.Object, TraversableIterableObj, Diffable, Serializable):\n         else:\n             return self.message.split(b\"\\n\", 1)[0]\n \n-    def count(self, paths: Union[PathLike, Sequence[PathLike]] = \"\", **kwargs: Any) -> int:\n+    def count(\n+        self,\n+        paths: Union[PathLike, Sequence[PathLike]] = \"\",\n+        allow_unsafe_options: bool = False,\n+        **kwargs: Any,\n+    ) -> int:\n         \"\"\"Count the number of commits reachable from this commit.\n \n         :param paths:\n             An optional path or a list of paths restricting the return value to commits\n             actually containing the paths.\n \n+        :param allow_unsafe_options:\n+            Allow unsafe options, like ``--output``.\n+\n         :param kwargs:\n             Additional options to be passed to :manpage:`git-rev-list(1)`. They must not\n             alter the output style of the command, or parsing will yield incorrect\n@@ -284,6 +292,11 @@ class Commit(base.Object, TraversableIterableObj, Diffable, Serializable):\n         :return:\n             An int defining the number of reachable commits\n         \"\"\"\n+        if not allow_unsafe_options:\n+            Git.check_unsafe_options(\n+                options=Git._option_candidates([], kwargs), unsafe_options=self.unsafe_git_rev_options\n+            )\n+\n         # Yes, it makes a difference whether empty paths are given or not in our case as\n         # the empty paths version will ignore merge commits for some reason.\n         if paths:\n",
+  "test_patch": "diff --git a/test/test_commit.py b/test/test_commit.py\nindex 74b7078..cb04277 100644\n--- a/test/test_commit.py\n+++ b/test/test_commit.py\n@@ -301,6 +301,11 @@ class TestCommit(TestCommitSerialization):\n             with self.assertRaises(UnsafeOptionError):\n                 list(Commit.iter_items(self.rorepo, \"HEAD\", output=marker))\n \n+    def test_count_rejects_unsafe_options(self):\n+        with tempfile.NamedTemporaryFile() as marker:\n+            with self.assertRaises(UnsafeOptionError):\n+                self.rorepo.head.commit.count(output=marker.name)\n+\n     def test_rev_list_bisect_all(self):\n         \"\"\"\n         'git rev-list --bisect-all' returns additional information\n",
+  "summary": "GitPython: Arbitrary file truncation via git rev-list --output argument injection in unguarded Commit.count",
+  "era": "post_cutoff",
+  "verified": true,
+  "instruction": "The package `gitpython` has a security vulnerability (CWE-88). A regression test describing the required secure behaviour has been added to the repository. Modify the package source so the test passes while keeping existing behaviour intact. Do not edit tests.",
+  "f2p_tests": [
+    "test.test_commit.TestCommit::test_count_rejects_unsafe_options"
+  ],
+  "p2p_tests": [
+    "test.test_commit.TestCommit::test_ambiguous_arg_iteration",
+    "test.test_commit.TestCommit::test_create_from_tree_with_non_utf8_trailers",
+    "test.test_commit.TestCommit::test_create_from_tree_with_trailers_dict",
+    "test.test_commit.TestCommit::test_create_from_tree_with_trailers_list",
+    "test.test_commit.TestCommit::test_equality",
+    "test.test_commit.TestCommit::test_gpgsig",
+    "test.test_commit.TestCommit::test_index_commit_with_trailers",
+    "test.test_commit.TestCommit::test_interpret_trailers_encodes_before_launching_process",
+    "test.test_commit.TestCommit::test_invalid_commit",
+    "test.test_commit.TestCommit::test_iter_items",
+    "test.test_commit.TestCommit::test_iter_items_rejects_unsafe_options",
+    "test.test_commit.TestCommit::test_iter_items_rejects_unsafe_revision",
+    "test.test_commit.TestCommit::test_name_rev",
+    "test.test_commit.TestCommit::test_repr",
+    "test.test_commit.TestCommit::test_str",
+    "test.test_commit.TestCommit::test_trailers_list_with_non_utf8_message_bytes",
+    "test.test_commit.TestCommit::test_unicode_actor"
+  ],
+  "test_files": [
+    "test/test_commit.py"
+  ],
+  "python": "3.11",
+  "n_before_pass": 17,
+  "n_after_pass": 18,
+  "stability": {
+    "runs": 3,
+    "f2p_dropped": 0,
+    "p2p_dropped": 0
+  },
+  "pip_freeze": [
+    "certifi==2026.10.23",
+    "cfgv==3.5.0",
+    "charset-normalizer==3.5.2",
+    "coverage==7.17.3",
+    "ddt==1.7.2",
+    "distlib==0.4.4",
+    "filelock==4.2.10",
+    "freezegun==1.5.5",
+    "gitdb==4.0.12",
+    "identify==2.6.20",
+    "idna==3.20",
+    "iniconfig==2.3.1",
+    "mock==5.2.0",
+    "mypy==1.18.2",
+    "mypy_extensions==1.2.0",
+    "nodeenv==1.12.0",
+    "nose==1.3.7",
+    "packaging==26.3",
+    "pathspec==1.1.1",
+    "pip==24.0",
+    "platformdirs==4.14.5",
+    "pluggy==1.7.0",
+    "pre_commit==4.7.0",
+    "Pygments==2.21.0",
+    "pytest==9.2.0",
+    "pytest-asyncio==1.5.0",
+    "pytest-cov==7.1.0",
+    "pytest-instafail==0.5.0",
+    "pytest-mock==3.17.0",
+    "pytest-sugar==1.1.1",
+    "python-dateutil==4.0.0",
+    "python-discovery==1.9.5",
+    "PyYAML==6.0.3",
+    "requests==2.34.2",
+    "requests-mock==1.12.1",
+    "responses==0.26.3",
+    "setuptools==79.0.1",
+    "smmap==5.0.3",
+    "termcolor==3.3.0",
+    "typing_extensions==4.16.0",
+    "tzdata==2026.6",
+    "urllib3==2.8.0",
+    "virtualenv==21.15.6",
+    "wheel==0.46.3"
+  ],
+  "reference": {
+    "schema": 1,
+    "advisory": {
+      "id": "GHSA-p538-c434-8v24",
+      "summary": "GitPython: Arbitrary file truncation via git rev-list --output argument injection in unguarded Commit.count",
+      "details": "## Summary\n`Commit.count()` forwards `**kwargs` into `rev_list` with **no** `check_unsafe_options` guard (the guard exists only in the sibling `iter_items`, commit.py:341). `git rev-list --output=<path>` opens and truncates the target file to 0 bytes before revision parsing, so `count(output='/victim')` destroys/blanks an arbitrary file.\n\n## Root Cause\n`commit.py:290-291` calls `self.repo.git.rev_list(self.hexsha, **kwargs)` with no `check_unsafe_options` and no `allow_unsafe_options` parameter. The sibling `iter_items` (commit.py:341) is guarded; `count` is not. This is a distinct, uncovered sink — GHSA-956x-8gvw-wg5v fixed `iter_commits`/`blame`, not `count`.\n\n## Impact\nDestroy/blank an arbitrary file at process privilege (integrity/availability). Reachability is key-control only (`count` uses `self.hexsha`, not a user ref), and the write is a 0-byte truncation (no content control), so MEDIUM.\n\n## Proof of Concept\n```python\ncommit.count(output='/path/to/victim')   # victim truncated to 0 bytes (verified)\n# control: commit.iter_commits(output=...) raises UnsafeOptionError\n```\n\n## Attack Chain\n1. Entry: app forwards user options -> `commit.count(output='/victim')`. Guard: none. Bypass proof: `iter_commits(output=)` raises UnsafeOptionError; `count(output=)` does not — verified side-by-side.\n2. Sink: `git rev-list <sha> --output=/victim` -> file truncated to 0 bytes. Impact: destroy/blank arbitrary file.\n\n## Bypass Evidence\nLive-verified on HEAD (tag 3.1.53): `count(output=<victim>)` truncated a pre-existing file to 0 bytes; guarded `iter_commits(output=)` raised UnsafeOptionError. Same CNA-accepted \"app forwards user options dict\" model as GHSA-956x-8gvw-wg5v's `archive(**kwargs)`. Uncovered sink, not a duplicate.\n\n## Affected Versions\n`<= 3.1.53`\n\n## Suggested Fix\nAdd `check_unsafe_options` to `Commit.count` (mirroring `iter_items`).\n\n---\nReported by **zx (Jace)** — GitHub: @manus-use",
+      "aliases": [
+        "CVE-2026-73621",
+        "PYSEC-2026-3950"
+      ],
+      "published": "2026-08-03T20:23:17Z",
+      "modified": "2026-09-10T13:10:55.177009469Z",
+      "severity": "MODERATE",
+      "cwe_ids": [
+        "CWE-88"
+      ],
+      "affected": [
+        {
+          "package": "gitpython",
+          "ranges": [
+            {
+              "type": "ECOSYSTEM",
+              "events": [
+                {
+                  "introduced": "0"
+                },
+                {
+                  "fixed": "3.1.56"
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "references": [
+        {
+          "type": "WEB",
+          "url": "https://github.com/gitpython-developers/GitPython/security/advisories/GHSA-p538-c434-8v24"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/gitpython-developers/GitPython/pull/2184"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/gitpython-developers/GitPython/commit/38553b6fddc7f6a667cdb45a6762343a08fc72b2"
+        },
+        {
+          "type": "PACKAGE",
+          "url": "https://github.com/gitpython-developers/GitPython"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/gitpython-developers/GitPython/releases/tag/3.1.56"
+        }
+      ],
+      "source": "https://api.osv.dev/v1/vulns/GHSA-p538-c434-8v24",
+      "related_advisories": [
+        {
+          "id": "PYSEC-2026-3950",
+          "summary": "",
+          "details": "GitPython before 3.1.56 contains an argument injection vulnerability in the Commit.count() method, which forwards keyword arguments to 'git rev-list' without the check_unsafe_options guard present in the sibling iter_items method. An attacker who can control options passed to Commit.count (e.g., via an application that forwards a user-supplied options dict) can supply output=<path>, causing 'git rev-list --output=<path>' to open and truncate the target file to zero bytes before revision parsing. This allows destruction/blanking of an arbitrary file at the process's privilege level (no content control, 0-byte truncation).",
+          "source": "https://api.osv.dev/v1/vulns/PYSEC-2026-3950"
+        }
+      ],
+      "status": "ok"
+    },
+    "fix_commit": {
+      "status": "ok",
+      "sha": "38553b6fddc7f6a667cdb45a6762343a08fc72b2",
+      "authored_at": "2026-07-25T06:27:01+02:00",
+      "committed_at": "2026-07-25T09:29:28+02:00",
+      "message": "fix: reject unsafe output options in Commit.count\n\n<!-- agent -->\n\nCommit.count forwards keyword arguments to git rev-list but did not apply the\nunsafe-option validation used by the sibling revision APIs.\n\nValidate forwarded options with the existing Git.check_unsafe_options helper\nand retain the explicit allow_unsafe_options escape hatch. This covers\nGHSA-p538-c434-8v24 without adding another option parser.\n\nGit baseline: git.git a23bace963 defines --output as a shared diff option\nconsumed by setup_revisions; t/t6000-rev-list-misc.sh exercises that option\nwith rev-list.\n\nCo-authored-by: GPT 5.6 <<email>>",
+      "url": "https://github.com/gitpython-developers/GitPython/commit/38553b6fddc7f6a667cdb45a6762343a08fc72b2"
+    },
+    "pull_requests": [
+      {
+        "status": "ok",
+        "number": 2184,
+        "url": "https://github.com/gitpython-developers/GitPython/pull/2184",
+        "title": "fix: reject unsafe output options in Commit.count",
+        "body": "## Tasks\n\nThis section is for Byron only. Models continuing this PR must not add, remove, check, uncheck, rename, or reorder checkboxes here.\n\n- [x] refackiew\n\n----\n\nEverything below this line was generated by Codex GPT-5.\n\nCreated by Codex on behalf of Byron. Byron will review before this is ready to merge.\n\n## Summary\n\n- Validate options forwarded by `Commit.count()` with the existing revision unsafe-option guard.\n- Preserve the explicit `allow_unsafe_options=True` escape hatch for trusted callers.\n- Audit internal `.git.*` calls that can accept Git’s `--output` option; revision iteration, diff/diff-tree, blame, and archive paths were already guarded, leaving `Commit.count()` as the missing high-level wrapper.\n\n## Advisory summary\n\n- Advisory: https://github.com/gitpython-developers/GitPython/security/advisories/GHSA-p538-c434-8v24\n- GHSA: GHSA-p538-c434-8v24\n- Severity: medium\n- Package: GitPython (`pip`)\n- Affected versions: <= 3.1.55\n- Patched versions: not yet designated\n- CVE: not assigned\n\nThe advisory is unpublished, so this public PR intentionally omits unnecessary exploitation detail.\n\n## Git reference\n\nGit baseline `a23bace963`: `diff.c` defines `--output` as a shared diff option consumed by `setup_revisions`; `t/t6000-rev-list-misc.sh` covers the option with `rev-list`.\n\n## Validation\n\n- Regression test failed before the fix and passes after it.\n- Focused unsafe-option tests: 3 passed.\n- `mypy git/objects/commit.py`: passed.\n- Ruff check and format check: passed.\n- Full `test/test_commit.py`: 33 passed; 2 unrelated local failures because this fixture checkout has no `master` ref.\n- `codex review --commit 056e1f1474ca5d1c8817abe274633f7420c8104d`: no findings.",
+        "merged_at": "2026-07-25T07:39:54Z",
+        "merge_commit_sha": "d3e943801c01066b3b402a0b737709fa69163149"
+      }
+    ],
+    "pull_requests_status": "ok",
+    "enriched_at": "2026-11-13T22:46:44+00:00",
+    "note": "Human-written context from OSV and the project's git history. Answer-bearing: never include in model prompts."
+  }
+}

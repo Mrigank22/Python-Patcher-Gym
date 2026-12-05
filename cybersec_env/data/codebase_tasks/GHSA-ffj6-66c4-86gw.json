@@ -1,0 +1,201 @@
+{
+  "id": "GHSA-ffj6-66c4-86gw",
+  "aliases": [
+    "CVE-2026-12261",
+    "PYSEC-2026-3954"
+  ],
+  "cwes": [
+    "CWE-284"
+  ],
+  "severity": "MODERATE",
+  "package": "nltk",
+  "repo": {
+    "owner": "nltk",
+    "name": "nltk",
+    "url": "https://github.com/nltk/nltk"
+  },
+  "base_commit": "4085d53c7793d3d6622f2bf02272faf54d4c3975",
+  "fix_commit": "7a5740af89feeb739193db766e11e85dfe78339c",
+  "python_requires": ">=3.10",
+  "changed_source_files": [
+    "nltk/downloader.py"
+  ],
+  "changed_test_files": [
+    "nltk/test/unit/test_downloader.py",
+    "nltk/test/unit/test_downloader_atomic.py"
+  ],
+  "source_patch": "diff --git a/nltk/downloader.py b/nltk/downloader.py\nindex 4448d6f..7ca95e6 100644\n--- a/nltk/downloader.py\n+++ b/nltk/downloader.py\n@@ -897,6 +897,43 @@ class Downloader:\n                                     min(80, 5 + 75 * (block / num_blocks))\n                                 )\n                     infile.close()\n+                    # --- CVE-2026-12261 fix (integrity before commit) ---\n+                    # Validate size and sha256 on the temp file BEFORE\n+                    # replacing the destination.  This closes the window\n+                    # where a tampered archive could be extracted while the\n+                    # integrity check was still deferred to status logic.\n+                    tmp_size = os.path.getsize(tmp_filepath)\n+                    if tmp_size != int(info.size):\n+                        _safe_remove(tmp_filepath)\n+                        yield ErrorMessage(\n+                            info,\n+                            f\"Integrity check failed for {info.id!r}: \"\n+                            f\"size mismatch (got {tmp_size}, expected {info.size})\",\n+                        )\n+                        return\n+\n+                    sha256_checksum = getattr(info, \"sha256_checksum\", None)\n+\n+                    if sha256_checksum:\n+                        if sha256_hexdigest(tmp_filepath) != sha256_checksum:\n+                            _safe_remove(tmp_filepath)\n+                            yield ErrorMessage(\n+                                info,\n+                                f\"Integrity check failed for {info.id!r}: sha256 mismatch\",\n+                            )\n+                            return\n+                    else:\n+                        md5_checksum = getattr(info, \"checksum\", None)\n+\n+                        if md5_checksum and md5_hexdigest(tmp_filepath) != md5_checksum:\n+                            _safe_remove(tmp_filepath)\n+                            yield ErrorMessage(\n+                                info,\n+                                f\"Integrity check failed for {info.id!r}: md5 mismatch\",\n+                            )\n+                            return\n+                    # ---------------------------------------------------\n+\n                     validate_path(\n                         filepath,\n                         context=\"Downloader._download_package\",\n@@ -921,7 +958,14 @@ class Downloader:\n                 zipdir = os.path.join(download_dir, info.subdir)\n                 if info.unzip or os.path.exists(os.path.join(zipdir, info.id)):\n                     yield StartUnzipMessage(info)\n-                    for msg in _unzip_iter(filepath, zipdir, verbose=False):\n+                    # --- CVE-2026-12261 fix (member ownership enforcement) ---\n+                    # Pass info.id so _unzip_iter can reject any archive member\n+                    # whose top-level path component is not the owning package.\n+                    # zipdir itself stays as download_dir/subdir/ to preserve\n+                    # the layout expected by _pkg_status and NLTK data loaders.\n+                    for msg in _unzip_iter(\n+                        filepath, zipdir, verbose=False, expected_root=info.id\n+                    ):\n                         _touch_lock()\n                         msg.package = info\n                         yield msg\n@@ -2542,6 +2586,11 @@ def _validate_member(member, root_abs):\n     ----------\n     member : str\n         The archive entry name (forward-slash separated, as stored in the ZIP).\n+    .. note::\n+        This function enforces Zip-Slip and symlink-escape containment only.\n+        Cross-package ownership (CVE-2026-12261) is enforced separately by\n+        the ``expected_root`` parameter of ``_unzip_iter``.\n+\n     root_abs : str\n         Absolute path of the extraction root (used to build candidate paths\n         and derive comparison prefixes via ``os.path.normcase``).\n@@ -2562,7 +2611,7 @@ def _validate_member(member, root_abs):\n     return None\n \n \n-def _unzip_iter(filename, root, verbose=True):\n+def _unzip_iter(filename, root, verbose=True, expected_root=None):\n     \"\"\"\n     Secure ZIP extraction using validate-then-extract.\n \n@@ -2609,6 +2658,24 @@ def _unzip_iter(filename, root, verbose=True):\n         # Phase 1 -- validate every member before touching the filesystem.\n         has_violations = False\n         for member in members:\n+            # --- CVE-2026-12261 fix (cross-package ownership check) ---\n+            # Reject any member whose top-level path component differs from\n+            # the owning package id.  This blocks cross-package overwrite\n+            # without path traversal: a member like\n+            #   averaged_perceptron_tagger_eng/file.json\n+            # inside a package with id='evil-corpus' is rejected because\n+            # 'averaged_perceptron_tagger_eng' != 'evil-corpus'.\n+            if expected_root is not None:\n+                top = member.replace(\"\\\\\", \"/\").lstrip(\"/\").split(\"/\")[0]\n+                if top != expected_root:\n+                    yield ErrorMessage(\n+                        filename,\n+                        f\"Cross-package overwrite blocked: member {member!r} \"\n+                        f\"is outside the owning package directory {expected_root!r}\",\n+                    )\n+                    has_violations = True\n+                    continue\n+            # -----------------------------------------------------------\n             error = _validate_member(member, root_abs)\n             if error is not None:\n                 yield ErrorMessage(filename, error)\n@@ -2634,6 +2701,15 @@ def _unzip_iter(filename, root, verbose=True):\n             return\n \n         for member in members:\n+            if expected_root is not None:\n+                top = member.replace(\"\\\\\", \"/\").lstrip(\"/\").split(\"/\")[0]\n+                if top != expected_root:\n+                    yield ErrorMessage(\n+                        filename,\n+                        f\"Cross-package overwrite blocked: member {member!r} \"\n+                        f\"is outside the owning package directory {expected_root!r}\",\n+                    )\n+                    return\n             error = _validate_member(member, root_abs)\n             if error is not None:\n                 yield ErrorMessage(filename, f\"{error} (during extraction)\")\n@@ -2759,8 +2835,9 @@ def _check_package(pkg_xml, zipfilename, zf):\n     # Zip file must expand to a subdir whose name matches uid.\n     if sum((name != uid and not name.startswith(uid + \"/\")) for name in zf.namelist()):\n         raise ValueError(\n-            \"Zipfile %s.zip does not expand to a single \"\n-            \"subdirectory %s/\" % (uid, uid)\n+            \"Zipfile {}.zip does not expand to a single subdirectory {}/\".format(\n+                uid, uid\n+            )\n         )\n \n \n",
+  "test_patch": "diff --git a/nltk/test/unit/test_downloader.py b/nltk/test/unit/test_downloader.py\nindex 7d7cbe2..1145301 100644\n--- a/nltk/test/unit/test_downloader.py\n+++ b/nltk/test/unit/test_downloader.py\n@@ -1,3 +1,4 @@\n+import hashlib\n import os\n import shutil\n import unittest.mock\n@@ -103,6 +104,8 @@ def test_download_package_uses_scoped_pathsec_open(tmp_path):\n         filename = os.path.join(\"corpora\", \"dummy.txt\")\n         subdir = \"corpora\"\n         unzip = False\n+        sha256_checksum = hashlib.sha256(b\"x\").hexdigest()\n+        checksum = hashlib.md5(b\"x\").hexdigest()\n \n     info = DummyInfo()\n     tmp_file = os.path.join(download_dir, info.filename) + \".tmp\"\n@@ -128,6 +131,14 @@ def test_download_package_uses_scoped_pathsec_open(tmp_path):\n         \"nltk.downloader.time.time\", return_value=0\n     ), unittest.mock.patch(\n         \"nltk.downloader.itertools.count\", return_value=iter([0])\n+    ), unittest.mock.patch(\n+        \"nltk.downloader.os.path.getsize\", return_value=1\n+    ), unittest.mock.patch(\n+        \"nltk.downloader.sha256_hexdigest\",\n+        return_value=hashlib.sha256(b\"x\").hexdigest(),\n+    ), unittest.mock.patch(\n+        \"nltk.downloader.md5_hexdigest\",\n+        return_value=hashlib.md5(b\"x\").hexdigest(),\n     ), unittest.mock.patch.object(\n         Downloader, \"status\", return_value=Downloader.NOT_INSTALLED\n     ):\ndiff --git a/nltk/test/unit/test_downloader_atomic.py b/nltk/test/unit/test_downloader_atomic.py\nindex b90262b..13d325b 100644\n--- a/nltk/test/unit/test_downloader_atomic.py\n+++ b/nltk/test/unit/test_downloader_atomic.py\n@@ -194,3 +194,152 @@ class TestDownloaderAtomic(unittest.TestCase):\n             self.assertEqual(\n                 dl.status(self.pkg, self.test_dir), dl.INSTALLED, msg=f\"debug={debug}\"\n             )\n+\n+    def test_md5_mismatch_rejected_before_install(self):\n+        \"\"\"Legacy MD5 metadata should be enforced before install/extraction.\"\"\"\n+\n+        bad_pkg = Package(\n+            id=\"abc\",\n+            url=Path(self.source_zip_path).resolve().as_uri(),\n+            subdir=\"corpora\",\n+            size=self.pkg.size,\n+            unzipped_size=self.pkg.unzipped_size,\n+            checksum=\"deadbeefdeadbeefdeadbeefdeadbeef\",\n+            unzip=True,\n+        )\n+\n+        dl = Downloader(download_dir=self.test_dir)\n+\n+        ok = dl.download(\n+            bad_pkg,\n+            quiet=True,\n+            force=True,\n+            raise_on_error=False,\n+        )\n+\n+        extracted_file = os.path.join(\n+            self.test_dir,\n+            \"corpora\",\n+            \"abc\",\n+            \"dummy.txt\",\n+        )\n+\n+        self.assertFalse(ok)\n+        self.assertFalse(os.path.exists(extracted_file))\n+\n+    def _make_zip_with_members(self, members):\n+        \"\"\"Build a ZIP in srv_dir with given {member_path: content} dict.\"\"\"\n+        srv_dir = tempfile.mkdtemp()\n+        buf = __import__(\"io\").BytesIO()\n+        with zipfile.ZipFile(buf, \"w\", zipfile.ZIP_STORED) as zf:\n+            for path, content in members.items():\n+                zf.writestr(path, content)\n+        zb = buf.getvalue()\n+        zip_path = os.path.join(srv_dir, \"evil.zip\")\n+        open(zip_path, \"wb\").write(zb)\n+        return srv_dir, zip_path, zb\n+\n+    def _make_pkg(self, zip_path, zb, pkg_id, subdir, members):\n+        import hashlib\n+        from pathlib import Path\n+\n+        unzipped = sum(len(v.encode()) for v in members.values())\n+        return Package(\n+            id=pkg_id,\n+            url=Path(zip_path).resolve().as_uri(),\n+            subdir=subdir,\n+            size=len(zb),\n+            unzipped_size=unzipped,\n+            checksum=hashlib.md5(zb).hexdigest(),\n+            sha256_checksum=hashlib.sha256(zb).hexdigest(),\n+            unzip=True,\n+        )\n+\n+    def test_cross_package_overwrite_blocked(self):\n+        \"\"\"Direct cross-package overwrite (CVE-2026-12261 core case).\n+\n+        evil-corpus declares subdir=corpora but its ZIP contains\n+        abc/dummy.txt — another package's file.  The install must\n+        be rejected and the victim file must remain unchanged.\n+        \"\"\"\n+        # Write a sentinel victim file\n+        victim_dir = os.path.join(self.test_dir, \"corpora\", \"abc\")\n+        os.makedirs(victim_dir, exist_ok=True)\n+        victim_file = os.path.join(victim_dir, \"dummy.txt\")\n+        open(victim_file, \"wb\").write(b\"original\")\n+\n+        members = {\"abc/dummy.txt\": \"poisoned\"}\n+        srv_dir, zip_path, zb = self._make_zip_with_members(members)\n+        try:\n+            evil_pkg = self._make_pkg(zip_path, zb, \"evil-corpus\", \"corpora\", members)\n+            dl = Downloader(download_dir=self.test_dir)\n+            ok = dl.download(evil_pkg, quiet=True, force=True, raise_on_error=False)\n+\n+            with open(victim_file, \"rb\") as f:\n+                content = f.read()\n+\n+            self.assertFalse(ok, \"Download should have been rejected\")\n+            self.assertEqual(\n+                content, b\"original\", \"Victim file must not be overwritten\"\n+            )\n+        finally:\n+            __import__(\"shutil\").rmtree(srv_dir, ignore_errors=True)\n+\n+    def test_traversal_member_cannot_escape_package_ownership(self):\n+        \"\"\"Traversal-like members must not overwrite sibling packages.\"\"\"\n+\n+        victim_dir = os.path.join(self.test_dir, \"corpora\", \"abc\")\n+        os.makedirs(victim_dir, exist_ok=True)\n+\n+        victim_file = os.path.join(victim_dir, \"dummy.txt\")\n+        with open(victim_file, \"wb\") as f:\n+            f.write(b\"original\")\n+\n+        members = {\n+            \"evil-corpus/../abc/dummy.txt\": \"poisoned\",\n+        }\n+\n+        srv_dir, zip_path, zb = self._make_zip_with_members(members)\n+\n+        try:\n+            evil_pkg = self._make_pkg(\n+                zip_path,\n+                zb,\n+                \"evil-corpus\",\n+                \"corpora\",\n+                members,\n+            )\n+\n+            dl = Downloader(download_dir=self.test_dir)\n+\n+            ok = dl.download(\n+                evil_pkg,\n+                quiet=True,\n+                force=True,\n+                raise_on_error=False,\n+            )\n+\n+            self.assertFalse(\n+                ok,\n+                \"Traversal-style member should be rejected\",\n+            )\n+\n+            with open(victim_file, \"rb\") as f:\n+                self.assertEqual(\n+                    f.read(),\n+                    b\"original\",\n+                    \"Traversal member must not overwrite victim package\",\n+                )\n+\n+            extracted_file = os.path.join(\n+                self.test_dir,\n+                \"corpora\",\n+                \"evil-corpus\",\n+                \"abc\",\n+                \"dummy.txt\",\n+            )\n+\n+            self.assertFalse(os.path.exists(extracted_file))\n+\n+        finally:\n+            shutil.rmtree(srv_dir, ignore_errors=True)\n",
+  "summary": "NLTK downloader allows cross-package resource and model poisoning",
+  "era": "post_cutoff",
+  "verified": true,
+  "instruction": "The package `nltk` has a security vulnerability (CWE-284). A regression test describing the required secure behaviour has been added to the repository. Modify the package source so the test passes while keeping existing behaviour intact. Do not edit tests.",
+  "f2p_tests": [
+    "unit.test_downloader_atomic.TestDownloaderAtomic::test_cross_package_overwrite_blocked",
+    "unit.test_downloader_atomic.TestDownloaderAtomic::test_md5_mismatch_rejected_before_install"
+  ],
+  "p2p_tests": [
+    "unit.test_downloader::test_build_index",
+    "unit.test_downloader::test_download_package_uses_scoped_pathsec_open",
+    "unit.test_downloader_atomic.TestDownloaderAtomic::test_concurrent_downloads_cooperate",
+    "unit.test_downloader_atomic.TestDownloaderAtomic::test_traversal_member_cannot_escape_package_ownership"
+  ],
+  "test_files": [
+    "nltk/test/unit/test_downloader.py",
+    "nltk/test/unit/test_downloader_atomic.py"
+  ],
+  "python": "3.10",
+  "n_before_pass": 4,
+  "n_after_pass": 6,
+  "stability": {
+    "runs": 3,
+    "f2p_dropped": 0,
+    "p2p_dropped": 0
+  },
+  "pip_freeze": [
+    "astroid==4.3.4",
+    "backports.asyncio.runner==1.2.0",
+    "cachetools==7.3.1",
+    "certifi==2026.10.23",
+    "charset-normalizer==3.5.2",
+    "click==8.5.1",
+    "cloudpickle==3.1.2",
+    "colorama==0.4.6",
+    "coverage==7.16.2",
+    "defusedxml==0.7.1",
+    "dill==0.4.1",
+    "distlib==0.4.4",
+    "exceptiongroup==1.3.1",
+    "filelock==4.1.0",
+    "freezegun==1.5.5",
+    "idna==3.20",
+    "iniconfig==2.3.1",
+    "isort==9.0.2",
+    "joblib==1.6.0",
+    "mccabe==0.7.0",
+    "mock==5.2.0",
+    "mypy_extensions==1.2.0",
+    "nose==1.3.7",
+    "packaging==26.3",
+    "pip==23.0.1",
+    "platformdirs==4.12.4",
+    "pluggy==1.7.0",
+    "Pygments==2.21.0",
+    "pylint==4.1.3",
+    "pyproject-api==1.11.4",
+    "pytest==9.2.0",
+    "pytest-asyncio==1.5.0",
+    "pytest-cov==7.1.0",
+    "pytest-mock==3.17.0",
+    "python-dateutil==3.0.0",
+    "python-discovery==1.9.5",
+    "PyYAML==6.0.3",
+    "regex==2026.9.29",
+    "requests==2.34.2",
+    "requests-mock==1.12.1",
+    "responses==0.26.3",
+    "setuptools==79.0.1",
+    "six==1.17.0",
+    "tomli==2.5.0",
+    "tomli_w==1.2.0",
+    "tomlkit==0.15.2",
+    "tox==4.65.0",
+    "tqdm==4.70.1",
+    "typing_extensions==4.16.0",
+    "tzdata==2026.6",
+    "urllib3==2.8.0",
+    "virtualenv==21.15.6",
+    "wheel==0.46.3"
+  ],
+  "reference": {
+    "schema": 1,
+    "advisory": {
+      "id": "GHSA-ffj6-66c4-86gw",
+      "summary": "NLTK downloader allows cross-package resource and model poisoning",
+      "details": "A vulnerability in `nltk.downloader` in nltk/nltk versions <= 3.9.4 allows for cross-package resource and model poisoning. The downloader extracts package archives into shared namespaces such as `corpora/` and `taggers/` instead of package-isolated roots, and validates package integrity only after the archive has been written and extracted. This design flaw enables one package to overwrite another package's trusted resources within the same namespace, making the changes immediately active through ordinary NLTK APIs. This issue persists across fresh interpreter restarts and can affect downstream workflows, including machine learning pipelines and reproducibility-sensitive environments.",
+      "aliases": [
+        "CVE-2026-12261",
+        "PYSEC-2026-3954"
+      ],
+      "published": "2026-08-07T09:31:52Z",
+      "modified": "2026-10-02T23:40:50.637389089Z",
+      "severity": "MODERATE",
+      "cwe_ids": [
+        "CWE-284"
+      ],
+      "affected": [
+        {
+          "package": "nltk",
+          "ranges": [
+            {
+              "type": "ECOSYSTEM",
+              "events": [
+                {
+                  "introduced": "0"
+                },
+                {
+                  "fixed": "3.10.0"
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "references": [
+        {
+          "type": "ADVISORY",
+          "url": "https://nvd.nist.gov/vuln/detail/CVE-2026-12261"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/nltk/nltk/pull/3625"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/nltk/nltk/commit/7a5740af89feeb739193db766e11e85dfe78339c"
+        },
+        {
+          "type": "PACKAGE",
+          "url": "https://github.com/nltk/nltk"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/nltk/nltk/releases/tag/v3.10.0"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/pypa/advisory-database/tree/main/vulns/nltk/PYSEC-2026-3954.yaml"
+        },
+        {
+          "type": "WEB",
+          "url": "https://huntr.com/bounties/8b8c381e-08a8-4e4f-bb46-a320c96a364f"
+        }
+      ],
+      "source": "https://api.osv.dev/v1/vulns/GHSA-ffj6-66c4-86gw",
+      "related_advisories": [],
+      "status": "ok"
+    },
+    "fix_commit": {
+      "status": "ok",
+      "sha": "7a5740af89feeb739193db766e11e85dfe78339c",
+      "authored_at": "2026-06-26T15:11:28+05:30",
+      "committed_at": "2026-06-26T11:41:28+02:00",
+      "message": "fix: enforce package ownership during ZIP extraction (#3625)\n\n* fix: enforce package ownership during ZIP extraction (CVE-2026-12261)\n\nCross-package resource and model poisoning was possible because:\n\n1. _unzip_iter extracted into a shared subdir namespace, allowing\n   a package with subdir='taggers' to overwrite files belonging to\n   any other package in that namespace without path traversal.\n\n2. Integrity (size + sha256) was validated by _pkg_status() after\n   the archive was already committed and extracted, so poisoned\n   assets became live before any failure was surfaced.\n\nFix:\n- Add expected_root parameter to _unzip_iter(). Both validation\n  phases now reject any member whose top-level path component\n  does not match the owning package id. Cross-package writes are\n  blocked with a clear error message before any extraction occurs.\n- Validate size and sha256_checksum on the .tmp file before\n  os.replace(), failing closed and removing the temp file on\n  any mismatch.\n- Filesystem layout (zipdir = download_dir/subdir/) is preserved\n  so _pkg_status() and NLTK data loaders see no change.\n\nReported-by: Mohammad Favas S (@ibfavas) via huntr\n\n* style: apply pyupgrade and black formatting\n\n* fix: validate legacy MD5 checksums before extraction\n\n* test: add downloader ownership regression coverage",
+      "url": "https://github.com/nltk/nltk/commit/7a5740af89feeb739193db766e11e85dfe78339c"
+    },
+    "pull_requests": [
+      {
+        "status": "ok",
+        "number": 3625,
+        "url": "https://github.com/nltk/nltk/pull/3625",
+        "title": "fix: enforce package ownership during ZIP extraction",
+        "body": "## Summary\r\n\r\nFixes : Cross-Package Resource and Model Poisoning in `nltk.downloader`.\r\n\r\nReported via huntr: https://huntr.com/bounties/8b8c381e-08a8-4e4f-bb46-a320c96a364f\r\n\r\n---\r\n\r\n## Root Cause\r\n\r\nTwo flaws combined to allow cross-package model and corpus poisoning without path traversal:\r\n\r\n**1. No package ownership enforcement (CWE-284)**\r\n`_unzip_iter` extracted archives into the shared `download_dir/subdir/` namespace. A package declaring `subdir=\"taggers\"` could include members like `averaged_perceptron_tagger_eng/file.json` and overwrite a completely different package's files with no traversal sequences required.\r\n\r\n**2. Deferred integrity validation (CWE-494)**\r\nSize and `sha256_checksum` were checked by `_pkg_status()` after `os.replace()` and extraction had already made files live on disk.\r\n\r\n---\r\n\r\n## Why filesystem layout is preserved\r\n\r\n`_pkg_status()` derives the unzip directory as `filepath[:-4]` (e.g. `taggers/averaged_perceptron_tagger_eng`). NLTK data loaders also expect files at `taggers/averaged_perceptron_tagger_eng/file.json`. Changing `zipdir` to a package-isolated root would break both. The fix enforces ownership at the member level instead, leaving the layout unchanged.\r\n\r\n---\r\n\r\n## Fix\r\n\r\n**Member ownership enforcement** (`_unzip_iter`)\r\nAdded `expected_root` parameter. Both Phase 1 (pre-extraction) and Phase 2 (per-member re-validation) now reject any member whose top-level path component does not match the owning package id. An `evil-corpus` package cannot write `averaged_perceptron_tagger_eng/...` because `\"averaged_perceptron_tagger_eng\" != \"evil-corpus\"`.\r\n\r\n**Pre-extraction integrity** (`_download_package`)\r\nSize and `sha256_checksum` are verified against the `.tmp` file before `os.replace()`. On mismatch the temp file is removed and installation is aborted.\r\n\r\n---\r\n\r\n## Test results\r\n\r\nExisting downloader tests: 5/5 passed (`test_downloader.py`, `test_downloader_atomic.py`)\r\n\r\n| Security / Regression Test | Result |\r\n|---|---|\r\n| Cross-package overwrite blocked | ✓ PASS |\r\n| Integrity rejected before extraction | ✓ PASS |\r\n| Legitimate install + pos_tag works | ✓ PASS |\r\n| Package status correct after install | ✓ PASS |\r\n| Victim status unchanged after blocked attack | ✓ PASS |\r\n\r\n---\r\n\r\n**Affected:** nltk <= 3.9.4\r\n**CWE:** CWE-284 (Improper Access Control), CWE-494 (Download Without Integrity Check)",
+        "merged_at": "2026-06-26T09:41:28Z",
+        "merge_commit_sha": "7a5740af89feeb739193db766e11e85dfe78339c"
+      }
+    ],
+    "pull_requests_status": "ok",
+    "enriched_at": "2026-11-13T22:46:31+00:00",
+    "note": "Human-written context from OSV and the project's git history. Answer-bearing: never include in model prompts."
+  }
+}

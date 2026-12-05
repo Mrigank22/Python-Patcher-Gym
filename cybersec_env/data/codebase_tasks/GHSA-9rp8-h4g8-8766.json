@@ -1,0 +1,214 @@
+{
+  "id": "GHSA-9rp8-h4g8-8766",
+  "aliases": [
+    "CVE-2026-22251",
+    "PYSEC-2026-2052"
+  ],
+  "cwes": [
+    "CWE-200",
+    "CWE-922"
+  ],
+  "severity": "MODERATE",
+  "package": "wlc",
+  "repo": {
+    "owner": "WeblateOrg",
+    "name": "wlc",
+    "url": "https://github.com/WeblateOrg/wlc"
+  },
+  "base_commit": "89ba1666c302a39b014ace8b297a1112ddb24dd7",
+  "fix_commit": "aafdb507a9e66574ade1f68c50c4fe75dbe80797",
+  "python_requires": ">=3.10",
+  "changed_source_files": [
+    "wlc/config.py",
+    "wlc/main.py"
+  ],
+  "changed_test_files": [
+    "wlc/test_base.py",
+    "wlc/test_main.py"
+  ],
+  "source_patch": "diff --git a/wlc/config.py b/wlc/config.py\nindex 8fe6696..35dc0da 100644\n--- a/wlc/config.py\n+++ b/wlc/config.py\n@@ -8,32 +8,30 @@ from __future__ import annotations\n \n import os.path\n from configparser import NoOptionError, RawConfigParser\n-from typing import TYPE_CHECKING\n+from typing import cast\n \n-from xdg.BaseDirectory import load_config_paths  # type: ignore[import-untyped]\n+from xdg.BaseDirectory import load_first_config  # type: ignore[import-untyped]\n \n import wlc\n \n-if TYPE_CHECKING:\n-    from collections.abc import Generator\n-\n __all__ = [\"NoOptionError\", \"WeblateConfig\"]\n \n \n class WeblateConfig(RawConfigParser):\n     \"\"\"Configuration parser wrapper with defaults.\"\"\"\n \n-    def __init__(self, section=\"weblate\") -> None:\n+    def __init__(self, section: str = \"weblate\") -> None:\n         \"\"\"Construct WeblateConfig object.\"\"\"\n         super().__init__(delimiters=(\"=\",))\n-        self.section = section\n+        self.section: str = section\n+        self.cli_key: str | None = None\n+        self.cli_url: str | None = None\n         self.set_defaults()\n \n     def set_defaults(self) -> None:\n         \"\"\"Set default values.\"\"\"\n         self.add_section(\"keys\")\n         self.add_section(self.section)\n-        self.set(self.section, \"key\", \"\")\n         self.set(self.section, \"url\", wlc.API_URL)\n         self.set(self.section, \"retries\", \"0\")\n         self.set(self.section, \"timeout\", \"300\")\n@@ -44,23 +42,27 @@ class WeblateConfig(RawConfigParser):\n         self.set(self.section, \"backoff_factor\", \"0\")\n \n     @staticmethod\n-    def find_configs() -> Generator[str]:\n+    def find_config() -> str | None:\n         # Handle Windows specifically\n         for envname in (\"APPDATA\", \"LOCALAPPDATA\"):\n             if path := os.environ.get(envname):\n                 win_path = os.path.join(path, \"weblate.ini\")\n                 if os.path.exists(win_path):\n-                    yield win_path\n+                    return win_path\n \n         # Generic XDG paths\n-        yield from load_config_paths(\"weblate\")\n-        yield from load_config_paths(\"weblate.ini\")\n+        for filename in (\"weblate\", \"weblate.ini\"):\n+            if config := load_first_config(filename):\n+                return config\n+\n+        return None\n \n-    def load(self, path=None) -> None:\n+    def load(self, path: str | None = None) -> None:\n         \"\"\"Load configuration from XDG paths.\"\"\"\n         if path is None:\n-            path = list(self.find_configs())\n-        self.read(path)\n+            path = self.find_config()\n+        if path:\n+            self.read(path)\n \n         # Try reading from current dir\n         cwd = os.path.abspath(\".\")\n@@ -74,15 +76,10 @@ class WeblateConfig(RawConfigParser):\n             prev = cwd\n             cwd = os.path.dirname(cwd)\n \n-    def get_url_key(self):\n+    def get_url_key(self) -> tuple[str, str]:\n         \"\"\"Get API URL and key.\"\"\"\n-        url = self.get(self.section, \"url\")\n-        key = self.get(self.section, \"key\")\n-        if not key:\n-            try:\n-                key = self.get(\"keys\", url)\n-            except NoOptionError:\n-                key = \"\"\n+        url = self.cli_url or cast(\"str\", self.get(self.section, \"url\"))\n+        key = self.cli_key or cast(\"str\", self.get(\"keys\", url, fallback=\"\"))\n         return url, key\n \n     def get_request_options(self):\ndiff --git a/wlc/main.py b/wlc/main.py\nindex 9afec72..b0f276a 100644\n--- a/wlc/main.py\n+++ b/wlc/main.py\n@@ -794,10 +794,10 @@ def parse_settings(args, settings):\n         for section, key, value in settings:\n             config.set(section, key, value)\n \n-    for override in (\"key\", \"url\"):\n-        value = getattr(args, override)\n-        if value is not None:\n-            config.set(args.config_section, override, value)\n+    if args.key:\n+        config.cli_key = args.key\n+    if args.url:\n+        config.cli_url = args.url\n \n     return config\n \n",
+  "test_patch": "diff --git a/wlc/test_base.py b/wlc/test_base.py\nindex 6e0155c..6986797 100644\n--- a/wlc/test_base.py\n+++ b/wlc/test_base.py\n@@ -21,7 +21,7 @@ DATA_TEST_BASE = os.path.join(os.path.dirname(__file__), \"test_data\", \"api\")\n class ResponseHandler:\n     \"\"\"responses response handler.\"\"\"\n \n-    def __init__(self, body, filename, auth=False) -> None:\n+    def __init__(self, body: bytes, filename: str, auth: bool = False) -> None:\n         \"\"\"Construct response handler object.\"\"\"\n         self.body = body\n         self.filename = filename\n@@ -111,7 +111,9 @@ class ResponseHandler:\n         return digest.hexdigest()\n \n \n-def register_uri(path, domain=\"http://127.0.0.1:8000/api\", auth=False) -> None:\n+def register_uri(\n+    path: str, domain: str = \"http://127.0.0.1:8000/api\", auth: bool = False\n+) -> None:\n     \"\"\"Simplified URL registration.\"\"\"\n     filename = os.path.join(DATA_TEST_BASE, path.replace(\"/\", \"-\"))\n     url = f\"{domain}/{path}/\"\ndiff --git a/wlc/test_main.py b/wlc/test_main.py\nindex d13cd6c..e911d2e 100644\n--- a/wlc/test_main.py\n+++ b/wlc/test_main.py\n@@ -91,15 +91,16 @@ class TestSettings(CLITestBase):\n         self.assertIn(\"Hello\", output)\n \n     def test_config_key(self) -> None:\n-        \"\"\"Configuration using custom config file section and key set.\"\"\"\n+        \"\"\"Configuration using custom config file section and key set is ignored.\"\"\"\n         output = self.execute(\n             [\"--config\", TEST_CONFIG, \"--config-section\", \"withkey\", \"show\", \"acl\"],\n             settings=False,\n+            expected=1,\n         )\n-        self.assertIn(\"ACL\", output)\n+        self.assertIn(\"Error: You don't have permission to access this object\", output)\n \n     def test_config_appdata(self) -> None:\n-        \"\"\"Configuration using custom config file section and key set.\"\"\"\n+        \"\"\"Verify keys are loaded from the [keys] section in APPDATA-based config.\"\"\"\n         output = self.execute([\"show\", \"acl\"], settings=False, expected=1)\n         self.assertIn(\"You don't have permission to access this object\", output)\n         try:\n@@ -122,7 +123,6 @@ class TestSettings(CLITestBase):\n     def test_default_config_values(self) -> None:\n         \"\"\"Test default parser values.\"\"\"\n         config = WeblateConfig()\n-        self.assertEqual(config.get(\"weblate\", \"key\"), \"\")\n         self.assertEqual(config.get(\"weblate\", \"retries\"), \"0\")\n         self.assertEqual(config.get(\"weblate\", \"timeout\"), \"300\")\n         self.assertEqual(\n",
+  "summary": "Weblate wlc has insecure API key configuration",
+  "era": "post_cutoff",
+  "verified": true,
+  "instruction": "The package `wlc` has a security vulnerability (CWE-200, CWE-922). A regression test describing the required secure behaviour has been added to the repository. Modify the package source so the test passes while keeping existing behaviour intact. Do not edit tests.",
+  "f2p_tests": [
+    "wlc.test_main.TestSettings::test_config_key"
+  ],
+  "p2p_tests": [
+    "wlc.test_main.TestCommands::test_changes",
+    "wlc.test_main.TestCommands::test_cleanup",
+    "wlc.test_main.TestCommands::test_commit",
+    "wlc.test_main.TestCommands::test_delete",
+    "wlc.test_main.TestCommands::test_download",
+    "wlc.test_main.TestCommands::test_download_config",
+    "wlc.test_main.TestCommands::test_list_components",
+    "wlc.test_main.TestCommands::test_list_languages",
+    "wlc.test_main.TestCommands::test_list_projects",
+    "wlc.test_main.TestCommands::test_list_translations",
+    "wlc.test_main.TestCommands::test_locks",
+    "wlc.test_main.TestCommands::test_ls",
+    "wlc.test_main.TestCommands::test_pull",
+    "wlc.test_main.TestCommands::test_push",
+    "wlc.test_main.TestCommands::test_repo",
+    "wlc.test_main.TestCommands::test_reset",
+    "wlc.test_main.TestCommands::test_show",
+    "wlc.test_main.TestCommands::test_show_error",
+    "wlc.test_main.TestCommands::test_stats",
+    "wlc.test_main.TestCommands::test_upload",
+    "wlc.test_main.TestCommands::test_version_bare",
+    "wlc.test_main.TestErrors::test_commandline_missing_key",
+    "wlc.test_main.TestErrors::test_commandline_wrong_key",
+    "wlc.test_main.TestOutput::test_json_encoder",
+    "wlc.test_main.TestOutput::test_projects_csv",
+    "wlc.test_main.TestOutput::test_projects_html",
+    "wlc.test_main.TestOutput::test_projects_json",
+    "wlc.test_main.TestOutput::test_projects_text",
+    "wlc.test_main.TestOutput::test_version_csv",
+    "wlc.test_main.TestOutput::test_version_html",
+    "wlc.test_main.TestOutput::test_version_json",
+    "wlc.test_main.TestOutput::test_version_text",
+    "wlc.test_main.TestSettings::test_argv",
+    "wlc.test_main.TestSettings::test_commandline",
+    "wlc.test_main.TestSettings::test_config",
+    "wlc.test_main.TestSettings::test_config_cwd",
+    "wlc.test_main.TestSettings::test_config_section",
+    "wlc.test_main.TestSettings::test_debug",
+    "wlc.test_main.TestSettings::test_default_config_values",
+    "wlc.test_main.TestSettings::test_get_request_options",
+    "wlc.test_main.TestSettings::test_parsing",
+    "wlc.test_main.TestSettings::test_settings",
+    "wlc.test_main.TestSettings::test_stdout"
+  ],
+  "test_files": [
+    "wlc/test_base.py",
+    "wlc/test_main.py"
+  ],
+  "python": "3.10",
+  "n_before_pass": 44,
+  "n_after_pass": 44,
+  "stability": {
+    "runs": 3,
+    "f2p_dropped": 0,
+    "p2p_dropped": 0
+  },
+  "pip_freeze": [
+    "argcomplete==3.7.2",
+    "backports.asyncio.runner==1.2.0",
+    "certifi==2026.10.23",
+    "charset-normalizer==3.5.2",
+    "coverage==7.16.2",
+    "exceptiongroup==1.3.1",
+    "freezegun==1.5.5",
+    "idna==3.20",
+    "iniconfig==2.3.1",
+    "mock==5.2.0",
+    "nose==1.3.7",
+    "packaging==26.3",
+    "pip==23.0.1",
+    "pluggy==1.7.0",
+    "Pygments==2.21.0",
+    "pytest==9.0.2",
+    "pytest-asyncio==1.5.0",
+    "pytest-cov==7.0.0",
+    "pytest-github-actions-annotate-failures==0.3.0",
+    "pytest-mock==3.17.0",
+    "python-dateutil==3.0.0",
+    "pyxdg==0.28",
+    "PyYAML==6.0.3",
+    "requests==2.34.2",
+    "requests-mock==1.12.1",
+    "responses==0.25.8",
+    "setuptools==79.0.1",
+    "six==1.17.0",
+    "tomli==2.5.0",
+    "typing_extensions==4.16.0",
+    "tzdata==2026.6",
+    "urllib3==2.8.0",
+    "wheel==0.46.3"
+  ],
+  "reference": {
+    "schema": 1,
+    "advisory": {
+      "id": "GHSA-9rp8-h4g8-8766",
+      "summary": "Weblate wlc has insecure API key configuration",
+      "details": "### Impact\nHistorically, wlc supported providing unscoped API keys in the setting. This practice was discouraged for years, but the code was never removed. This might cause the API key to be used against different server.\n\n### Patches\n* https://github.com/WeblateOrg/wlc/pull/1098\n\n### Workarounds\nRemove unscoped `key` from wlc configuration. Only use URL-scoped keys in the `[keys]` sections.\n\n### References\nThis issue was reported to us by [wh1zee](https://hackerone.com/wh1zee) via HackerOne.",
+      "aliases": [
+        "CVE-2026-22251",
+        "PYSEC-2026-2052"
+      ],
+      "published": "2026-01-12T18:07:03Z",
+      "modified": "2026-07-07T17:56:08.031684451Z",
+      "severity": "MODERATE",
+      "cwe_ids": [
+        "CWE-200",
+        "CWE-922"
+      ],
+      "affected": [
+        {
+          "package": "wlc",
+          "ranges": [
+            {
+              "type": "ECOSYSTEM",
+              "events": [
+                {
+                  "introduced": "0"
+                },
+                {
+                  "fixed": "1.17.0"
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "references": [
+        {
+          "type": "WEB",
+          "url": "https://github.com/WeblateOrg/wlc/security/advisories/GHSA-9rp8-h4g8-8766"
+        },
+        {
+          "type": "ADVISORY",
+          "url": "https://nvd.nist.gov/vuln/detail/CVE-2026-22251"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/WeblateOrg/wlc/pull/1098"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/WeblateOrg/wlc/commit/aafdb507a9e66574ade1f68c50c4fe75dbe80797"
+        },
+        {
+          "type": "PACKAGE",
+          "url": "https://github.com/WeblateOrg/wlc"
+        }
+      ],
+      "source": "https://api.osv.dev/v1/vulns/GHSA-9rp8-h4g8-8766",
+      "related_advisories": [],
+      "status": "ok"
+    },
+    "fix_commit": {
+      "status": "ok",
+      "sha": "aafdb507a9e66574ade1f68c50c4fe75dbe80797",
+      "authored_at": "2026-01-07T16:50:58+01:00",
+      "committed_at": "2026-01-07T17:15:51+01:00",
+      "message": "fix(config): avoid loading key from system-wide settings\n\nThis was discouraged for years and is a bad security practice that might\ncause token leaking to a different server.",
+      "url": "https://github.com/WeblateOrg/wlc/commit/aafdb507a9e66574ade1f68c50c4fe75dbe80797"
+    },
+    "pull_requests": [
+      {
+        "status": "ok",
+        "number": 1098,
+        "url": "https://github.com/WeblateOrg/wlc/pull/1098",
+        "title": "fix(config): avoid loading key from system-wide settings",
+        "body": "This was discouraged for years and is a bad security practice that might cause token leaking to a different server.\r\n\r\n<!--\r\n♥ Thank you for submitting a pull request. ♥\r\n\r\nWe will review it in a timely manner, but please follow the CI checks to see\r\nany problems it might discover.\r\n\r\nWant to make a perfect pull request?\r\n\r\n• Keep the pull request reasonably sized. Creating more pull requests is sometimes better.\r\n• Describe what the pull request does and what issues it does address.\r\n• Ensure that lint and unit tests pass.\r\n• Add tests that prove that the fix is effective or that the new feature works.\r\n• Describe any new features or changed behavior in the documentation.\r\n-->\r\n",
+        "merged_at": "2026-01-07T16:15:51Z",
+        "merge_commit_sha": "aafdb507a9e66574ade1f68c50c4fe75dbe80797"
+      }
+    ],
+    "pull_requests_status": "ok",
+    "enriched_at": "2026-11-13T13:58:19+00:00",
+    "note": "Human-written context from OSV and the project's git history. Answer-bearing: never include in model prompts."
+  }
+}

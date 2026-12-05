@@ -1,0 +1,313 @@
+{
+  "id": "GHSA-33pv-vcgh-jfg9",
+  "aliases": [
+    "CVE-2023-28837",
+    "PYSEC-2023-56"
+  ],
+  "cwes": [
+    "CWE-400",
+    "CWE-770"
+  ],
+  "severity": "MODERATE",
+  "package": "wagtail",
+  "repo": {
+    "owner": "wagtail",
+    "name": "wagtail",
+    "url": "https://github.com/wagtail/wagtail"
+  },
+  "base_commit": "eefc3381d37b476791610e5d30594fae443f33af",
+  "fix_commit": "3c0c64642b9e5b8d28b111263c7f4bddad6c3880",
+  "python_requires": ">=3.7",
+  "changed_source_files": [
+    "wagtail/documents/models.py",
+    "wagtail/images/models.py",
+    "wagtail/utils/file.py"
+  ],
+  "changed_test_files": [
+    "wagtail/documents/tests/test_models.py",
+    "wagtail/images/tests/test_models.py",
+    "wagtail/tests/test_utils.py"
+  ],
+  "source_patch": "diff --git a/wagtail/documents/models.py b/wagtail/documents/models.py\nindex a5309df..cb792f7 100644\n--- a/wagtail/documents/models.py\n+++ b/wagtail/documents/models.py\n@@ -1,4 +1,3 @@\n-import hashlib\n import os.path\n import urllib\n from contextlib import contextmanager\n@@ -15,6 +14,7 @@ from taggit.managers import TaggableManager\n from wagtail.models import CollectionMember, ReferenceIndex\n from wagtail.search import index\n from wagtail.search.queryset import SearchableQuerySetMixin\n+from wagtail.utils.file import hash_filelike\n \n \n class DocumentQuerySet(SearchableQuerySetMixin, models.QuerySet):\n@@ -122,14 +122,13 @@ class AbstractDocument(CollectionMember, index.Indexed, models.Model):\n \n         return self.file_size\n \n-    def _set_file_hash(self, file_contents):\n-        self.file_hash = hashlib.sha1(file_contents).hexdigest()\n+    def _set_file_hash(self):\n+        with self.open_file() as f:\n+            self.file_hash = hash_filelike(f)\n \n     def get_file_hash(self):\n         if self.file_hash == \"\":\n-            with self.open_file() as f:\n-                self._set_file_hash(f.read())\n-\n+            self._set_file_hash()\n             self.save(update_fields=[\"file_hash\"])\n \n         return self.file_hash\n@@ -141,7 +140,7 @@ class AbstractDocument(CollectionMember, index.Indexed, models.Model):\n         self.file_size = self.file.size\n \n         # Set new document file hash\n-        self._set_file_hash(self.file.read())\n+        self._set_file_hash()\n         self.file.seek(0)\n \n     def __str__(self):\ndiff --git a/wagtail/images/models.py b/wagtail/images/models.py\nindex 6b05f5a..fc968a8 100644\n--- a/wagtail/images/models.py\n+++ b/wagtail/images/models.py\n@@ -38,6 +38,7 @@ from wagtail.images.rect import Rect\n from wagtail.models import CollectionMember, ReferenceIndex\n from wagtail.search import index\n from wagtail.search.queryset import SearchableQuerySetMixin\n+from wagtail.utils.file import hash_filelike\n \n logger = logging.getLogger(\"wagtail.images\")\n \n@@ -267,14 +268,13 @@ class AbstractImage(ImageFileMixin, CollectionMember, index.Indexed, models.Mode\n \n     objects = ImageQuerySet.as_manager()\n \n-    def _set_file_hash(self, file_contents):\n-        self.file_hash = hashlib.sha1(file_contents).hexdigest()\n+    def _set_file_hash(self):\n+        with self.open_file() as f:\n+            self.file_hash = hash_filelike(f)\n \n     def get_file_hash(self):\n         if self.file_hash == \"\":\n-            with self.open_file() as f:\n-                self._set_file_hash(f.read())\n-\n+            self._set_file_hash()\n             self.save(update_fields=[\"file_hash\"])\n \n         return self.file_hash\n@@ -286,7 +286,7 @@ class AbstractImage(ImageFileMixin, CollectionMember, index.Indexed, models.Mode\n         self.file_size = self.file.size\n \n         # Set new image file hash\n-        self._set_file_hash(self.file.read())\n+        self._set_file_hash()\n         self.file.seek(0)\n \n     def get_upload_to(self, filename):\ndiff --git a/wagtail/utils/file.py b/wagtail/utils/file.py\nnew file mode 100644\nindex 0000000..cb0a706\n--- /dev/null\n+++ b/wagtail/utils/file.py\n@@ -0,0 +1,35 @@\n+from hashlib import sha1\n+from io import UnsupportedOperation\n+\n+from django.utils.encoding import force_bytes\n+\n+HASH_READ_SIZE = 65536  # 64k\n+\n+\n+def hash_filelike(filelike):\n+    \"\"\"\n+    Compute the hash of a file-like object, without loading it all into memory.\n+    \"\"\"\n+    file_pos = 0\n+    if hasattr(filelike, \"tell\"):\n+        file_pos = filelike.tell()\n+\n+    try:\n+        # Reset file handler to the start of the file so we hash it all\n+        filelike.seek(0)\n+    except (AttributeError, UnsupportedOperation):\n+        pass\n+\n+    hasher = sha1()\n+    while True:\n+        data = filelike.read(HASH_READ_SIZE)\n+        if not data:\n+            break\n+        # Use `force_bytes` to account for files opened as text\n+        hasher.update(force_bytes(data))\n+\n+    if hasattr(filelike, \"seek\"):\n+        # Reset the file handler to where it was before\n+        filelike.seek(file_pos)\n+\n+    return hasher.hexdigest()\n",
+  "test_patch": "diff --git a/wagtail/documents/tests/test_models.py b/wagtail/documents/tests/test_models.py\nindex eecb512..2a1a2d6 100644\n--- a/wagtail/documents/tests/test_models.py\n+++ b/wagtail/documents/tests/test_models.py\n@@ -126,6 +126,19 @@ class TestDocumentFilenameProperties(TestCase):\n             \"application/octet-stream\", self.extensionless_document.content_type\n         )\n \n+    def test_file_hash(self):\n+        self.assertEqual(\n+            self.document.get_file_hash(), \"7d8c4778b182e4f3bd442408c64a6e22a4b0ed85\"\n+        )\n+        self.assertEqual(\n+            self.pdf_document.get_file_hash(),\n+            \"7d8c4778b182e4f3bd442408c64a6e22a4b0ed85\",\n+        )\n+        self.assertEqual(\n+            self.extensionless_document.get_file_hash(),\n+            \"7d8c4778b182e4f3bd442408c64a6e22a4b0ed85\",\n+        )\n+\n     def test_content_disposition(self):\n         self.assertEqual(\n             \"\"\"attachment; filename=example.doc; filename*=UTF-8''example.doc\"\"\",\ndiff --git a/wagtail/images/tests/test_models.py b/wagtail/images/tests/test_models.py\nindex b6cc71e..58a5581 100644\n--- a/wagtail/images/tests/test_models.py\n+++ b/wagtail/images/tests/test_models.py\n@@ -112,6 +112,11 @@ class TestImage(TestCase):\n         with self.assertRaises(SourceImageIOError):\n             self.image.get_file_size()\n \n+    def test_file_hash(self):\n+        self.assertEqual(\n+            self.image.get_file_hash(), \"4dd0211870e130b7e1690d2ec53c499a54a48fef\"\n+        )\n+\n \n class TestImageQuerySet(TestCase):\n     def test_search_method(self):\ndiff --git a/wagtail/tests/test_utils.py b/wagtail/tests/test_utils.py\nindex 2987d5d..acf397e 100644\n--- a/wagtail/tests/test_utils.py\n+++ b/wagtail/tests/test_utils.py\n@@ -1,8 +1,11 @@\n # -*- coding: utf-8 -*\n import pickle\n+from io import BytesIO, StringIO\n+from pathlib import Path\n \n from django.contrib.contenttypes.models import ContentType\n from django.core.exceptions import ImproperlyConfigured, SuspiciousOperation\n+from django.core.files.uploadedfile import SimpleUploadedFile\n from django.test import SimpleTestCase, TestCase, override_settings\n from django.utils.text import slugify\n from django.utils.translation import _trans\n@@ -23,6 +26,7 @@ from wagtail.coreutils import (\n     string_to_ascii,\n )\n from wagtail.models import Page, Site\n+from wagtail.utils.file import hash_filelike\n from wagtail.utils.utils import deep_update\n \n \n@@ -508,3 +512,58 @@ class TestDeepUpdate(TestCase):\n                 \"starship\": \"enterprise\",\n             },\n         )\n+\n+\n+class HashFileLikeTestCase(SimpleTestCase):\n+    test_file = Path.cwd() / \"LICENSE\"\n+\n+    def test_hashes_io(self):\n+        self.assertEqual(\n+            hash_filelike(BytesIO(b\"test\")), \"a94a8fe5ccb19ba61c4c0873d391e987982fbbd3\"\n+        )\n+        self.assertEqual(\n+            hash_filelike(StringIO(\"test\")), \"a94a8fe5ccb19ba61c4c0873d391e987982fbbd3\"\n+        )\n+\n+    def test_hashes_file(self):\n+        with self.test_file.open(mode=\"r\") as f:\n+            self.assertEqual(\n+                hash_filelike(f), \"9e58400061ca660ef7b5c94338a5205627c77eda\"\n+            )\n+\n+    def test_hashes_file_bytes(self):\n+        with self.test_file.open(mode=\"rb\") as f:\n+            self.assertEqual(\n+                hash_filelike(f), \"9e58400061ca660ef7b5c94338a5205627c77eda\"\n+            )\n+\n+    def test_hashes_django_uploaded_file(self):\n+        \"\"\"\n+        Check Django's file shims can be hashed as-is.\n+        `SimpleUploadedFile` inherits the base `UploadedFile`, but is easiest to test against\n+        \"\"\"\n+        self.assertEqual(\n+            hash_filelike(SimpleUploadedFile(\"example.txt\", b\"test\")),\n+            \"a94a8fe5ccb19ba61c4c0873d391e987982fbbd3\",\n+        )\n+\n+    def test_hashes_large_file(self):\n+        class FakeLargeFile:\n+            \"\"\"\n+            A class that pretends to be a huge file (~1.3GB)\n+            \"\"\"\n+\n+            def __init__(self):\n+                self.iterations = 20000\n+\n+            def read(self, bytes):\n+                self.iterations -= 1\n+                if not self.iterations:\n+                    return b\"\"\n+\n+                return b\"A\" * bytes\n+\n+        self.assertEqual(\n+            hash_filelike(FakeLargeFile()),\n+            \"187cc1db32624dccace20d042f6d631f1a483020\",\n+        )\n",
+  "summary": "Wagtail vulnerable to denial-of-service via memory exhaustion when uploading large files",
+  "era": "recent",
+  "verified": true,
+  "instruction": "The package `wagtail` has a security vulnerability (CWE-400, CWE-770). A regression test describing the required secure behaviour has been added to the repository. Modify the package source so the test passes while keeping existing behaviour intact. Do not edit tests.",
+  "f2p_tests": [
+    "wagtail.documents.tests.test_models.TestGetDocumentModel::test_custom_get_document_model",
+    "wagtail.documents.tests.test_models.TestGetDocumentModel::test_custom_get_document_model_string",
+    "wagtail.documents.tests.test_models.TestGetDocumentModel::test_get_document_model_at_import_time",
+    "wagtail.documents.tests.test_models.TestGetDocumentModel::test_invalid_get_document_model",
+    "wagtail.documents.tests.test_models.TestGetDocumentModel::test_standard_get_document_model",
+    "wagtail.documents.tests.test_models.TestGetDocumentModel::test_standard_get_document_model_string",
+    "wagtail.documents.tests.test_models.TestGetDocumentModel::test_unknown_get_document_model",
+    "wagtail.tests.test_utils.HashFileLikeTestCase::test_hashes_django_uploaded_file",
+    "wagtail.tests.test_utils.HashFileLikeTestCase::test_hashes_file",
+    "wagtail.tests.test_utils.HashFileLikeTestCase::test_hashes_file_bytes",
+    "wagtail.tests.test_utils.HashFileLikeTestCase::test_hashes_io",
+    "wagtail.tests.test_utils.HashFileLikeTestCase::test_hashes_large_file",
+    "wagtail.tests.test_utils.TestAcceptsKwarg::test_accepts_kwarg",
+    "wagtail.tests.test_utils.TestCamelCaseToUnderscore::test_camelcase_to_underscore",
+    "wagtail.tests.test_utils.TestCautiousSlugify::test_behaves_same_as_slugify_for_latin_chars",
+    "wagtail.tests.test_utils.TestCautiousSlugify::test_escapes_non_latin_chars",
+    "wagtail.tests.test_utils.TestDeepUpdate::test_deep_update",
+    "wagtail.tests.test_utils.TestGetContentLanguages::test_can_be_a_translation_proxy",
+    "wagtail.tests.test_utils.TestGetContentLanguages::test_can_be_different_to_django_languages",
+    "wagtail.tests.test_utils.TestGetContentLanguages::test_get_content_languages",
+    "wagtail.tests.test_utils.TestGetContentLanguages::test_must_be_subset_of_django_languages",
+    "wagtail.tests.test_utils.TestGetSupportedContentLanguageVariant::test_get_supported_content_language_variant",
+    "wagtail.tests.test_utils.TestGetSupportedContentLanguageVariant::test_uses_wagtail_content_languages",
+    "wagtail.tests.test_utils.TestGetSupportedContentLanguageVariantWithI18nFalse::test_language_code_not_in_languages",
+    "wagtail.tests.test_utils.TestGetSupportedContentLanguageVariantWithI18nFalse::test_lookup_language_with_i18n_false",
+    "wagtail.tests.test_utils.TestInvokeViaAttributeShortcut::test_basic",
+    "wagtail.tests.test_utils.TestInvokeViaAttributeShortcut::test_pickleability",
+    "wagtail.tests.test_utils.TestMultigetattr::test_multigetattr",
+    "wagtail.tests.test_utils.TestSafeSnakeCase::test_strings_with__non_latin_chars",
+    "wagtail.tests.test_utils.TestSafeSnakeCase::test_strings_with_latin_chars",
+    "wagtail.tests.test_utils.TestStringToAscii::test_string_to_ascii"
+  ],
+  "p2p_tests": [],
+  "test_files": [
+    "wagtail/documents/tests/test_models.py",
+    "wagtail/images/tests/test_models.py",
+    "wagtail/tests/test_utils.py"
+  ],
+  "python": "3.11",
+  "n_before_pass": 0,
+  "n_after_pass": 31,
+  "stability": {
+    "runs": 3,
+    "f2p_dropped": 0,
+    "p2p_dropped": 0
+  },
+  "pip_freeze": [
+    "anyascii==0.3.3",
+    "asgiref==3.13.0",
+    "attrs==26.1.0",
+    "azure-common==1.1.28",
+    "azure-core==1.41.0",
+    "beautifulsoup4==4.11.2",
+    "black==22.3.0",
+    "boltons==21.0.0",
+    "botocore==1.19.63",
+    "bracex==3.2.2",
+    "certifi==2026.10.23",
+    "chardet==7.7.0",
+    "charset-normalizer==3.5.2",
+    "click==8.5.1",
+    "click-option-group==0.5.9",
+    "colorama==0.4.6",
+    "coverage==7.17.3",
+    "curlylint==0.13.1",
+    "defusedxml==0.7.1",
+    "Django==4.0.10",
+    "django-filter==22.1",
+    "django-modelcluster==6.3",
+    "django-pattern-library==0.7.0",
+    "django-permissionedforms==0.1",
+    "django-taggit==3.1.0",
+    "django-treebeard==4.7.1",
+    "djangorestframework==3.15.1",
+    "djhtml==1.5.2",
+    "doc8==0.8.1",
+    "docutils==0.23",
+    "draftjs-exporter==2.1.7",
+    "elasticsearch==5.5.3",
+    "et_xmlfile==2.0.0",
+    "face==26.0.1",
+    "factory_boy==3.3.3",
+    "Faker==40.54.0",
+    "filetype==1.2.0",
+    "flake8==7.5.0",
+    "flake8-assertive==2.0.0",
+    "flake8-blind-except==0.1.1",
+    "flake8-comprehensions==3.8.0",
+    "flake8-print==5.0.0",
+    "freezegun==1.5.5",
+    "glom==22.1.0",
+    "html5lib==1.1",
+    "idna==3.20",
+    "iniconfig==2.3.1",
+    "isodate==0.7.2",
+    "isort==5.6.4",
+    "Jinja2==3.1.6",
+    "jmespath==0.10.0",
+    "jsonschema-specifications==2025.9.1",
+    "l18n==2021.3",
+    "Markdown==3.11.3",
+    "MarkupSafe==3.0.4",
+    "mccabe==0.7.0",
+    "mock==5.2.0",
+    "mypy_extensions==1.2.0",
+    "nose==1.3.7",
+    "oauthlib==4.0.1",
+    "openpyxl==3.1.5",
+    "packaging==26.3",
+    "parsy==1.1.0",
+    "pathspec==0.12.1",
+    "peewee==3.19.0",
+    "Pillow==9.5.0",
+    "pip==24.0",
+    "platformdirs==4.14.5",
+    "pluggy==1.7.0",
+    "polib==1.2.0",
+    "pycodestyle==2.15.0",
+    "pyflakes==4.1.0",
+    "Pygments==2.21.0",
+    "pyparsing==3.3.3",
+    "pytest==9.2.0",
+    "pytest-asyncio==1.5.0",
+    "pytest-mock==3.17.0",
+    "python-dateutil==2.9.0.post0",
+    "python-lsp-jsonrpc==1.0.0",
+    "pytz==2026.6",
+    "PyYAML==6.0.3",
+    "referencing==0.37.0",
+    "requests==2.34.2",
+    "requests-mock==1.12.1",
+    "requests-oauthlib==2.0.0",
+    "responses==0.26.3",
+    "restructuredtext_lint==2.0.2",
+    "rpds-py==2026.9.1",
+    "ruamel.yaml==0.17.40",
+    "ruamel.yaml.clib==0.2.15",
+    "setuptools==79.0.1",
+    "six==1.17.0",
+    "soupsieve==4.1",
+    "sqlparse==0.6.1",
+    "stevedore==5.10.0",
+    "telepath==0.3.1",
+    "toml==0.10.2",
+    "tomli==2.0.2",
+    "tqdm==4.70.1",
+    "typing_extensions==4.16.0",
+    "ujson==6.1.0",
+    "urllib3==1.26.20",
+    "wcmatch==8.5.2",
+    "webencodings==0.6.1",
+    "wheel==0.46.3",
+    "Willow==1.5.3"
+  ],
+  "reference": {
+    "schema": 1,
+    "advisory": {
+      "id": "GHSA-33pv-vcgh-jfg9",
+      "summary": "Wagtail vulnerable to denial-of-service via memory exhaustion when uploading large files",
+      "details": "### Impact\n\nA memory exhaustion bug exists in Wagtail's handling of uploaded images and documents. For both images and documents, files are loaded into memory during upload for additional processing. A user with access to upload images or documents through the Wagtail admin interface could upload a file so large that it results in a crash or denial of service.\n\nThe vulnerability is not exploitable by an ordinary site visitor without access to the Wagtail admin. It can only be exploited by admin users with permission to upload images or documents.\n\nImage uploads are [restricted to 10MB by default](https://docs.wagtail.org/en/stable/reference/settings.html#wagtailimages-max-upload-size), however this validation only happens on the frontend and on the backend after the vulnerable code. \n\n### Patches\n\nPatched versions have been released as Wagtail 4.1.4 (for the LTS 4.1 branch) and Wagtail 4.2.2 (for the current 4.2 branch).\n\n### Workarounds\n\nSite owners who are unable to upgrade to the new versions are encouraged to add extra protections outside of Wagtail to limit the size of uploaded files. Exactly how this is done will vary based on your hosting environment, but here are a few references for common setups:\n\n- Nginx: [`client_max_body_size`](https://nginx.org/en/docs/http/ngx_http_core_module.html#client_max_body_size)\n- Apache: [`LimitRequestBody`](https://httpd.apache.org/docs/2.4/mod/core.html#limitrequestbody)\n- Cloudflare: Already [imposes a limit of 100MB - 500MB](https://developers.cloudflare.com/cache/about/default-cache-behavior#customization-options-and-limitations) depending on plan\n- CloudFront: [`SizeConstraint`](https://docs.aws.amazon.com/waf/latest/APIReference/API_SizeConstraintStatement.html)\n- Traefik: [`traefik.http.middlewares.limit.buffering.maxRequestBodyBytes`](https://doc.traefik.io/traefik/middlewares/http/buffering/#maxrequestbodybytes)\n\nThe changes themselves are deep inside Wagtail, making patching incredibly difficult.",
+      "aliases": [
+        "CVE-2023-28837",
+        "PYSEC-2023-56"
+      ],
+      "published": "2023-04-03T19:18:09Z",
+      "modified": "2026-09-10T03:49:53.230639651Z",
+      "severity": "MODERATE",
+      "cwe_ids": [
+        "CWE-400",
+        "CWE-770"
+      ],
+      "affected": [
+        {
+          "package": "wagtail",
+          "ranges": [
+            {
+              "type": "ECOSYSTEM",
+              "events": [
+                {
+                  "introduced": "4.2"
+                },
+                {
+                  "fixed": "4.2.2"
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "package": "wagtail",
+          "ranges": [
+            {
+              "type": "ECOSYSTEM",
+              "events": [
+                {
+                  "introduced": "0"
+                },
+                {
+                  "fixed": "4.1.4"
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "references": [
+        {
+          "type": "WEB",
+          "url": "https://github.com/wagtail/wagtail/security/advisories/GHSA-33pv-vcgh-jfg9"
+        },
+        {
+          "type": "ADVISORY",
+          "url": "https://nvd.nist.gov/vuln/detail/CVE-2023-28837"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/wagtail/wagtail/commit/3c0c64642b9e5b8d28b111263c7f4bddad6c3880"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/wagtail/wagtail/commit/c9d2fcd650a88d76ae122646142245e5927a9165"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/wagtail/wagtail/commit/cfa11bbe00dbe7ce8cd4c0bbfe2a898a690df2bf"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/wagtail/wagtail/commit/d4022310cbe497993459c3136311467c7ac6329a"
+        },
+        {
+          "type": "WEB",
+          "url": "https://docs.wagtail.org/en/stable/reference/settings.html#wagtailimages-max-upload-size"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/pypa/advisory-database/tree/main/vulns/wagtail/PYSEC-2023-56.yaml"
+        },
+        {
+          "type": "PACKAGE",
+          "url": "https://github.com/wagtail/wagtail"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/wagtail/wagtail/releases/tag/v4.1.4"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/wagtail/wagtail/releases/tag/v4.2.2"
+        }
+      ],
+      "source": "https://api.osv.dev/v1/vulns/GHSA-33pv-vcgh-jfg9",
+      "related_advisories": [
+        {
+          "id": "PYSEC-2023-56",
+          "summary": "",
+          "details": "Wagtail is an open source content management system built on Django. Prior to versions 4.1.4 and 4.2.2, a memory exhaustion bug exists in Wagtail's handling of uploaded images and documents. For both images and documents, files are loaded into memory during upload for additional processing. A user with access to upload images or documents through the Wagtail admin interface could upload a file so large that it results in a crash of denial of service. The vulnerability is not exploitable by an ordinary site visitor without access to the Wagtail admin. It can only be exploited by admin users with permission to upload images or documents. Image uploads are restricted to 10MB by default, however this validation only happens on the frontend and on the backend after the vulnerable code. Patched versions have been released as Wagtail 4.1.4 and Wagtail 4.2.2). Site owners who are unable to upgrade to the new versions are encouraged to add extra protections outside of Wagtail to limit the size of uploaded files.",
+          "source": "https://api.osv.dev/v1/vulns/PYSEC-2023-56"
+        }
+      ],
+      "status": "ok"
+    },
+    "fix_commit": {
+      "status": "ok",
+      "sha": "3c0c64642b9e5b8d28b111263c7f4bddad6c3880",
+      "authored_at": "2023-03-10T11:16:56Z",
+      "committed_at": "2023-04-03T12:41:18+02:00",
+      "message": "Don't load images / documents into memory when calculating their hash\n\nThis can be done in chunks, which prevents crashes when uploading large files.",
+      "url": "https://github.com/wagtail/wagtail/commit/3c0c64642b9e5b8d28b111263c7f4bddad6c3880"
+    },
+    "pull_requests": [],
+    "pull_requests_status": "ok",
+    "enriched_at": "2026-11-13T19:11:07+00:00",
+    "note": "Human-written context from OSV and the project's git history. Answer-bearing: never include in model prompts."
+  }
+}

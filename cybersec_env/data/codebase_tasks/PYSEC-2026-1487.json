@@ -1,0 +1,302 @@
+{
+  "id": "PYSEC-2026-1487",
+  "aliases": [
+    "CVE-2025-12058",
+    "GHSA-mq84-hjqx-cwf2",
+    "GHSA-qg93-c7p6-gg7f"
+  ],
+  "cwes": [
+    "unknown"
+  ],
+  "severity": "CVSS:4.0/AV:A/AC:H/AT:P/PR:L/UI:P/VC:H/VI:L/VA:L/SC:H/SI:L/SA:L/E:X/CR:X/IR:X/AR:X/MAV:X/MAC:X/MAT:X/MPR:X/MUI:X/MVC:X/MVI:X/MVA:X/MSC:X/MSI:X/MSA:X/S:X/AU:X/R:X/V:X/RE:X/U:X",
+  "package": "keras",
+  "repo": {
+    "owner": "keras-team",
+    "name": "keras",
+    "url": "https://github.com/keras-team/keras"
+  },
+  "base_commit": "a6345cdb240e9a65b1f4765d1f449de02ad46538",
+  "fix_commit": "61ac8c1e51862c471dee7b49029c356f55531487",
+  "python_requires": ">=3.10",
+  "changed_source_files": [
+    "keras/src/layers/preprocessing/index_lookup.py"
+  ],
+  "changed_test_files": [
+    "keras/src/layers/preprocessing/string_lookup_test.py"
+  ],
+  "source_patch": "diff --git a/keras/src/layers/preprocessing/index_lookup.py b/keras/src/layers/preprocessing/index_lookup.py\nindex 3fe55a0..74c095b 100644\n--- a/keras/src/layers/preprocessing/index_lookup.py\n+++ b/keras/src/layers/preprocessing/index_lookup.py\n@@ -4,6 +4,7 @@ import numpy as np\n \n from keras.src import backend\n from keras.src.layers.layer import Layer\n+from keras.src.saving import serialization_lib\n from keras.src.utils import argument_validation\n from keras.src.utils import numerical_utils\n from keras.src.utils import tf_utils\n@@ -178,7 +179,12 @@ class IndexLookup(Layer):\n         self.vocabulary_dtype = tf.as_dtype(vocabulary_dtype).name\n         self._frozen_vocab_size = kwargs.pop(\"vocabulary_size\", None)\n \n-        self.input_vocabulary = vocabulary\n+        # Remember original `vocabulary` as `input_vocabulary` for serialization\n+        # via `get_config`. However, if `vocabulary` is a file path or a URL, we\n+        # serialize the vocabulary as an asset and clear the original path/URL.\n+        self.input_vocabulary = (\n+            vocabulary if not isinstance(vocabulary, str) else None\n+        )\n         self.input_idf_weights = idf_weights\n \n         # We set this hidden attr to\n@@ -382,6 +388,18 @@ class IndexLookup(Layer):\n             )\n \n         if isinstance(vocabulary, str):\n+            if serialization_lib.in_safe_mode():\n+                raise ValueError(\n+                    \"Requested the loading of a vocabulary file outside of the \"\n+                    \"model archive. This carries a potential risk of loading \"\n+                    \"arbitrary and sensitive files and thus it is disallowed \"\n+                    \"by default. If you trust the source of the artifact, you \"\n+                    \"can override this error by passing `safe_mode=False` to \"\n+                    \"the loading function, or calling \"\n+                    \"`keras.config.enable_unsafe_deserialization(). \"\n+                    f\"Vocabulary file: '{vocabulary}'\"\n+                )\n+\n             if not tf.io.gfile.exists(vocabulary):\n                 raise ValueError(\n                     f\"Vocabulary file {vocabulary} does not exist.\"\n",
+  "test_patch": "diff --git a/keras/src/layers/preprocessing/string_lookup_test.py b/keras/src/layers/preprocessing/string_lookup_test.py\nindex 307591d..ba1b0bc 100644\n--- a/keras/src/layers/preprocessing/string_lookup_test.py\n+++ b/keras/src/layers/preprocessing/string_lookup_test.py\n@@ -1,9 +1,13 @@\n+import os\n+\n import numpy as np\n import pytest\n from tensorflow import data as tf_data\n \n from keras.src import backend\n from keras.src import layers\n+from keras.src import models\n+from keras.src import saving\n from keras.src import testing\n from keras.src.ops import convert_to_tensor\n \n@@ -19,6 +23,40 @@ class StringLookupTest(testing.TestCase):\n             mask_token=\"[MASK]\",\n         )\n         self.run_class_serialization_test(layer)\n+        self.assertEqual(layer.get_config()[\"vocabulary\"], [\"a\", \"b\", \"c\"])\n+\n+    def test_vocabulary_file(self):\n+        temp_dir = self.get_temp_dir()\n+        vocab_path = os.path.join(temp_dir, \"vocab.txt\")\n+        with open(vocab_path, \"w\") as file:\n+            file.write(\"a\\nb\\nc\\n\")\n+\n+        layer = layers.StringLookup(\n+            output_mode=\"int\",\n+            vocabulary=vocab_path,\n+            oov_token=\"[OOV]\",\n+            mask_token=\"[MASK]\",\n+            name=\"index\",\n+        )\n+        self.assertEqual(\n+            [str(v) for v in layer.get_vocabulary()],\n+            [\"[MASK]\", \"[OOV]\", \"a\", \"b\", \"c\"],\n+        )\n+        self.assertIsNone(layer.get_config().get(\"vocabulary\", None))\n+\n+        # Make sure vocabulary comes from the archive, not the original file.\n+        os.remove(vocab_path)\n+\n+        model = models.Sequential([layer])\n+        model_path = os.path.join(temp_dir, \"test_model.keras\")\n+        model.save(model_path)\n+\n+        reloaded_model = saving.load_model(model_path)\n+        reloaded_layer = reloaded_model.get_layer(\"index\")\n+        self.assertEqual(\n+            [str(v) for v in reloaded_layer.get_vocabulary()],\n+            [\"[MASK]\", \"[OOV]\", \"a\", \"b\", \"c\"],\n+        )\n \n     def test_adapt_flow(self):\n         layer = layers.StringLookup(\n",
+  "summary": "Keras is vulnerable to arbitrary local file loading and Server-Side Request Forgery",
+  "era": "post_cutoff",
+  "verified": true,
+  "instruction": "The package `keras` has a security vulnerability (unknown). A regression test describing the required secure behaviour has been added to the repository. Modify the package source so the test passes while keeping existing behaviour intact. Do not edit tests.",
+  "f2p_tests": [
+    "keras.src.layers.preprocessing.string_lookup_test.StringLookupTest::test_vocabulary_file"
+  ],
+  "p2p_tests": [
+    "keras.src.layers.preprocessing.string_lookup_test.StringLookupTest::test_adapt_flow",
+    "keras.src.layers.preprocessing.string_lookup_test.StringLookupTest::test_config",
+    "keras.src.layers.preprocessing.string_lookup_test.StringLookupTest::test_fixed_vocabulary",
+    "keras.src.layers.preprocessing.string_lookup_test.StringLookupTest::test_set_vocabulary",
+    "keras.src.layers.preprocessing.string_lookup_test.StringLookupTest::test_sparse_inputs",
+    "keras.src.layers.preprocessing.string_lookup_test.StringLookupTest::test_tensor_as_vocab",
+    "keras.src.layers.preprocessing.string_lookup_test.StringLookupTest::test_tf_data_compatibility"
+  ],
+  "test_files": [
+    "keras/src/layers/preprocessing/string_lookup_test.py"
+  ],
+  "python": "3.10",
+  "n_before_pass": 7,
+  "n_after_pass": 8,
+  "stability": {
+    "runs": 3,
+    "f2p_dropped": 0,
+    "p2p_dropped": 0
+  },
+  "pip_freeze": [
+    "absl-py==2.5.1",
+    "aiofiles==25.1.0",
+    "aiohappyeyeballs==2.7.1",
+    "aiohttp==3.14.5",
+    "aiosignal==1.4.0",
+    "array_record==0.8.1",
+    "astunparse==1.6.3",
+    "async-timeout==5.0.1",
+    "attrs==26.1.0",
+    "backports.asyncio.runner==1.2.0",
+    "build==1.6.1",
+    "certifi==2026.10.23",
+    "cffi==2.1.1",
+    "cfgv==3.5.0",
+    "charset-normalizer==3.5.2",
+    "cheroot==11.1.2",
+    "chex==0.1.90",
+    "cloudpickle==3.1.2",
+    "coloredlogs==15.0.1",
+    "coverage==7.16.2",
+    "cryptography==50.0.2",
+    "decorator==5.3.1",
+    "distlib==0.4.4",
+    "dm-tree==0.1.10",
+    "duckdb==1.5.6",
+    "etils==1.13.0",
+    "exceptiongroup==1.3.1",
+    "filelock==4.1.0",
+    "fire==0.7.1",
+    "flatbuffers==25.12.19",
+    "flax==0.10.4",
+    "freezegun==1.5.5",
+    "frozenlist==1.8.0",
+    "fsspec==2026.9.0",
+    "gast==0.7.0",
+    "gcsfs==2026.10.1",
+    "google-api-core==2.33.0",
+    "google-auth==2.62.2",
+    "google-auth-oauthlib==1.5.0",
+    "google-cloud-core==2.8.0",
+    "google-cloud-storage==3.17.1",
+    "google-cloud-storage-control==1.12.0",
+    "google-crc32c==1.9.0",
+    "google-pasta==0.2.0",
+    "google-resumable-media==2.11.0",
+    "googleapis-common-protos==1.75.0",
+    "grain==0.2.13",
+    "grpc-google-iam-v1==0.14.4",
+    "grpcio==1.85.1",
+    "grpcio-status==1.71.2",
+    "gviz-api==1.10.0",
+    "h5py==3.16.0",
+    "humanfriendly==10.0",
+    "humanize==4.16.0",
+    "identify==2.6.20",
+    "idna==3.20",
+    "importlib_resources==7.1.0",
+    "iniconfig==2.3.1",
+    "jaraco.functools==4.6.0",
+    "jax==0.5.0",
+    "jaxlib==0.5.0",
+    "Jinja2==3.1.6",
+    "joblib==1.6.0",
+    "libclang==18.1.1",
+    "Markdown==3.10.3",
+    "markdown-it-py==4.3.0",
+    "MarkupSafe==3.0.4",
+    "mdurl==0.1.2",
+    "ml_dtypes==0.6.0",
+    "mock==5.2.0",
+    "more-itertools==11.1.0",
+    "mpmath==1.3.0",
+    "msgpack==1.2.4",
+    "multidict==7.1.0",
+    "namex==0.1.0",
+    "nest-asyncio==1.6.0",
+    "networkx==3.4.2",
+    "nodeenv==1.12.0",
+    "nose==1.3.7",
+    "numpy==2.0.2",
+    "oauthlib==4.0.1",
+    "onnx==1.22.0",
+    "onnx-ir==1.1.0",
+    "onnxruntime==1.23.2",
+    "onnxscript==0.7.2",
+    "openvino==2026.4.1",
+    "openvino-telemetry==2025.2.0",
+    "opt_einsum==3.4.0",
+    "optax==0.2.5",
+    "optree==0.20.0",
+    "orbax-checkpoint==0.11.24",
+    "packaging==26.3",
+    "pandas==2.3.3",
+    "pillow==12.3.0",
+    "pip==23.0.1",
+    "platformdirs==4.12.4",
+    "pluggy==1.7.0",
+    "pre_commit==4.6.2",
+    "propcache==0.5.4",
+    "proto-plus==1.28.2",
+    "protobuf==5.29.6",
+    "pyasn1==0.6.5",
+    "pyasn1_modules==0.4.2",
+    "pycparser==3.11",
+    "Pygments==2.21.0",
+    "pyproject_hooks==1.3.3",
+    "pytest==9.2.0",
+    "pytest-asyncio==1.5.0",
+    "pytest-cov==7.1.0",
+    "pytest-mock==3.17.0",
+    "python-dateutil==3.0.0",
+    "python-discovery==1.9.5",
+    "pytz==2026.6",
+    "PyYAML==6.0.3",
+    "requests==2.34.2",
+    "requests-mock==1.12.1",
+    "requests-oauthlib==2.0.0",
+    "responses==0.26.3",
+    "rich==15.0.0",
+    "ruff==0.17.5",
+    "scikit-learn==1.7.2",
+    "scipy==1.15.3",
+    "setuptools==79.0.1",
+    "simplejson==4.3.0",
+    "six==1.17.0",
+    "sympy==1.13.1",
+    "tensorboard==2.18.0",
+    "tensorboard-data-server==0.7.2",
+    "tensorboard_plugin_profile==2.24.2",
+    "tensorflow-io-gcs-filesystem==0.37.1",
+    "tensorflow_cpu==2.18.1",
+    "tensorstore==0.1.78",
+    "termcolor==3.3.0",
+    "tf2onnx==1.17.0",
+    "threadpoolctl==3.8.0",
+    "tomli==2.5.0",
+    "toolz==1.2.0",
+    "torch==2.6.0+cpu",
+    "torch-xla==2.6.0",
+    "treescope==0.1.11",
+    "typing_extensions==4.16.0",
+    "tzdata==2026.6",
+    "urllib3==2.8.0",
+    "virtualenv==21.15.6",
+    "Werkzeug==3.1.9",
+    "wheel==0.46.3",
+    "wrapt==2.5.2",
+    "xprof==2.24.2",
+    "yarl==1.25.1",
+    "zipp==4.1.2"
+  ],
+  "reference": {
+    "schema": 1,
+    "advisory": {
+      "id": "PYSEC-2026-1487",
+      "summary": "Keras is vulnerable to arbitrary local file loading and Server-Side Request Forgery",
+      "details": "The Keras.Model.load_model method, including when executed with the intended security mitigation safe_mode=True, is vulnerable to arbitrary local file loading and Server-Side Request Forgery (SSRF).\n\n\nThis vulnerability stems from the way the StringLookup layer is handled during model loading from a specially crafted .keras archive. The constructor for the StringLookup layer accepts a vocabulary argument that can specify a local file path or a remote file path.\n\n  *  Arbitrary Local File Read: An attacker can create a malicious .keras file that embeds a local path in the StringLookup layer's configuration. When the model is loaded, Keras will attempt to read the content of the specified local file and incorporate it into the model state (e.g., retrievable via get_vocabulary()), allowing an attacker to read arbitrary local files on the hosting system.\n\n\n  *  Server-Side Request Forgery (SSRF): Keras utilizes tf.io.gfile for file operations. Since tf.io.gfile supports remote filesystem handlers (such as GCS and HDFS) and HTTP/HTTPS protocols, the same mechanism can be leveraged to fetch content from arbitrary network endpoints on the server's behalf, resulting in an SSRF condition.\n\n\nThe security issue is that the feature allowing external path loading was not properly restricted by the safe_mode=True flag, which was intended to prevent such unintended data access.",
+      "aliases": [
+        "CVE-2025-12058",
+        "GHSA-mq84-hjqx-cwf2",
+        "GHSA-qg93-c7p6-gg7f"
+      ],
+      "published": "2026-07-07T16:03:08.498075Z",
+      "modified": "2026-07-07T17:57:32.006640385Z",
+      "severity": null,
+      "cwe_ids": [],
+      "affected": [
+        {
+          "package": "keras",
+          "ranges": [
+            {
+              "type": "ECOSYSTEM",
+              "events": [
+                {
+                  "introduced": "0"
+                },
+                {
+                  "fixed": "3.12.0"
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "references": [
+        {
+          "type": "WEB",
+          "url": "https://github.com/keras-team/keras/security/advisories/GHSA-qg93-c7p6-gg7f"
+        },
+        {
+          "type": "ADVISORY",
+          "url": "https://nvd.nist.gov/vuln/detail/CVE-2025-12058"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/keras-team/keras/pull/21751"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/keras-team/keras/commit/61ac8c1e51862c471dee7b49029c356f55531487"
+        },
+        {
+          "type": "PACKAGE",
+          "url": "https://github.com/keras-team/keras"
+        },
+        {
+          "type": "WEB",
+          "url": "https://www.cve.org/CVERecord?id=CVE-2025-12058"
+        },
+        {
+          "type": "PACKAGE",
+          "url": "https://pypi.org/project/keras"
+        },
+        {
+          "type": "ADVISORY",
+          "url": "https://github.com/advisories/GHSA-mq84-hjqx-cwf2"
+        }
+      ],
+      "source": "https://api.osv.dev/v1/vulns/PYSEC-2026-1487",
+      "related_advisories": [],
+      "status": "ok"
+    },
+    "fix_commit": {
+      "status": "ok",
+      "sha": "61ac8c1e51862c471dee7b49029c356f55531487",
+      "authored_at": "2025-10-17T16:15:58-07:00",
+      "committed_at": "2025-10-17T16:15:58-07:00",
+      "message": "`StringLookup` & `IntegerLookup` now save vocabulary loaded from file (#21751)\n\nin the `.keras` archive when they are initialized with a path to a vocabulary file. This makes the `.keras` archive fully self contained.\n\nThis was already the behavior when using either `set_vocabulary` or `adapt`. Simply, this behavior was extended to the case when `__init__` is called with a vocabulary file.\n\nNote that this is technically a breaking change. Previously, upon doing `keras.saving.load_model`, it would be looking up the vocabulary file at the exact same path as when originally constructed.\n\nAlso disallow loading an arbitrary vocabulary file during model loading with `safe_mode=True` since the vocabulary file should now come from the archive.",
+      "url": "https://github.com/keras-team/keras/commit/61ac8c1e51862c471dee7b49029c356f55531487"
+    },
+    "pull_requests": [
+      {
+        "status": "ok",
+        "number": 21751,
+        "url": "https://github.com/keras-team/keras/pull/21751",
+        "title": "`StringLookup` & `IntegerLookup` now save vocabulary loaded from file",
+        "body": "in the `.keras` archive when they are initialized with a path to a vocabulary file. This makes the `.keras` archive fully self contained.\r\n\r\nThis was already the behavior when using either `set_vocabulary(path)` or `adapt`. Simply, this behavior was extended to the case when `__init__` is called with a vocabulary file.\r\n\r\nNote that this is technically a breaking change. Previously, upon doing `keras.saving.load_model`, it would be looking up the vocabulary file at the exact same path as when originally constructed.\r\n\r\nAlso disallow loading an arbitrary vocabulary file during model loading with `safe_mode=True` since the vocabulary file should now come from the archive.",
+        "merged_at": "2025-10-17T23:15:58Z",
+        "merge_commit_sha": "61ac8c1e51862c471dee7b49029c356f55531487"
+      }
+    ],
+    "pull_requests_status": "ok",
+    "enriched_at": "2026-11-14T10:41:03+00:00",
+    "note": "Human-written context from OSV and the project's git history. Answer-bearing: never include in model prompts."
+  }
+}

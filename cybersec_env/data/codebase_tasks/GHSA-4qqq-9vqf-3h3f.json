@@ -1,0 +1,202 @@
+{
+  "id": "GHSA-4qqq-9vqf-3h3f",
+  "aliases": [
+    "CVE-2024-1968",
+    "PYSEC-2024-258"
+  ],
+  "cwes": [
+    "CWE-200"
+  ],
+  "severity": "MODERATE",
+  "package": "scrapy",
+  "repo": {
+    "owner": "scrapy",
+    "name": "scrapy",
+    "url": "https://github.com/scrapy/scrapy"
+  },
+  "base_commit": "bb948af00babe545a7fb52700f4ba1424d206677",
+  "fix_commit": "1d0502f25bbe55a22899af915623fda1aaeb9dd8",
+  "python_requires": ">=3.8",
+  "changed_source_files": [
+    "scrapy/downloadermiddlewares/redirect.py"
+  ],
+  "changed_test_files": [
+    "tests/test_downloadermiddleware_redirect.py"
+  ],
+  "source_patch": "diff --git a/scrapy/downloadermiddlewares/redirect.py b/scrapy/downloadermiddlewares/redirect.py\nindex 3176ed9..36bd9a8 100644\n--- a/scrapy/downloadermiddlewares/redirect.py\n+++ b/scrapy/downloadermiddlewares/redirect.py\n@@ -20,14 +20,38 @@ def _build_redirect_request(source_request, *, url, **kwargs):\n     has_cookie_header = \"Cookie\" in redirect_request.headers\n     has_authorization_header = \"Authorization\" in redirect_request.headers\n     if has_cookie_header or has_authorization_header:\n-        source_request_netloc = urlparse_cached(source_request).netloc\n-        redirect_request_netloc = urlparse_cached(redirect_request).netloc\n-        if source_request_netloc != redirect_request_netloc:\n-            if has_cookie_header:\n-                del redirect_request.headers[\"Cookie\"]\n-            # https://fetch.spec.whatwg.org/#ref-for-cors-non-wildcard-request-header-name\n-            if has_authorization_header:\n-                del redirect_request.headers[\"Authorization\"]\n+        default_ports = {\"http\": 80, \"https\": 443}\n+\n+        parsed_source_request = urlparse_cached(source_request)\n+        source_scheme, source_host, source_port = (\n+            parsed_source_request.scheme,\n+            parsed_source_request.hostname,\n+            parsed_source_request.port\n+            or default_ports.get(parsed_source_request.scheme),\n+        )\n+\n+        parsed_redirect_request = urlparse_cached(redirect_request)\n+        redirect_scheme, redirect_host, redirect_port = (\n+            parsed_redirect_request.scheme,\n+            parsed_redirect_request.hostname,\n+            parsed_redirect_request.port\n+            or default_ports.get(parsed_redirect_request.scheme),\n+        )\n+\n+        if has_cookie_header and (\n+            (source_scheme != redirect_scheme and redirect_scheme != \"https\")\n+            or source_host != redirect_host\n+        ):\n+            del redirect_request.headers[\"Cookie\"]\n+\n+        # https://fetch.spec.whatwg.org/#ref-for-cors-non-wildcard-request-header-name\n+        if has_authorization_header and (\n+            source_scheme != redirect_scheme\n+            or source_host != redirect_host\n+            or source_port != redirect_port\n+        ):\n+            del redirect_request.headers[\"Authorization\"]\n+\n     return redirect_request\n \n \n",
+  "test_patch": "diff --git a/tests/test_downloadermiddleware_redirect.py b/tests/test_downloadermiddleware_redirect.py\nindex 83ff259..2036783 100644\n--- a/tests/test_downloadermiddleware_redirect.py\n+++ b/tests/test_downloadermiddleware_redirect.py\n@@ -247,13 +247,18 @@ class RedirectMiddlewareTest(unittest.TestCase):\n         perc_encoded_utf8_url = \"http://scrapytest.org/a%C3%A7%C3%A3o\"\n         self.assertEqual(perc_encoded_utf8_url, req_result.url)\n \n-    def test_cross_domain_header_dropping(self):\n+    def test_cross_origin_header_dropping(self):\n         safe_headers = {\"A\": \"B\"}\n+        cookie_header = {\"Cookie\": \"a=b\"}\n+        authorization_header = {\"Authorization\": \"Bearer 123456\"}\n+\n         original_request = Request(\n             \"https://example.com\",\n-            headers={\"Cookie\": \"a=b\", \"Authorization\": \"a\", **safe_headers},\n+            headers={**safe_headers, **cookie_header, **authorization_header},\n         )\n \n+        # Redirects to the same origin (same scheme, same domain, same port)\n+        # keep all headers.\n         internal_response = Response(\n             \"https://example.com\",\n             headers={\"Location\": \"https://example.com/a\"},\n@@ -265,6 +270,71 @@ class RedirectMiddlewareTest(unittest.TestCase):\n         self.assertIsInstance(internal_redirect_request, Request)\n         self.assertEqual(original_request.headers, internal_redirect_request.headers)\n \n+        # Redirects to the same origin (same scheme, same domain, same port)\n+        # keep all headers also when the scheme is http.\n+        http_request = Request(\n+            \"http://example.com\",\n+            headers={**safe_headers, **cookie_header, **authorization_header},\n+        )\n+        http_response = Response(\n+            \"http://example.com\",\n+            headers={\"Location\": \"http://example.com/a\"},\n+            status=301,\n+        )\n+        http_redirect_request = self.mw.process_response(\n+            http_request, http_response, self.spider\n+        )\n+        self.assertIsInstance(http_redirect_request, Request)\n+        self.assertEqual(http_request.headers, http_redirect_request.headers)\n+\n+        # For default ports, whether the port is explicit or implicit does not\n+        # affect the outcome, it is still the same origin.\n+        to_explicit_port_response = Response(\n+            \"https://example.com\",\n+            headers={\"Location\": \"https://example.com:443/a\"},\n+            status=301,\n+        )\n+        to_explicit_port_redirect_request = self.mw.process_response(\n+            original_request, to_explicit_port_response, self.spider\n+        )\n+        self.assertIsInstance(to_explicit_port_redirect_request, Request)\n+        self.assertEqual(\n+            original_request.headers, to_explicit_port_redirect_request.headers\n+        )\n+\n+        # For default ports, whether the port is explicit or implicit does not\n+        # affect the outcome, it is still the same origin.\n+        to_implicit_port_response = Response(\n+            \"https://example.com:433\",\n+            headers={\"Location\": \"https://example.com/a\"},\n+            status=301,\n+        )\n+        to_implicit_port_redirect_request = self.mw.process_response(\n+            original_request, to_implicit_port_response, self.spider\n+        )\n+        self.assertIsInstance(to_implicit_port_redirect_request, Request)\n+        self.assertEqual(\n+            original_request.headers, to_implicit_port_redirect_request.headers\n+        )\n+\n+        # A port change drops the Authorization header because the origin\n+        # changes, but keeps the Cookie header because the domain remains the\n+        # same.\n+        different_port_response = Response(\n+            \"https://example.com\",\n+            headers={\"Location\": \"https://example.com:8080/a\"},\n+            status=301,\n+        )\n+        different_port_redirect_request = self.mw.process_response(\n+            original_request, different_port_response, self.spider\n+        )\n+        self.assertIsInstance(different_port_redirect_request, Request)\n+        self.assertEqual(\n+            {**safe_headers, **cookie_header},\n+            different_port_redirect_request.headers.to_unicode_dict(),\n+        )\n+\n+        # A domain change drops both the Authorization and the Cookie header.\n         external_response = Response(\n             \"https://example.com\",\n             headers={\"Location\": \"https://example.org/a\"},\n@@ -278,6 +348,46 @@ class RedirectMiddlewareTest(unittest.TestCase):\n             safe_headers, external_redirect_request.headers.to_unicode_dict()\n         )\n \n+        # A scheme upgrade (http → https) drops the Authorization header\n+        # because the origin changes, but keeps the Cookie header because the\n+        # domain remains the same.\n+        upgrade_response = Response(\n+            \"http://example.com\",\n+            headers={\"Location\": \"https://example.com/a\"},\n+            status=301,\n+        )\n+        upgrade_redirect_request = self.mw.process_response(\n+            http_request, upgrade_response, self.spider\n+        )\n+        self.assertIsInstance(upgrade_redirect_request, Request)\n+        self.assertEqual(\n+            {**safe_headers, **cookie_header},\n+            upgrade_redirect_request.headers.to_unicode_dict(),\n+        )\n+\n+        # A scheme downgrade (https → http) drops the Authorization header\n+        # because the origin changes, and the Cookie header because its value\n+        # cannot indicate whether the cookies were secure (HTTPS-only) or not.\n+        #\n+        # Note: If the Cookie header is set by the cookie management\n+        # middleware, as recommended in the docs, the dropping of Cookie on\n+        # scheme downgrade is not an issue, because the cookie management\n+        # middleware will add again the Cookie header to the new request if\n+        # appropriate.\n+        downgrade_response = Response(\n+            \"https://example.com\",\n+            headers={\"Location\": \"http://example.com/a\"},\n+            status=301,\n+        )\n+        downgrade_redirect_request = self.mw.process_response(\n+            original_request, downgrade_response, self.spider\n+        )\n+        self.assertIsInstance(downgrade_redirect_request, Request)\n+        self.assertEqual(\n+            safe_headers,\n+            downgrade_redirect_request.headers.to_unicode_dict(),\n+        )\n+\n \n class MetaRefreshMiddlewareTest(unittest.TestCase):\n     def setUp(self):\n",
+  "summary": "Scrapy leaks the authorization header on same-domain but cross-origin redirects",
+  "era": "recent",
+  "verified": true,
+  "instruction": "The package `scrapy` has a security vulnerability (CWE-200). A regression test describing the required secure behaviour has been added to the repository. Modify the package source so the test passes while keeping existing behaviour intact. Do not edit tests.",
+  "f2p_tests": [
+    "tests.test_downloadermiddleware_redirect.RedirectMiddlewareTest::test_cross_origin_header_dropping"
+  ],
+  "p2p_tests": [
+    "tests.test_downloadermiddleware_redirect.MetaRefreshMiddlewareTest::test_ignore_tags_1_x_list",
+    "tests.test_downloadermiddleware_redirect.MetaRefreshMiddlewareTest::test_ignore_tags_default",
+    "tests.test_downloadermiddleware_redirect.MetaRefreshMiddlewareTest::test_max_redirect_times",
+    "tests.test_downloadermiddleware_redirect.MetaRefreshMiddlewareTest::test_meta_refresh",
+    "tests.test_downloadermiddleware_redirect.MetaRefreshMiddlewareTest::test_meta_refresh_trough_posted_request",
+    "tests.test_downloadermiddleware_redirect.MetaRefreshMiddlewareTest::test_meta_refresh_with_high_interval",
+    "tests.test_downloadermiddleware_redirect.MetaRefreshMiddlewareTest::test_priority_adjust",
+    "tests.test_downloadermiddleware_redirect.MetaRefreshMiddlewareTest::test_redirect_reasons",
+    "tests.test_downloadermiddleware_redirect.MetaRefreshMiddlewareTest::test_redirect_urls",
+    "tests.test_downloadermiddleware_redirect.MetaRefreshMiddlewareTest::test_ttl",
+    "tests.test_downloadermiddleware_redirect.RedirectMiddlewareTest::test_dont_redirect",
+    "tests.test_downloadermiddleware_redirect.RedirectMiddlewareTest::test_latin1_location",
+    "tests.test_downloadermiddleware_redirect.RedirectMiddlewareTest::test_max_redirect_times",
+    "tests.test_downloadermiddleware_redirect.RedirectMiddlewareTest::test_priority_adjust",
+    "tests.test_downloadermiddleware_redirect.RedirectMiddlewareTest::test_redirect_302",
+    "tests.test_downloadermiddleware_redirect.RedirectMiddlewareTest::test_redirect_302_head",
+    "tests.test_downloadermiddleware_redirect.RedirectMiddlewareTest::test_redirect_302_relative",
+    "tests.test_downloadermiddleware_redirect.RedirectMiddlewareTest::test_redirect_3xx_permanent",
+    "tests.test_downloadermiddleware_redirect.RedirectMiddlewareTest::test_redirect_reasons",
+    "tests.test_downloadermiddleware_redirect.RedirectMiddlewareTest::test_redirect_urls",
+    "tests.test_downloadermiddleware_redirect.RedirectMiddlewareTest::test_request_meta_handling",
+    "tests.test_downloadermiddleware_redirect.RedirectMiddlewareTest::test_spider_handling",
+    "tests.test_downloadermiddleware_redirect.RedirectMiddlewareTest::test_ttl",
+    "tests.test_downloadermiddleware_redirect.RedirectMiddlewareTest::test_utf8_location"
+  ],
+  "test_files": [
+    "tests/test_downloadermiddleware_redirect.py"
+  ],
+  "python": "3.8",
+  "n_before_pass": 24,
+  "n_after_pass": 25,
+  "stability": {
+    "runs": 3,
+    "f2p_dropped": 0,
+    "p2p_dropped": 0
+  },
+  "pip_freeze": [
+    "attrs==25.3.0",
+    "Automat==24.8.1",
+    "certifi==2026.10.23",
+    "cffi==1.17.1",
+    "charset-normalizer==3.5.2",
+    "constantly==23.10.4",
+    "cryptography==47.0.0",
+    "cssselect==1.2.0",
+    "defusedxml==0.7.1",
+    "exceptiongroup==1.3.1",
+    "filelock==3.16.1",
+    "freezegun==1.5.5",
+    "hyperlink==21.0.0",
+    "idna==3.15",
+    "Incremental==24.11.0",
+    "iniconfig==2.1.0",
+    "itemadapter==0.9.0",
+    "itemloaders==1.3.2",
+    "jmespath==1.0.1",
+    "lxml==6.1.3",
+    "mock==5.2.0",
+    "nose==1.3.7",
+    "packaging==26.2",
+    "parsel==1.9.1",
+    "pip==23.0.1",
+    "pluggy==1.5.0",
+    "Protego==0.3.1",
+    "pycparser==2.23",
+    "PyDispatcher==2.0.7",
+    "pyOpenSSL==26.2.0",
+    "pytest==8.3.5",
+    "pytest-asyncio==0.24.0",
+    "pytest-mock==3.14.1",
+    "python-dateutil==3.0.0",
+    "PyYAML==6.0.3",
+    "queuelib==1.7.0",
+    "requests==2.32.4",
+    "requests-file==3.0.1",
+    "requests-mock==1.12.1",
+    "responses==0.26.3",
+    "service-identity==26.1.0",
+    "setuptools==57.5.0",
+    "six==1.17.0",
+    "tldextract==5.1.2",
+    "tomli==2.5.0",
+    "Twisted==25.5.0",
+    "typing_extensions==4.13.2",
+    "tzdata==2026.6",
+    "urllib3==2.2.3",
+    "w3lib==2.2.1",
+    "wheel==0.44.0",
+    "zope.interface==7.2"
+  ],
+  "reference": {
+    "schema": 1,
+    "advisory": {
+      "id": "GHSA-4qqq-9vqf-3h3f",
+      "summary": "Scrapy leaks the authorization header on same-domain but cross-origin redirects",
+      "details": "### Impact\n\nSince version 2.11.1, Scrapy drops the `Authorization` header when a request is redirected to a different domain. However, it keeps the header if the domain remains the same but the scheme (http/https) or the port change, all scenarios where the header should also be dropped.\n\nIn the context of a man-in-the-middle attack, this could be used to get access to the value of that `Authorization` header\n\n### Patches\n\nUpgrade to Scrapy 2.11.2.\n\n### Workarounds\n\nThere is no easy workaround for unpatched versions of Scrapy. You can replace the built-in redirect middlewares with custom ones patched for this issue, but you have to patch them yourself, manually.\n\n### References\n\nThis security issue was reported and fixed by @szarny at https://huntr.com/bounties/27f6a021-a891-446a-ada5-0226d619dd1a/.\n",
+      "aliases": [
+        "CVE-2024-1968",
+        "PYSEC-2024-258"
+      ],
+      "published": "2024-05-14T20:14:33Z",
+      "modified": "2025-07-15T18:12:02.837491Z",
+      "severity": "MODERATE",
+      "cwe_ids": [
+        "CWE-200"
+      ],
+      "affected": [
+        {
+          "package": "scrapy",
+          "ranges": [
+            {
+              "type": "ECOSYSTEM",
+              "events": [
+                {
+                  "introduced": "0"
+                },
+                {
+                  "fixed": "2.11.2"
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "references": [
+        {
+          "type": "WEB",
+          "url": "https://github.com/scrapy/scrapy/security/advisories/GHSA-4qqq-9vqf-3h3f"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/scrapy/scrapy/commit/1d0502f25bbe55a22899af915623fda1aaeb9dd8"
+        },
+        {
+          "type": "PACKAGE",
+          "url": "https://github.com/scrapy/scrapy"
+        },
+        {
+          "type": "WEB",
+          "url": "https://huntr.com/bounties/27f6a021-a891-446a-ada5-0226d619dd1a"
+        }
+      ],
+      "source": "https://api.osv.dev/v1/vulns/GHSA-4qqq-9vqf-3h3f",
+      "related_advisories": [
+        {
+          "id": "PYSEC-2024-258",
+          "summary": "",
+          "details": "In scrapy/scrapy, an issue was identified where the Authorization header is not removed during redirects that only change the scheme (e.g., HTTPS to HTTP) but remain within the same domain. This behavior contravenes the Fetch standard, which mandates the removal of Authorization headers in cross-origin requests when the scheme, host, or port changes. Consequently, when a redirect downgrades from HTTPS to HTTP, the Authorization header may be inadvertently exposed in plaintext, leading to potential sensitive information disclosure to unauthorized actors. The flaw is located in the _build_redirect_request function of the redirect middleware.",
+          "source": "https://api.osv.dev/v1/vulns/PYSEC-2024-258"
+        }
+      ],
+      "status": "ok"
+    },
+    "fix_commit": {
+      "status": "ok",
+      "sha": "1d0502f25bbe55a22899af915623fda1aaeb9dd8",
+      "authored_at": "2024-05-13T19:51:49+02:00",
+      "committed_at": "2024-05-13T19:51:49+02:00",
+      "message": "Merge branch 'advisory-fix' into 2.11",
+      "url": "https://github.com/scrapy/scrapy/commit/1d0502f25bbe55a22899af915623fda1aaeb9dd8"
+    },
+    "pull_requests": [],
+    "pull_requests_status": "ok",
+    "enriched_at": "2026-11-13T22:46:15+00:00",
+    "note": "Human-written context from OSV and the project's git history. Answer-bearing: never include in model prompts."
+  }
+}

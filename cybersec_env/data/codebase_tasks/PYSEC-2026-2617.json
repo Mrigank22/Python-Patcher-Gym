@@ -1,0 +1,170 @@
+{
+  "id": "PYSEC-2026-2617",
+  "aliases": [
+    "CVE-2026-44307",
+    "GHSA-2h4p-vjrc-8xpq"
+  ],
+  "cwes": [
+    "unknown"
+  ],
+  "severity": "CVSS:4.0/AV:N/AC:L/AT:N/PR:N/UI:N/VC:H/VI:N/VA:N/SC:N/SI:N/SA:N",
+  "package": "mako",
+  "repo": {
+    "owner": "sqlalchemy",
+    "name": "mako",
+    "url": "https://github.com/sqlalchemy/mako"
+  },
+  "base_commit": "4ae11bd1289b2873153f3525a0dd6fffd6ee8ad8",
+  "fix_commit": "72e10c573ca0fbcbddd4455abca8ce92a61780d7",
+  "python_requires": "",
+  "changed_source_files": [
+    "mako/lookup.py",
+    "mako/template.py"
+  ],
+  "changed_test_files": [
+    "test/test_lookup.py"
+  ],
+  "source_patch": "diff --git a/mako/lookup.py b/mako/lookup.py\nindex 1a431c8..fae03af 100644\n--- a/mako/lookup.py\n+++ b/mako/lookup.py\n@@ -241,7 +241,7 @@ class TemplateLookup(TemplateCollection):\n             else:\n                 return self._collection[uri]\n         except KeyError as e:\n-            u = re.sub(r\"^\\/+\", \"\", uri)\n+            u = re.sub(r\"^\\/+\", \"\", uri.replace(\"\\\\\", \"/\"))\n             for dir_ in self.directories:\n                 # make sure the path seperators are posix - os.altsep is empty\n                 # on POSIX and cannot be used.\ndiff --git a/mako/template.py b/mako/template.py\nindex d8ebc94..d85a7f5 100644\n--- a/mako/template.py\n+++ b/mako/template.py\n@@ -259,7 +259,7 @@ class Template:\n             self.module_id = \"memory:\" + hex(id(self))\n             self.uri = self.module_id\n \n-        u_norm = self.uri.lstrip(\"/\")\n+        u_norm = self.uri.replace(\"\\\\\", \"/\").lstrip(\"/\")\n         u_norm = os.path.normpath(u_norm)\n         if u_norm.startswith(\"..\"):\n             raise exceptions.TemplateLookupException(\n",
+  "test_patch": "diff --git a/test/test_lookup.py b/test/test_lookup.py\nindex 2f7cdf0..3d338ee 100644\n--- a/test/test_lookup.py\n+++ b/test/test_lookup.py\n@@ -168,6 +168,46 @@ class LookupTest:\n                 \"///\" + rel,\n             )\n \n+    def test_dont_accept_relative_outside_of_root_via_backslash(self):\n+        \"\"\"test that backslash traversal URI can't bypass the\n+        path traversal check\"\"\"\n+        with tempfile.TemporaryDirectory() as base:\n+            tmpl_dir = os.path.join(base, \"app\", \"templates\")\n+            os.makedirs(tmpl_dir)\n+            with open(os.path.join(tmpl_dir, \"index.html\"), \"w\") as f:\n+                f.write(\"Hello\")\n+\n+            secret = os.path.join(base, \"secrets\", \"creds.txt\")\n+            os.makedirs(os.path.dirname(secret))\n+            with open(secret, \"w\") as f:\n+                f.write(\"SECRET_KEY=supersecret123\")\n+\n+            tl = lookup.TemplateLookup(directories=[tmpl_dir])\n+            rel = os.path.relpath(secret, tmpl_dir).replace(\"/\", \"\\\\\")\n+\n+            assert_raises_message(\n+                exceptions.TemplateLookupException,\n+                \"cannot be relative outside of the root path\",\n+                tl.get_template,\n+                rel,\n+            )\n+\n+            # with leading backslash\n+            assert_raises_message(\n+                exceptions.TemplateLookupException,\n+                \"cannot be relative outside of the root path\",\n+                tl.get_template,\n+                \"\\\\\" + rel,\n+            )\n+\n+            # with leading forward slash\n+            assert_raises_message(\n+                exceptions.TemplateLookupException,\n+                \"cannot be relative outside of the root path\",\n+                tl.get_template,\n+                \"/\" + rel,\n+            )\n+\n     def test_checking_against_bad_filetype(self):\n         with tempfile.TemporaryDirectory() as tempdir:\n             tl = lookup.TemplateLookup(directories=[tempdir])\n",
+  "summary": "Mako vulnerable to path traversal via backslash URI on Windows in TemplateLookup",
+  "era": "post_cutoff",
+  "verified": true,
+  "instruction": "The package `mako` has a security vulnerability (unknown). A regression test describing the required secure behaviour has been added to the repository. Modify the package source so the test passes while keeping existing behaviour intact. Do not edit tests.",
+  "f2p_tests": [
+    "test.test_lookup.LookupTest::test_dont_accept_relative_outside_of_root_via_backslash"
+  ],
+  "p2p_tests": [
+    "test.test_lookup.LookupTest::test_basic",
+    "test.test_lookup.LookupTest::test_check_not_found",
+    "test.test_lookup.LookupTest::test_checking_against_bad_filetype",
+    "test.test_lookup.LookupTest::test_directory_lookup",
+    "test.test_lookup.LookupTest::test_dont_accept_relative_outside_of_root",
+    "test.test_lookup.LookupTest::test_dont_accept_relative_outside_of_root_via_double_slash",
+    "test.test_lookup.LookupTest::test_no_lookup",
+    "test.test_lookup.LookupTest::test_subdir",
+    "test.test_lookup.LookupTest::test_updir",
+    "test.test_lookup.LookupTest::test_uri_adjust",
+    "test.test_lookup.LookupTest::test_uri_cache"
+  ],
+  "test_files": [
+    "test/test_lookup.py"
+  ],
+  "python": "3.11",
+  "n_before_pass": 11,
+  "n_after_pass": 12,
+  "stability": {
+    "runs": 3,
+    "f2p_dropped": 0,
+    "p2p_dropped": 0
+  },
+  "pip_freeze": [
+    "certifi==2026.10.23",
+    "charset-normalizer==3.5.2",
+    "freezegun==1.5.5",
+    "idna==3.20",
+    "iniconfig==2.3.1",
+    "MarkupSafe==3.0.4",
+    "mock==5.2.0",
+    "nose==1.3.7",
+    "packaging==26.3",
+    "pip==24.0",
+    "pluggy==1.7.0",
+    "Pygments==2.21.0",
+    "pytest==9.2.0",
+    "pytest-asyncio==1.5.0",
+    "pytest-mock==3.17.0",
+    "python-dateutil==4.0.0",
+    "PyYAML==6.0.3",
+    "requests==2.34.2",
+    "requests-mock==1.12.1",
+    "responses==0.26.3",
+    "setuptools==79.0.1",
+    "typing_extensions==4.16.0",
+    "tzdata==2026.6",
+    "urllib3==2.8.0",
+    "wheel==0.46.3"
+  ],
+  "reference": {
+    "schema": 1,
+    "advisory": {
+      "id": "PYSEC-2026-2617",
+      "summary": "Mako vulnerable to path traversal via backslash URI on Windows in TemplateLookup",
+      "details": "## Summary\n\nOn Windows, a URI using backslash traversal (e.g. `\\..\\..\\ secret.txt`) bypasses the directory traversal check in `Template.__init__` and the `posixpath`-based normalization in `TemplateLookup.get_template()`, allowing reads of files outside the configured template directory.\n\n\n## Details\n\nThe root cause is a mismatch between `posixpath` (used for URI normalization in `get_template()`) and `os.path` (used for file access via `os.path.isfile()` and validation via `os.path.normpath()` in `Template.__init__`). On Windows, `os.path` is `ntpath`, which treats `\\` as a path separator, while `posixpath` treats it as a literal character.\n\nThe vulnerability chain:\n\n1. `get_template()` strips only leading `/` via `re.sub(r\"^\\/+\", \"\", uri)` and normalizes with `posixpath` — backslash `\\` is treated as a literal character, so `\\..\\ secret.txt` passes through with `..` undetected.\n2. `Template.__init__()` validation uses `os.path.normpath()` — on Windows this resolves `\\..\\ secret.txt` to `\\secret.txt`, which does not start with `..`, so the `startswith(\"..\")` check passes.\n3. `os.path.isfile()` on Windows interprets `\\` as a path separator, resolving the `..` traversal and finding files outside the template directory.\n\n### Affected code\n\n- `mako/lookup.py`: `TemplateLookup.get_template()` uses `posixpath.normpath`/`posixpath.join` for path construction but `os.path.isfile()` for existence check\n- `mako/template.py`: `Template.__init__()` URI validation uses `os.path.normpath()` which on Windows resolves backslash traversal to a form that passes the `startswith(\"..\")` guard\n\n## Impact\n\nIf an application passes user-controlled template names or include paths to `TemplateLookup.get_template()`, an attacker on Windows may be able to load and disclose readable files outside the configured template directory. The primary impact is local file disclosure. If the targeted file contains Mako/Python template syntax, it may also be parsed and executed as a template.\n\n## Remediation\n\nThe fix should normalize backslashes to forward slashes early in the URI processing pipeline, before any path operations, to ensure consistent behavior across platforms.",
+      "aliases": [
+        "CVE-2026-44307",
+        "GHSA-2h4p-vjrc-8xpq"
+      ],
+      "published": "2026-07-13T15:15:39.881159Z",
+      "modified": "2026-07-13T16:32:12.378322773Z",
+      "severity": null,
+      "cwe_ids": [],
+      "affected": [
+        {
+          "package": "mako",
+          "ranges": [
+            {
+              "type": "ECOSYSTEM",
+              "events": [
+                {
+                  "introduced": "0"
+                },
+                {
+                  "fixed": "1.3.12"
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "references": [
+        {
+          "type": "WEB",
+          "url": "https://github.com/sqlalchemy/mako/security/advisories/GHSA-2h4p-vjrc-8xpq"
+        },
+        {
+          "type": "ADVISORY",
+          "url": "https://nvd.nist.gov/vuln/detail/CVE-2026-44307"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/sqlalchemy/mako/issues/435"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/sqlalchemy/mako/commit/72e10c573ca0fbcbddd4455abca8ce92a61780d7"
+        },
+        {
+          "type": "PACKAGE",
+          "url": "https://github.com/sqlalchemy/mako"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/sqlalchemy/mako/releases/tag/rel_1_3_12"
+        },
+        {
+          "type": "PACKAGE",
+          "url": "https://pypi.org/project/mako"
+        },
+        {
+          "type": "ADVISORY",
+          "url": "https://github.com/advisories/GHSA-2h4p-vjrc-8xpq"
+        }
+      ],
+      "source": "https://api.osv.dev/v1/vulns/PYSEC-2026-2617",
+      "related_advisories": [],
+      "status": "ok"
+    },
+    "fix_commit": {
+      "status": "ok",
+      "sha": "72e10c573ca0fbcbddd4455abca8ce92a61780d7",
+      "authored_at": "2026-04-28T13:57:29-04:00",
+      "committed_at": "2026-04-28T14:12:40-04:00",
+      "message": "Fix path traversal via backslash URI on Windows in TemplateLookup\n\nThe URI normalization in TemplateLookup.get_template() used posixpath\nwhich treats backslash as a literal character, but os.path.isfile()\non Windows treats it as a path separator.  A URI such as\n\"\\..\\secret.txt\" could bypass the directory traversal check.\nBackslash characters in URIs are now normalized to forward slashes\nbefore path resolution in both get_template() and Template.__init__.\n\nFixes: #435\nChange-Id: I68badd0f4f07ec086a1c609de335d7366daac6ef",
+      "url": "https://github.com/sqlalchemy/mako/commit/72e10c573ca0fbcbddd4455abca8ce92a61780d7"
+    },
+    "pull_requests": [],
+    "pull_requests_status": "ok",
+    "enriched_at": "2026-11-14T12:04:09+00:00",
+    "note": "Human-written context from OSV and the project's git history. Answer-bearing: never include in model prompts."
+  }
+}

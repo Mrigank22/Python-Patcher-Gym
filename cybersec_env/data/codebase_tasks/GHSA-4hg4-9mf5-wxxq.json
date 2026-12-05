@@ -1,0 +1,264 @@
+{
+  "id": "GHSA-4hg4-9mf5-wxxq",
+  "aliases": [
+    "CVE-2023-41052",
+    "PYSEC-2023-168"
+  ],
+  "cwes": [
+    "CWE-670"
+  ],
+  "severity": "MODERATE",
+  "package": "vyper",
+  "repo": {
+    "owner": "vyperlang",
+    "name": "vyper",
+    "url": "https://github.com/vyperlang/vyper"
+  },
+  "base_commit": "2c21eab442f6feeac6bc92b95347f2d3968b09a6",
+  "fix_commit": "78fa8dd8f91ba0cb26277eeffb585c68c83e7daa",
+  "python_requires": ">=3.10,<4",
+  "changed_source_files": [
+    "vyper/builtins/functions.py"
+  ],
+  "changed_test_files": [
+    "tests/parser/functions/test_addmod.py",
+    "tests/parser/functions/test_ec.py",
+    "tests/parser/functions/test_mulmod.py"
+  ],
+  "source_patch": "diff --git a/vyper/builtins/functions.py b/vyper/builtins/functions.py\nindex e8e0013..053ee51 100644\n--- a/vyper/builtins/functions.py\n+++ b/vyper/builtins/functions.py\n@@ -25,9 +25,9 @@ from vyper.codegen.core import (\n     eval_once_check,\n     eval_seq,\n     get_bytearray_length,\n-    get_element_ptr,\n     get_type_for_exact_size,\n     ir_tuple_from_args,\n+    make_setter,\n     needs_external_call_wrap,\n     promote_signed_int,\n     sar,\n@@ -782,10 +782,6 @@ class ECRecover(BuiltinFunction):\n         )\n \n \n-def _getelem(arg, ind):\n-    return unwrap_location(get_element_ptr(arg, IRnode.from_list(ind, typ=INT128_T)))\n-\n-\n class ECAdd(BuiltinFunction):\n     _id = \"ecadd\"\n     _inputs = [(\"a\", SArrayT(UINT256_T, 2)), (\"b\", SArrayT(UINT256_T, 2))]\n@@ -793,28 +789,22 @@ class ECAdd(BuiltinFunction):\n \n     @process_inputs\n     def build_IR(self, expr, args, kwargs, context):\n-        placeholder_node = IRnode.from_list(\n-            context.new_internal_variable(BytesT(128)), typ=BytesT(128), location=MEMORY\n-        )\n+        buf_t = get_type_for_exact_size(128)\n \n-        with args[0].cache_when_complex(\"a\") as (b1, a), args[1].cache_when_complex(\"b\") as (b2, b):\n-            o = IRnode.from_list(\n-                [\n-                    \"seq\",\n-                    [\"mstore\", placeholder_node, _getelem(a, 0)],\n-                    [\"mstore\", [\"add\", placeholder_node, 32], _getelem(a, 1)],\n-                    [\"mstore\", [\"add\", placeholder_node, 64], _getelem(b, 0)],\n-                    [\"mstore\", [\"add\", placeholder_node, 96], _getelem(b, 1)],\n-                    [\n-                        \"assert\",\n-                        [\"staticcall\", [\"gas\"], 6, placeholder_node, 128, placeholder_node, 64],\n-                    ],\n-                    placeholder_node,\n-                ],\n-                typ=SArrayT(UINT256_T, 2),\n-                location=MEMORY,\n-            )\n-            return b2.resolve(b1.resolve(o))\n+        buf = context.new_internal_variable(buf_t)\n+\n+        ret = [\"seq\"]\n+\n+        dst0 = IRnode.from_list(buf, typ=SArrayT(UINT256_T, 2), location=MEMORY)\n+        ret.append(make_setter(dst0, args[0]))\n+\n+        dst1 = IRnode.from_list(buf + 64, typ=SArrayT(UINT256_T, 2), location=MEMORY)\n+        ret.append(make_setter(dst1, args[1]))\n+\n+        ret.append([\"assert\", [\"staticcall\", [\"gas\"], 6, buf, 128, buf, 64]])\n+        ret.append(buf)\n+\n+        return IRnode.from_list(ret, typ=SArrayT(UINT256_T, 2), location=MEMORY)\n \n \n class ECMul(BuiltinFunction):\n@@ -824,27 +814,22 @@ class ECMul(BuiltinFunction):\n \n     @process_inputs\n     def build_IR(self, expr, args, kwargs, context):\n-        placeholder_node = IRnode.from_list(\n-            context.new_internal_variable(BytesT(128)), typ=BytesT(128), location=MEMORY\n-        )\n+        buf_t = get_type_for_exact_size(96)\n \n-        with args[0].cache_when_complex(\"a\") as (b1, a), args[1].cache_when_complex(\"b\") as (b2, b):\n-            o = IRnode.from_list(\n-                [\n-                    \"seq\",\n-                    [\"mstore\", placeholder_node, _getelem(a, 0)],\n-                    [\"mstore\", [\"add\", placeholder_node, 32], _getelem(a, 1)],\n-                    [\"mstore\", [\"add\", placeholder_node, 64], b],\n-                    [\n-                        \"assert\",\n-                        [\"staticcall\", [\"gas\"], 7, placeholder_node, 96, placeholder_node, 64],\n-                    ],\n-                    placeholder_node,\n-                ],\n-                typ=SArrayT(UINT256_T, 2),\n-                location=MEMORY,\n-            )\n-            return b2.resolve(b1.resolve(o))\n+        buf = context.new_internal_variable(buf_t)\n+\n+        ret = [\"seq\"]\n+\n+        dst0 = IRnode.from_list(buf, typ=SArrayT(UINT256_T, 2), location=MEMORY)\n+        ret.append(make_setter(dst0, args[0]))\n+\n+        dst1 = IRnode.from_list(buf + 64, typ=UINT256_T, location=MEMORY)\n+        ret.append(make_setter(dst1, args[1]))\n+\n+        ret.append([\"assert\", [\"staticcall\", [\"gas\"], 7, buf, 96, buf, 64]])\n+        ret.append(buf)\n+\n+        return IRnode.from_list(ret, typ=SArrayT(UINT256_T, 2), location=MEMORY)\n \n \n def _generic_element_getter(op):\n@@ -1525,13 +1510,14 @@ class _AddMulMod(BuiltinFunction):\n \n     @process_inputs\n     def build_IR(self, expr, args, kwargs, context):\n-        c = args[2]\n-\n-        with c.cache_when_complex(\"c\") as (b1, c):\n-            ret = IRnode.from_list(\n-                [\"seq\", [\"assert\", c], [self._opcode, args[0], args[1], c]], typ=UINT256_T\n-            )\n-            return b1.resolve(ret)\n+        x, y, z = args\n+        with x.cache_when_complex(\"x\") as (b1, x):\n+            with y.cache_when_complex(\"y\") as (b2, y):\n+                with z.cache_when_complex(\"z\") as (b3, z):\n+                    ret = IRnode.from_list(\n+                        [\"seq\", [\"assert\", z], [self._opcode, x, y, z]], typ=UINT256_T\n+                    )\n+                    return b1.resolve(b2.resolve(b3.resolve(ret)))\n \n \n class AddMod(_AddMulMod):\n",
+  "test_patch": "diff --git a/tests/parser/functions/test_addmod.py b/tests/parser/functions/test_addmod.py\nindex 67a7e9b..b313566 100644\n--- a/tests/parser/functions/test_addmod.py\n+++ b/tests/parser/functions/test_addmod.py\n@@ -55,3 +55,35 @@ def c() -> uint256:\n     c = get_contract_with_gas_estimation(code)\n \n     assert c.foo() == 2\n+\n+\n+def test_uint256_addmod_evaluation_order(get_contract_with_gas_estimation):\n+    code = \"\"\"\n+a: uint256\n+\n+@external\n+def foo1() -> uint256:\n+    self.a = 0\n+    return uint256_addmod(self.a, 1, self.bar())\n+\n+@external\n+def foo2() -> uint256:\n+    self.a = 0\n+    return uint256_addmod(self.a, self.bar(), 3)\n+\n+@external\n+def foo3() -> uint256:\n+    self.a = 0\n+    return uint256_addmod(1, self.a, self.bar())\n+\n+@internal\n+def bar() -> uint256:\n+    self.a = 1\n+    return 2\n+    \"\"\"\n+\n+    c = get_contract_with_gas_estimation(code)\n+\n+    assert c.foo1() == 1\n+    assert c.foo2() == 2\n+    assert c.foo3() == 1\ndiff --git a/tests/parser/functions/test_ec.py b/tests/parser/functions/test_ec.py\nindex 9ce37d0..e1d9e3d 100644\n--- a/tests/parser/functions/test_ec.py\n+++ b/tests/parser/functions/test_ec.py\n@@ -76,6 +76,26 @@ def foo(a: Foo) -> uint256[2]:\n     assert_side_effects_invoked(c1, lambda: c2.foo(c1.address, transact={}))\n \n \n+def test_ecadd_evaluation_order(get_contract_with_gas_estimation):\n+    code = \"\"\"\n+x: uint256[2]\n+\n+@internal\n+def bar() -> uint256[2]:\n+    self.x = ecadd([1, 2], [1, 2])\n+    return [1, 2]\n+\n+@external\n+def foo() -> bool:\n+    self.x = [1, 2]\n+    a: uint256[2] = ecadd([1, 2], [1, 2])\n+    b: uint256[2] = ecadd(self.x, self.bar())\n+    return a[0] == b[0] and a[1] == b[1]\n+    \"\"\"\n+    c = get_contract_with_gas_estimation(code)\n+    assert c.foo() is True\n+\n+\n def test_ecmul(get_contract_with_gas_estimation):\n     ecmuller = \"\"\"\n x3: uint256[2]\n@@ -136,3 +156,23 @@ def foo(a: Foo) -> uint256[2]:\n     assert c2.foo(c1.address) == G1_times_three\n \n     assert_side_effects_invoked(c1, lambda: c2.foo(c1.address, transact={}))\n+\n+\n+def test_ecmul_evaluation_order(get_contract_with_gas_estimation):\n+    code = \"\"\"\n+x: uint256[2]\n+\n+@internal\n+def bar() -> uint256:\n+    self.x = ecmul([1, 2], 3)\n+    return 3\n+\n+@external\n+def foo() -> bool:\n+    self.x = [1, 2]\n+    a: uint256[2] = ecmul([1, 2], 3)\n+    b: uint256[2] = ecmul(self.x, self.bar())\n+    return a[0] == b[0] and a[1] == b[1]\n+    \"\"\"\n+    c = get_contract_with_gas_estimation(code)\n+    assert c.foo() is True\ndiff --git a/tests/parser/functions/test_mulmod.py b/tests/parser/functions/test_mulmod.py\nindex 1ea7a3f..9647789 100644\n--- a/tests/parser/functions/test_mulmod.py\n+++ b/tests/parser/functions/test_mulmod.py\n@@ -73,3 +73,35 @@ def c() -> uint256:\n     c = get_contract_with_gas_estimation(code)\n \n     assert c.foo() == 600\n+\n+\n+def test_uint256_mulmod_evaluation_order(get_contract_with_gas_estimation):\n+    code = \"\"\"\n+a: uint256\n+\n+@external\n+def foo1() -> uint256:\n+    self.a = 1\n+    return uint256_mulmod(self.a, 2, self.bar())\n+\n+@external\n+def foo2() -> uint256:\n+    self.a = 1\n+    return uint256_mulmod(self.bar(), self.a, 2)\n+\n+@external\n+def foo3() -> uint256:\n+    self.a = 1\n+    return uint256_mulmod(2, self.a, self.bar())\n+\n+@internal\n+def bar() -> uint256:\n+    self.a = 7\n+    return 5\n+    \"\"\"\n+\n+    c = get_contract_with_gas_estimation(code)\n+\n+    assert c.foo1() == 2\n+    assert c.foo2() == 1\n+    assert c.foo3() == 2\n",
+  "summary": "incorrect order of evaluation of side effects for some builtins",
+  "era": "recent",
+  "verified": true,
+  "instruction": "The package `vyper` has a security vulnerability (CWE-670). A regression test describing the required secure behaviour has been added to the repository. Modify the package source so the test passes while keeping existing behaviour intact. Do not edit tests.",
+  "f2p_tests": [
+    "tests.parser.functions.test_addmod::test_uint256_addmod_evaluation_order",
+    "tests.parser.functions.test_ec::test_ecadd_evaluation_order",
+    "tests.parser.functions.test_ec::test_ecmul_evaluation_order",
+    "tests.parser.functions.test_mulmod::test_uint256_mulmod_evaluation_order"
+  ],
+  "p2p_tests": [
+    "tests.parser.functions.test_addmod::test_uint256_addmod",
+    "tests.parser.functions.test_addmod::test_uint256_addmod_ext_call",
+    "tests.parser.functions.test_addmod::test_uint256_addmod_internal_call",
+    "tests.parser.functions.test_ec::test_ecadd",
+    "tests.parser.functions.test_ec::test_ecadd_ext_call",
+    "tests.parser.functions.test_ec::test_ecadd_internal_call",
+    "tests.parser.functions.test_ec::test_ecmul",
+    "tests.parser.functions.test_ec::test_ecmul_ext_call",
+    "tests.parser.functions.test_ec::test_ecmul_internal_call",
+    "tests.parser.functions.test_mulmod::test_uint256_mulmod",
+    "tests.parser.functions.test_mulmod::test_uint256_mulmod_complex",
+    "tests.parser.functions.test_mulmod::test_uint256_mulmod_ext_call",
+    "tests.parser.functions.test_mulmod::test_uint256_mulmod_internal_call"
+  ],
+  "test_files": [
+    "tests/parser/functions/test_addmod.py",
+    "tests/parser/functions/test_ec.py",
+    "tests/parser/functions/test_mulmod.py"
+  ],
+  "python": "3.10",
+  "n_before_pass": 13,
+  "n_after_pass": 17,
+  "stability": {
+    "runs": 3,
+    "f2p_dropped": 0,
+    "p2p_dropped": 0
+  },
+  "pip_freeze": [
+    "aiohappyeyeballs==2.7.1",
+    "aiohttp==3.14.5",
+    "aiosignal==1.4.0",
+    "annotated-types==0.8.0",
+    "asttokens==2.4.1",
+    "async-timeout==5.0.1",
+    "attrs==26.1.0",
+    "backports.asyncio.runner==1.2.0",
+    "bitarray==3.12.3",
+    "cached-property==1.5.2",
+    "certifi==2026.10.23",
+    "charset-normalizer==3.5.2",
+    "ckzg==2.1.8",
+    "coverage==7.16.2",
+    "cytoolz==1.2.0",
+    "distlib==0.4.4",
+    "eth-account==0.13.7",
+    "eth-bloom==4.0.0",
+    "eth-hash==0.8.0",
+    "eth-keyfile==0.8.1",
+    "eth-keys==0.4.0",
+    "eth-rlp==3.0.0",
+    "eth-stdlib==0.2.6",
+    "eth-tester==0.9.1b2",
+    "eth-typing==3.5.2",
+    "eth-utils==2.3.2",
+    "eth_abi==5.0.1",
+    "exceptiongroup==1.3.1",
+    "execnet==2.1.2",
+    "filelock==4.1.0",
+    "freezegun==1.5.5",
+    "frozenlist==1.8.0",
+    "hexbytes==2.0.0",
+    "hypothesis==5.49.0",
+    "idna==3.20",
+    "importlib_metadata==9.0.1",
+    "iniconfig==2.3.1",
+    "jsonschema==4.26.0",
+    "jsonschema-specifications==2025.9.1",
+    "lark==1.1.2",
+    "lark-parser==0.12.0",
+    "lru-dict==1.4.1",
+    "mock==5.2.0",
+    "multidict==7.1.0",
+    "mypy_extensions==1.2.0",
+    "nose==1.3.7",
+    "packaging==26.3",
+    "parsimonious==0.9.0",
+    "pip==23.0.1",
+    "platformdirs==4.12.4",
+    "pluggy==1.7.0",
+    "propcache==0.5.4",
+    "protobuf==7.36.2",
+    "py==1.11.0",
+    "py-ecc==6.0.0",
+    "py-evm==0.7.0a4",
+    "pycryptodome==3.24.1",
+    "pydantic==2.14.3",
+    "pydantic_core==2.50.4",
+    "pyethash==0.1.27",
+    "Pygments==2.21.0",
+    "pytest==9.2.0",
+    "pytest-asyncio==1.5.0",
+    "pytest-cov==2.12.1",
+    "pytest-forked==1.6.0",
+    "pytest-instafail==0.5.0",
+    "pytest-mock==3.17.0",
+    "pytest-rerunfailures==10.3",
+    "pytest-split==0.11.0",
+    "pytest-xdist==2.5.0",
+    "python-dateutil==3.0.0",
+    "python-discovery==1.9.5",
+    "PyYAML==6.0.3",
+    "referencing==0.37.0",
+    "regex==2026.9.29",
+    "requests==2.34.2",
+    "requests-mock==1.12.1",
+    "responses==0.26.3",
+    "rlp==3.0.0",
+    "rpds-py==0.30.0",
+    "safe-pysha3==1.0.7",
+    "semantic-version==2.10.0",
+    "setuptools==79.0.1",
+    "six==1.17.0",
+    "sortedcontainers==2.4.0",
+    "toml==0.10.2",
+    "tomli==2.5.0",
+    "toolz==1.2.0",
+    "tox==3.28.0",
+    "trie==2.1.1",
+    "typing-inspection==0.4.5",
+    "typing_extensions==4.16.0",
+    "tzdata==2026.6",
+    "urllib3==2.8.0",
+    "virtualenv==21.15.6",
+    "web3==6.0.0",
+    "websockets==16.1.1",
+    "wheel==0.46.3",
+    "yarl==1.25.1",
+    "zipp==4.1.2"
+  ],
+  "reference": {
+    "schema": 1,
+    "advisory": {
+      "id": "GHSA-4hg4-9mf5-wxxq",
+      "summary": "incorrect order of evaluation of side effects for some builtins",
+      "details": "### Impact\nThe order of evaluation of the arguments of the builtin functions `uint256_addmod`, `uint256_mulmod`, `ecadd` and `ecmul` does not follow source order.\n• For `uint256_addmod(a,b,c)` and `uint256_mulmod(a,b,c)`, the order is `c,a,b`.\n• For `ecadd(a,b)` and `ecmul(a,b)`, the order is `b,a`.\n\nNote that this behaviour is problematic when the evaluation of one of the arguments produces side effects that other arguments depend on. \n\n### Patches\nhttps://github.com/vyperlang/vyper/pull/3583\n\n### Workarounds\nWhen using builtins from the list above, make sure that the arguments of the expression do not produce side effects or, if one does, that no other argument is dependent on those side effects.",
+      "aliases": [
+        "CVE-2023-41052",
+        "PYSEC-2023-168"
+      ],
+      "published": "2023-09-04T16:39:49Z",
+      "modified": "2026-09-17T19:30:05.529230739Z",
+      "severity": "MODERATE",
+      "cwe_ids": [
+        "CWE-670"
+      ],
+      "affected": [
+        {
+          "package": "vyper",
+          "ranges": [
+            {
+              "type": "ECOSYSTEM",
+              "events": [
+                {
+                  "introduced": "0"
+                },
+                {
+                  "fixed": "0.3.10"
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "references": [
+        {
+          "type": "WEB",
+          "url": "https://github.com/vyperlang/vyper/security/advisories/GHSA-4hg4-9mf5-wxxq"
+        },
+        {
+          "type": "ADVISORY",
+          "url": "https://nvd.nist.gov/vuln/detail/CVE-2023-41052"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/vyperlang/vyper/pull/3583"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/vyperlang/vyper/commit/78fa8dd8f91ba0cb26277eeffb585c68c83e7daa"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/pypa/advisory-database/tree/main/vulns/vyper/PYSEC-2023-168.yaml"
+        },
+        {
+          "type": "PACKAGE",
+          "url": "https://github.com/vyperlang/vyper"
+        }
+      ],
+      "source": "https://api.osv.dev/v1/vulns/GHSA-4hg4-9mf5-wxxq",
+      "related_advisories": [
+        {
+          "id": "PYSEC-2023-168",
+          "summary": "",
+          "details": "Vyper is a Pythonic Smart Contract Language. In affected versions the order of evaluation of the arguments of the builtin functions `uint256_addmod`, `uint256_mulmod`, `ecadd` and `ecmul` does not follow source order. This behaviour is problematic when the evaluation of one of the arguments produces side effects that other arguments depend on. A patch is currently being developed on pull request #3583. When using builtins from the list above, users should make sure that the arguments of the expression do not produce side effects or, if one does, that no other argument is dependent on those side effects.",
+          "source": "https://api.osv.dev/v1/vulns/PYSEC-2023-168"
+        }
+      ],
+      "status": "ok"
+    },
+    "fix_commit": {
+      "status": "ok",
+      "sha": "78fa8dd8f91ba0cb26277eeffb585c68c83e7daa",
+      "authored_at": "2023-09-05T08:26:37-04:00",
+      "committed_at": "2023-09-05T12:26:37Z",
+      "message": "fix: order of evaluation for some builtins (#3583)\n\necadd, ecmul, addmod, mulmod\n\nin the case that the arguments have side effects, they could be\nevaluated out of order\n\nchainsec june 2023 review 5.1\n\n---------\n\nCo-authored-by: tserg <<email>>\nCo-authored-by: trocher <<email>>",
+      "url": "https://github.com/vyperlang/vyper/commit/78fa8dd8f91ba0cb26277eeffb585c68c83e7daa"
+    },
+    "pull_requests": [
+      {
+        "status": "ok",
+        "number": 3583,
+        "url": "https://github.com/vyperlang/vyper/pull/3583",
+        "title": "fix: order of evaluation for some builtins",
+        "body": "ecadd, ecmul, addmod, mulmod\r\n\r\nin the case that the arguments have side effects, they could be evaluated out of order\r\n\r\nchainsec june 2023 review 5.1\r\n\r\npatch for https://github.com/vyperlang/vyper/security/advisories/GHSA-4hg4-9mf5-wxxq\r\n\r\n### What I did\r\n\r\n### How I did it\r\n\r\n### How to verify it\r\n\r\n### Commit message\r\n\r\nCommit message for the final, squashed PR. (Optional, but reviewers will appreciate it! Please see [our commit message style guide](../../blob/master/docs/style-guide.rst#best-practices-1) for what we would ideally like to see in a commit message.)\r\n\r\n### Description for the changelog\r\n\r\n### Cute Animal Picture\r\n\r\n![Put a link to a cute animal picture inside the parenthesis-->]()\r\n",
+        "merged_at": "2023-09-05T12:26:37Z",
+        "merge_commit_sha": "78fa8dd8f91ba0cb26277eeffb585c68c83e7daa"
+      }
+    ],
+    "pull_requests_status": "ok",
+    "enriched_at": "2026-11-13T20:31:49+00:00",
+    "note": "Human-written context from OSV and the project's git history. Answer-bearing: never include in model prompts."
+  }
+}

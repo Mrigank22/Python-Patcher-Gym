@@ -1,0 +1,251 @@
+{
+  "id": "PYSEC-2024-103",
+  "aliases": [
+    "CVE-2024-22419",
+    "GHSA-2q8v-3gqq-4f8p"
+  ],
+  "cwes": [
+    "unknown"
+  ],
+  "severity": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H",
+  "package": "vyper",
+  "repo": {
+    "owner": "vyperlang",
+    "name": "vyper",
+    "url": "https://github.com/vyperlang/vyper"
+  },
+  "base_commit": "56b0d4fc3cb110ea9a53f3ca3affb4e758213d22",
+  "fix_commit": "55e18f6d128b2da8986adbbcccf1cd59a4b9ad6f",
+  "python_requires": ">=3.10,<4",
+  "changed_source_files": [
+    "vyper/builtins/functions.py"
+  ],
+  "changed_test_files": [
+    "tests/functional/builtins/codegen/test_concat.py"
+  ],
+  "source_patch": "diff --git a/vyper/builtins/functions.py b/vyper/builtins/functions.py\nindex 4f8101d..8ee6f5f 100644\n--- a/vyper/builtins/functions.py\n+++ b/vyper/builtins/functions.py\n@@ -543,13 +543,12 @@ class Concat(BuiltinFunctionT):\n         else:\n             ret_typ = BytesT(dst_maxlen)\n \n+        # respect API of copy_bytes\n+        bufsize = dst_maxlen + 32\n+        buf = context.new_internal_variable(BytesT(bufsize))\n+\n         # Node representing the position of the output in memory\n-        dst = IRnode.from_list(\n-            context.new_internal_variable(ret_typ),\n-            typ=ret_typ,\n-            location=MEMORY,\n-            annotation=\"concat destination\",\n-        )\n+        dst = IRnode.from_list(buf, typ=ret_typ, location=MEMORY, annotation=\"concat destination\")\n \n         ret = [\"seq\"]\n         # stack item representing our current offset in the dst buffer\n",
+  "test_patch": "diff --git a/tests/functional/builtins/codegen/test_concat.py b/tests/functional/builtins/codegen/test_concat.py\nindex 5558138..7354515 100644\n--- a/tests/functional/builtins/codegen/test_concat.py\n+++ b/tests/functional/builtins/codegen/test_concat.py\n@@ -55,6 +55,70 @@ def krazykonkat(z: Bytes[10]) -> Bytes[25]:\n     print(\"Passed third concat test\")\n \n \n+def test_concat_buffer(get_contract):\n+    # GHSA-2q8v-3gqq-4f8p\n+    code = \"\"\"\n+@internal\n+def bar() -> uint256:\n+    sss: String[2] = concat(\"a\", \"b\")\n+    return 1\n+\n+\n+@external\n+def foo() -> int256:\n+    a: int256 = -1\n+    b: uint256 = self.bar()\n+    return a\n+    \"\"\"\n+    c = get_contract(code)\n+    assert c.foo() == -1\n+\n+\n+def test_concat_buffer2(get_contract):\n+    # GHSA-2q8v-3gqq-4f8p\n+    code = \"\"\"\n+i: immutable(int256)\n+\n+@external\n+def __init__():\n+    i = -1\n+    s: String[2] = concat(\"a\", \"b\")\n+\n+@external\n+def foo() -> int256:\n+    return i\n+    \"\"\"\n+    c = get_contract(code)\n+    assert c.foo() == -1\n+\n+\n+def test_concat_buffer3(get_contract):\n+    # GHSA-2q8v-3gqq-4f8p\n+    code = \"\"\"\n+s: String[1]\n+s2: String[33]\n+s3: String[34]\n+\n+@external\n+def __init__():\n+    self.s = \"a\"\n+    self.s2 = \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" # 33*'a'\n+\n+@internal\n+def bar() -> uint256:\n+    self.s3 = concat(self.s, self.s2)\n+    return 1\n+\n+@external\n+def foo() -> int256:\n+    i: int256 = -1\n+    b: uint256 = self.bar()\n+    return i\n+    \"\"\"\n+    c = get_contract(code)\n+    assert c.foo() == -1\n+\n+\n def test_concat_bytes32(get_contract_with_gas_estimation):\n     test_concat_bytes32 = \"\"\"\n @external\n",
+  "summary": "",
+  "era": "recent",
+  "verified": true,
+  "instruction": "The package `vyper` has a security vulnerability (unknown). A regression test describing the required secure behaviour has been added to the repository. Modify the package source so the test passes while keeping existing behaviour intact. Do not edit tests.",
+  "f2p_tests": [
+    "tests.functional.builtins.codegen.test_concat::test_concat_buffer",
+    "tests.functional.builtins.codegen.test_concat::test_concat_buffer2",
+    "tests.functional.builtins.codegen.test_concat::test_concat_buffer3"
+  ],
+  "p2p_tests": [
+    "tests.functional.builtins.codegen.test_concat::test_concat",
+    "tests.functional.builtins.codegen.test_concat::test_concat2",
+    "tests.functional.builtins.codegen.test_concat::test_concat_bytes32",
+    "tests.functional.builtins.codegen.test_concat::test_crazy_concat_code",
+    "tests.functional.builtins.codegen.test_concat::test_konkat_code",
+    "tests.functional.builtins.codegen.test_concat::test_small_bytes",
+    "tests.functional.builtins.codegen.test_concat::test_small_output"
+  ],
+  "test_files": [
+    "tests/functional/builtins/codegen/test_concat.py"
+  ],
+  "python": "3.10",
+  "n_before_pass": 7,
+  "n_after_pass": 10,
+  "stability": {
+    "runs": 3,
+    "f2p_dropped": 0,
+    "p2p_dropped": 0
+  },
+  "pip_freeze": [
+    "aiohappyeyeballs==2.7.1",
+    "aiohttp==3.14.5",
+    "aiosignal==1.4.0",
+    "annotated-types==0.8.0",
+    "asttokens==2.4.1",
+    "async-timeout==5.0.1",
+    "attrs==26.1.0",
+    "backports.asyncio.runner==1.2.0",
+    "bitarray==3.12.3",
+    "cached-property==1.5.2",
+    "cbor2==5.9.0",
+    "certifi==2026.10.23",
+    "charset-normalizer==3.5.2",
+    "ckzg==2.1.8",
+    "coverage==7.16.2",
+    "cytoolz==1.2.0",
+    "distlib==0.4.4",
+    "eth-account==0.13.7",
+    "eth-bloom==4.0.0",
+    "eth-hash==0.8.0",
+    "eth-keyfile==0.8.1",
+    "eth-keys==0.4.0",
+    "eth-rlp==3.0.0",
+    "eth-stdlib==0.2.6",
+    "eth-tester==0.9.1b2",
+    "eth-typing==3.5.2",
+    "eth-utils==2.3.2",
+    "eth_abi==5.0.1",
+    "exceptiongroup==1.3.1",
+    "execnet==2.1.2",
+    "filelock==4.1.0",
+    "freezegun==1.5.5",
+    "frozenlist==1.8.0",
+    "hexbytes==2.0.0",
+    "hypothesis==5.49.0",
+    "idna==3.20",
+    "importlib_metadata==9.0.1",
+    "iniconfig==2.3.1",
+    "jsonschema==4.26.0",
+    "jsonschema-specifications==2025.9.1",
+    "lark==1.1.2",
+    "lark-parser==0.12.0",
+    "lru-dict==1.4.1",
+    "mock==5.2.0",
+    "multidict==7.1.0",
+    "mypy_extensions==1.2.0",
+    "nose==1.3.7",
+    "packaging==26.3",
+    "parsimonious==0.9.0",
+    "pip==23.0.1",
+    "platformdirs==4.12.4",
+    "pluggy==1.7.0",
+    "propcache==0.5.4",
+    "protobuf==7.36.2",
+    "py==1.11.0",
+    "py-ecc==6.0.0",
+    "py-evm==0.7.0a4",
+    "pycryptodome==3.24.1",
+    "pydantic==2.14.3",
+    "pydantic_core==2.50.4",
+    "pyethash==0.1.27",
+    "Pygments==2.21.0",
+    "pytest==9.2.0",
+    "pytest-asyncio==1.5.0",
+    "pytest-cov==2.12.1",
+    "pytest-forked==1.6.0",
+    "pytest-instafail==0.5.0",
+    "pytest-mock==3.17.0",
+    "pytest-split==0.11.0",
+    "pytest-xdist==2.5.0",
+    "python-dateutil==3.0.0",
+    "python-discovery==1.9.5",
+    "PyYAML==6.0.3",
+    "referencing==0.37.0",
+    "regex==2026.9.29",
+    "requests==2.34.2",
+    "requests-mock==1.12.1",
+    "responses==0.26.3",
+    "rlp==3.0.0",
+    "rpds-py==0.30.0",
+    "safe-pysha3==1.0.7",
+    "semantic-version==2.10.0",
+    "setuptools==79.0.1",
+    "six==1.17.0",
+    "sortedcontainers==2.4.0",
+    "toml==0.10.2",
+    "tomli==2.5.0",
+    "toolz==1.2.0",
+    "tox==3.28.0",
+    "trie==2.1.1",
+    "typing-inspection==0.4.5",
+    "typing_extensions==4.16.0",
+    "tzdata==2026.6",
+    "urllib3==2.8.0",
+    "virtualenv==21.14.5",
+    "web3==6.0.0",
+    "websockets==16.1.1",
+    "wheel==0.45.1",
+    "yarl==1.25.1",
+    "zipp==4.1.2"
+  ],
+  "reference": {
+    "schema": 1,
+    "advisory": {
+      "id": "PYSEC-2024-103",
+      "summary": "",
+      "details": "Vyper is a Pythonic Smart Contract Language for the Ethereum Virtual Machine. The `concat` built-in can write over the bounds of the memory buffer that was allocated for it and thus overwrite existing valid data. The root cause is that the `build_IR` for `concat` doesn't properly adhere to the API of copy functions (for `>=0.3.2` the `copy_bytes` function). A contract search was performed and no vulnerable contracts were found in production. The buffer overflow can result in the change of semantics of the contract. The overflow is length-dependent and thus it might go unnoticed during contract testing. However, certainly not all usages of concat will result in overwritten valid data as we require it to be in an internal function and close to the return statement where other memory allocations don't occur. This issue has been addressed in 0.4.0.",
+      "aliases": [
+        "CVE-2024-22419",
+        "GHSA-2q8v-3gqq-4f8p"
+      ],
+      "published": "2024-01-18T19:15:00Z",
+      "modified": "2024-10-09T23:44:14.237516Z",
+      "severity": null,
+      "cwe_ids": [],
+      "affected": [
+        {
+          "package": "vyper",
+          "ranges": [
+            {
+              "type": "GIT",
+              "repo": "https://github.com/vyperlang/vyper",
+              "events": [
+                {
+                  "introduced": "0"
+                },
+                {
+                  "fixed": "55e18f6d128b2da8986adbbcccf1cd59a4b9ad6f"
+                }
+              ]
+            },
+            {
+              "type": "ECOSYSTEM",
+              "events": [
+                {
+                  "introduced": "0"
+                },
+                {
+                  "fixed": "0.4.0b1"
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "references": [
+        {
+          "type": "ADVISORY",
+          "url": "https://github.com/vyperlang/vyper/security/advisories/GHSA-2q8v-3gqq-4f8p"
+        },
+        {
+          "type": "ADVISORY",
+          "url": "https://github.com/vyperlang/vyper/issues/3737"
+        },
+        {
+          "type": "FIX",
+          "url": "https://github.com/vyperlang/vyper/commit/55e18f6d128b2da8986adbbcccf1cd59a4b9ad6f"
+        }
+      ],
+      "source": "https://api.osv.dev/v1/vulns/PYSEC-2024-103",
+      "related_advisories": [
+        {
+          "id": "GHSA-2q8v-3gqq-4f8p",
+          "summary": "concat built-in can corrupt memory in vyper",
+          "details": " ### Summary\n`concat` built-in can write over the bounds of the memory buffer that was allocated for it and thus overwrite existing valid data. The root cause is that the `build_IR` for `concat` doesn't properly adhere to the API of copy functions (for `>=0.3.2` the `copy_bytes` function).\n\nA contract search was performed and no vulnerable contracts were found in production.\n\nTracked in issue https://github.com/vyperlang/vyper/issues/3737\n\n### Details\nThe `build_IR` allocates a new internal variable for the concatenation: https://github.com/vyperlang/vyper/blob/3b310d5292c4d1448e673d7b3adb223f9353260e/vyper/builtins/functions.py#L534-L550\n\nNotice that the buffer is allocated for the `maxlen` + 1 word to actually hold the length of the array.\n\nLater the `copy_bytes` function is used to copy the actual source arguments to the destination: https://github.com/vyperlang/vyper/blob/3b310d5292c4d1448e673d7b3adb223f9353260e/vyper/builtins/functions.py#L569-L572\n\nThe `dst_data` is defined via:\n- `data ptr` - to skip the 1 word that holds the length\n- `offset`  - to skip the source arguments that were already written to the buffer\n  - the `offset` is increased via: `[\"set\", ofst, [\"add\", ofst, arglen]]`, ie it is increased by the length of the source argument\n\nNow, the `copy_bytes` function has multiple control flow paths, the following ones are of interest:\n1) https://github.com/vyperlang/vyper/blob/3b310d5292c4d1448e673d7b3adb223f9353260e/vyper/codegen/core.py#L270-L273\n2)  https://github.com/vyperlang/vyper/blob/3b310d5292c4d1448e673d7b3adb223f9353260e/vyper/codegen/core.py#L301-L320\n\nNote that the function itself contains the following note: \nhttps://github.com/vyperlang/vyper/blob/3b310d5292c4d1448e673d7b3adb223f9353260e/vyper/codegen/core.py#L245-L247\n\nThat is we can ask for a copy of `1B` yet a whole word is copied.\n\nConsider the first interesting path -  if the `dst_data`'s distance to the end of the concat data buffer is `< 32B`, the `copy_op = STORE(dst, LOAD(src))` from `copy_bytes` will result in buffer overflow as it essentially will `mstore` to `dst_data` the `mload` of the source (mload will load whole word and the distance of the `dst_data` to the word boundary is `<32B`).\n\nFrom the two mentioned paths in `copy_bytes` it can be seen that both sources from memory and storage can cause the corruption.\n\n### PoC\nThe main attack vector that was found was when the `concat` is inside an `internal` function.  Suppose we have an `external` function that calls `internal` one. In such case the address space is divided such that the memory for the internal function is in _lower_  portion of the adr space. As such the buffer overflow can overwrite _valid_ data of the caller.\n\nHere is a simple example:\n```python\n#@version ^0.3.9\n\n@internal\ndef bar() -> uint256:\n    sss: String[2] = concat(\"a\", \"b\") \n    return 1\n\n\n@external\ndef foo() -> int256:\n    a: int256 = -1\n    b: uint256 = self.bar()\n    return a \n```\n\n`foo` should clearly return `-1`, but it returns `452312848583266388373324160190187140051835877600158453279131187530910662655`\n\n`-1` was used intentionally due to its bit structure but the value here is fairly irelevant. In this example during the second iteration of the for loop in the `build_IR` `mload` to `dst+1` will be executed (because len('a') == 1), thus the function will write `1B` over the bounds of the buffer. The string 'b' is stored such that its right-most byte is a zero byte. So a zero byte will be written over the bounds.  So when `-1` is considered it's left-most B will be overwritten to all 0. Therefore it can be seen: `452312848583266388373324160190187140051835877600158453279131187530910662655 == (2**248-1)` will output `True`.\n\n#### IR\nIf we look at the contract's IR (vyper --no optimize -f ir), we see:\n```\n# Line 30\n                          /* a: int256 = -1 */ [mstore, 320, -1 <-1>],\n```\nAnd for the second iteration of the loop in concat:\n```\n len,\n                        [mload, arg],\n                        [seq,\n                          [with,\n                            src,\n                            [add, arg, 32],\n                            [with,\n                              dst,\n                              [add, [add, 256 <concat destination>, 32], concat_ofst],\n                              [mstore, dst, [mload, src]]]],\n                          [set, concat_ofst, [add, concat_ofst, len]]]]],\n                    [mstore, 256 <concat destination>, concat_ofst],\n                    256 <concat destination>]],\n```\nSo the address of the `int` is 320. \n\nThe `dst` is defined as: `[add, [add, 256 <concat destination>, 32], concat_ofst],`.\nIn the second iteration the `concat_ofst` will be 1 because `len('a)==1` so `256+32+1 = 289`. Now this address will be `mstored` to - so the last mstored B will have the address `289+32=320` which clearly overlaps with the address of the `int a`.\n\n#### PoC 2\nDue to how `immutables` are handled, they can be corrupted too:\n```python\n#@version ^0.3.9\n\ni: immutable(int256)\n\n@external\ndef __init__():\n    i = -1\n    s: String[2] = concat(\"a\", \"b\")\n\n@external\ndef foo() -> int256:\n    return i\n```\n\nOutput of calling `foo()` = `452312848583266388373324160190187140051835877600158453279131187530910662655`.\n\n### Impact\nThe buffer overflow can result in the change of semantics of the contract. The overflow is length-dependent and thus it might go unnoticed during contract testing.\n\nHowever, certainly not all usages of `concat` will result in overwritten valid data as we require it to be in an `internal` function and close to the `return` statement where other memory allocations don't occur. \n\n### Concluding remarks\nThe bug based on the fast path in `copy_bytes` was likely introduced in: `548d35d720fb6fd8efbdc0ce525bed259a73f0b9`. `git bisect` was used between v0.3.1 and v0.3.2, `forge test` was run and the test asserted that the function indeed returns -1.\n\nFor the general case, `0.3.0` and `0.3.1` are also affected.",
+          "source": "https://api.osv.dev/v1/vulns/GHSA-2q8v-3gqq-4f8p"
+        }
+      ],
+      "status": "ok"
+    },
+    "fix_commit": {
+      "status": "ok",
+      "sha": "55e18f6d128b2da8986adbbcccf1cd59a4b9ad6f",
+      "authored_at": "2024-01-18T10:08:03-08:00",
+      "committed_at": "2024-01-18T18:08:03Z",
+      "message": "fix: concat buffer bug (#3738)\n\nthe `concat()` builtin did not respect the `copy_bytes()` API, it\nallocated a buffer in some cases which did not have enough padding.\n\npatches GHSA-2q8v-3gqq-4f8p\n\n---------\n\nCo-authored-by: cyberthirst <<email>>",
+      "url": "https://github.com/vyperlang/vyper/commit/55e18f6d128b2da8986adbbcccf1cd59a4b9ad6f"
+    },
+    "pull_requests": [
+      {
+        "status": "ok",
+        "number": 3738,
+        "url": "https://github.com/vyperlang/vyper/pull/3738",
+        "title": "fix: concat buffer bug",
+        "body": "### What I did\r\nfix https://github.com/vyperlang/vyper/issues/3737\r\n\r\n### How I did it\r\n\r\n### How to verify it\r\n\r\n### Commit message\r\n\r\n```\r\nthe `concat()` builtin did not respect the `copy_bytes()` API, it\r\nallocated a buffer in some cases which did not have enough padding.\r\n\r\npatches GHSA-2q8v-3gqq-4f8p\r\n```\r\n\r\n### Description for the changelog\r\n\r\n### Cute Animal Picture\r\n\r\n![Put a link to a cute animal picture inside the parenthesis-->]()\r\n",
+        "merged_at": "2024-01-18T18:08:03Z",
+        "merge_commit_sha": "55e18f6d128b2da8986adbbcccf1cd59a4b9ad6f"
+      }
+    ],
+    "pull_requests_status": "ok",
+    "enriched_at": "2026-11-14T00:00:30+00:00",
+    "note": "Human-written context from OSV and the project's git history. Answer-bearing: never include in model prompts."
+  }
+}

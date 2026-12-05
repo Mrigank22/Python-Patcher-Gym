@@ -1,0 +1,266 @@
+{
+  "id": "GHSA-w9g2-3w7p-72g9",
+  "aliases": [
+    "CVE-2023-30629",
+    "PYSEC-2023-131"
+  ],
+  "cwes": [
+    "CWE-670"
+  ],
+  "severity": "HIGH",
+  "package": "vyper",
+  "repo": {
+    "owner": "vyperlang",
+    "name": "vyper",
+    "url": "https://github.com/vyperlang/vyper"
+  },
+  "base_commit": "25781f64bb903e0fce3291d066d65cebb42cbb56",
+  "fix_commit": "851f7a1b3aa2a36fd041e3d0ed38f9355a58c8ae",
+  "python_requires": ">=3.10,<4",
+  "changed_source_files": [
+    "vyper/builtins/functions.py"
+  ],
+  "changed_test_files": [
+    "tests/parser/functions/test_raw_call.py"
+  ],
+  "source_patch": "diff --git a/vyper/builtins/functions.py b/vyper/builtins/functions.py\nindex f81fb20..8d39c3b 100644\n--- a/vyper/builtins/functions.py\n+++ b/vyper/builtins/functions.py\n@@ -1188,7 +1188,9 @@ class RawCall(BuiltinFunction):\n \n             if revert_on_failure:\n                 typ = bytes_ty\n+                # check the call success flag, and store returndata in memory\n                 ret_ir = [\"seq\", check_external_call(call_ir), store_output_size]\n+                return IRnode.from_list(ret_ir, typ=typ, location=MEMORY)\n             else:\n                 typ = TupleT([bool_ty, bytes_ty])\n                 ret_ir = [\n@@ -1198,16 +1200,22 @@ class RawCall(BuiltinFunction):\n                     IRnode.from_list(call_ir, typ=bool_ty),\n                     IRnode.from_list(store_output_size, typ=bytes_ty, location=MEMORY),\n                 ]\n+                # return an IR tuple of call success flag and returndata pointer\n+                return IRnode.from_list(ret_ir, typ=typ)\n+\n+        # max_outsize is 0.\n+\n+        if not revert_on_failure:\n+            # return call flag as stack item\n+            typ = bool_ty\n+            return IRnode.from_list(call_ir, typ=typ)\n \n         else:\n-            if revert_on_failure:\n-                typ = None\n-                ret_ir = check_external_call(call_ir)\n-            else:\n-                typ = bool_ty\n-                ret_ir = call_ir\n+            # check the call success flag and don't return anything\n+            ret_ir = check_external_call(call_ir)\n+            return IRnode.from_list(ret_ir, typ=None)\n \n-        return IRnode.from_list(ret_ir, typ=typ, location=MEMORY)\n+        raise CompilerPanic(\"unreachable!\")\n \n \n class Send(BuiltinFunction):\n",
+  "test_patch": "diff --git a/tests/parser/functions/test_raw_call.py b/tests/parser/functions/test_raw_call.py\nindex 4fbff33..95db070 100644\n--- a/tests/parser/functions/test_raw_call.py\n+++ b/tests/parser/functions/test_raw_call.py\n@@ -296,8 +296,10 @@ baz: int128\n def fail1(should_raise: bool):\n     if should_raise:\n         raise \"fail\"\n+\n # test both paths for raw_call -\n # they are different depending if callee has or doesn't have returntype\n+# (fail2 fails because of staticcall)\n @external\n def fail2(should_raise: bool) -> int128:\n     if should_raise:\n@@ -320,6 +322,7 @@ def foo(_addr: address, should_raise: bool) -> uint256:\n     )\n     assert success == (not should_raise)\n     return 1\n+\n @external\n @view\n def bar(_addr: address, should_raise: bool) -> uint256:\n@@ -334,6 +337,19 @@ def bar(_addr: address, should_raise: bool) -> uint256:\n     )\n     assert success == (not should_raise)\n     return 2\n+\n+# test max_outsize not set case\n+@external\n+@nonpayable\n+def baz(_addr: address, should_raise: bool) -> uint256:\n+    success: bool = True\n+    success = raw_call(\n+        _addr,\n+        _abi_encode(should_raise, method_id=method_id(\"fail1(bool)\")),\n+        revert_on_failure=False,\n+    )\n+    assert success == (not should_raise)\n+    return 3\n     \"\"\"\n \n     target = get_contract(target_source)\n@@ -343,6 +359,8 @@ def bar(_addr: address, should_raise: bool) -> uint256:\n     assert caller.foo(target.address, False) == 1\n     assert caller.bar(target.address, True) == 2\n     assert caller.bar(target.address, False) == 2\n+    assert caller.baz(target.address, True) == 3\n+    assert caller.baz(target.address, False) == 3\n \n \n uncompilable_code = [\n",
+  "summary": "Incorrect success value returned in vyper",
+  "era": "recent",
+  "verified": true,
+  "instruction": "The package `vyper` has a security vulnerability (CWE-670). A regression test describing the required secure behaviour has been added to the repository. Modify the package source so the test passes while keeping existing behaviour intact. Do not edit tests.",
+  "f2p_tests": [
+    "tests.parser.functions.test_raw_call::test_checkable_raw_call[False]"
+  ],
+  "p2p_tests": [
+    "tests.parser.functions.test_raw_call::test_delegate_call[False]",
+    "tests.parser.functions.test_raw_call::test_forward_calldata[False]",
+    "tests.parser.functions.test_raw_call::test_gas[False]",
+    "tests.parser.functions.test_raw_call::test_invalid_type_exception[False-\\n@external\\n@view\\ndef foo(_addr: address):\\n    raw_call(_addr, 256)\\n    -InvalidType]",
+    "tests.parser.functions.test_raw_call::test_invalid_type_exception[False-\\n@external\\n@view\\ndef foo(_addr: address):\\n    raw_call(_addr, method_id(\"foo()\"))\\n    -StateAccessViolation]",
+    "tests.parser.functions.test_raw_call::test_invalid_type_exception[False-source_code1-ArgumentException]",
+    "tests.parser.functions.test_raw_call::test_max_outsize_exceeds_returndatasize[False]",
+    "tests.parser.functions.test_raw_call::test_multiple_levels2[False]",
+    "tests.parser.functions.test_raw_call::test_multiple_levels[False]",
+    "tests.parser.functions.test_raw_call::test_raw_call_non_memory[False]",
+    "tests.parser.functions.test_raw_call::test_returndatasize_exceeds_max_outsize[False]",
+    "tests.parser.functions.test_raw_call::test_returndatasize_matches_max_outsize[False]",
+    "tests.parser.functions.test_raw_call::test_static_call[False]",
+    "tests.parser.functions.test_raw_call::test_static_call_fails_nonpayable[False]"
+  ],
+  "test_files": [
+    "tests/parser/functions/test_raw_call.py"
+  ],
+  "python": "3.10",
+  "n_before_pass": 14,
+  "n_after_pass": 15,
+  "stability": {
+    "runs": 3,
+    "f2p_dropped": 0,
+    "p2p_dropped": 0
+  },
+  "pip_freeze": [
+    "aiohappyeyeballs==2.7.1",
+    "aiohttp==3.14.5",
+    "aiosignal==1.4.0",
+    "annotated-types==0.8.0",
+    "asttokens==2.4.1",
+    "async-timeout==5.0.1",
+    "attrs==26.1.0",
+    "backports.asyncio.runner==1.2.0",
+    "bitarray==3.12.3",
+    "cached-property==1.5.2",
+    "certifi==2026.10.23",
+    "charset-normalizer==3.5.2",
+    "ckzg==2.1.8",
+    "coverage==7.16.2",
+    "cytoolz==1.2.0",
+    "distlib==0.4.4",
+    "eth-account==0.13.7",
+    "eth-bloom==4.0.0",
+    "eth-hash==0.8.0",
+    "eth-keyfile==0.8.1",
+    "eth-keys==0.4.0",
+    "eth-rlp==3.0.0",
+    "eth-stdlib==0.2.6",
+    "eth-tester==0.8.0b3",
+    "eth-typing==3.5.2",
+    "eth-utils==2.3.2",
+    "eth_abi==5.0.1",
+    "exceptiongroup==1.3.1",
+    "execnet==2.1.2",
+    "filelock==4.1.0",
+    "freezegun==1.5.5",
+    "frozenlist==1.8.0",
+    "hexbytes==2.0.0",
+    "hypothesis==5.49.0",
+    "idna==3.20",
+    "importlib_metadata==9.0.1",
+    "iniconfig==2.3.1",
+    "jsonschema==4.26.0",
+    "jsonschema-specifications==2025.9.1",
+    "lark==1.1.2",
+    "lark-parser==0.12.0",
+    "lru-dict==1.4.1",
+    "mock==5.2.0",
+    "multidict==7.1.0",
+    "mypy_extensions==0.4.4",
+    "nose==1.3.7",
+    "packaging==26.3",
+    "parsimonious==0.9.0",
+    "pip==23.0.1",
+    "platformdirs==4.12.4",
+    "pluggy==1.7.0",
+    "propcache==0.5.4",
+    "protobuf==7.36.2",
+    "py==1.11.0",
+    "py-ecc==6.0.0",
+    "py-evm==0.6.1a2",
+    "pycryptodome==3.24.1",
+    "pydantic==2.14.3",
+    "pydantic_core==2.50.4",
+    "pyethash==0.1.27",
+    "Pygments==2.21.0",
+    "pytest==9.2.0",
+    "pytest-asyncio==1.5.0",
+    "pytest-cov==2.12.1",
+    "pytest-forked==1.6.0",
+    "pytest-instafail==0.5.0",
+    "pytest-mock==3.17.0",
+    "pytest-rerunfailures==10.3",
+    "pytest-split==0.11.0",
+    "pytest-xdist==2.5.0",
+    "python-dateutil==3.0.0",
+    "python-discovery==1.9.5",
+    "PyYAML==6.0.3",
+    "referencing==0.37.0",
+    "regex==2026.9.29",
+    "requests==2.34.2",
+    "requests-mock==1.12.1",
+    "responses==0.26.3",
+    "rlp==3.0.0",
+    "rpds-py==0.30.0",
+    "safe-pysha3==1.0.7",
+    "semantic-version==2.10.0",
+    "setuptools==79.0.1",
+    "six==1.17.0",
+    "sortedcontainers==2.4.0",
+    "toml==0.10.2",
+    "tomli==2.5.0",
+    "toolz==1.2.0",
+    "tox==3.28.0",
+    "trie==2.1.1",
+    "typing-inspection==0.4.5",
+    "typing_extensions==4.16.0",
+    "tzdata==2026.6",
+    "urllib3==2.8.0",
+    "virtualenv==21.15.6",
+    "web3==6.0.0",
+    "websockets==16.1.1",
+    "wheel==0.46.3",
+    "yarl==1.25.1",
+    "zipp==4.1.2"
+  ],
+  "reference": {
+    "schema": 1,
+    "advisory": {
+      "id": "GHSA-w9g2-3w7p-72g9",
+      "summary": "Incorrect success value returned in vyper",
+      "details": "### Background\nDuring the audit of [Lido's Gate Seals](https://github.com/lidofinance/gate-seals) code [statemind](https://statemind.io) team identified a weird behavior of the code that uses `raw_call`: https://github.com/lidofinance/gate-seals/blob/051593e74df01a4131c485b4fda52e691cd4b7d8/contracts/GateSeal.vy#L164 .\n\nConstruction like this:\n```vyper\nsuccess = raw_call(\n    sealable,\n    _abi_encode(SEAL_DURATION_SECONDS, method_id=method_id(\"pauseFor(uint256)\")),\n    revert_on_failure=False\n)\n```\nwas not fully documented: https://docs.vyperlang.org/en/v0.3.7/built-in-functions.html#raw_call .\n\nThe documentation says that: if `max_outsize=0` it should return nothing and then it says that if `revert_on_failure=False` it should return a `success` flag in the tuple of response, but what if `max_outsize=0`  and `revert_on_failure=False`.\n\n<img width=\"715\" alt=\"image\" src=\"https://user-images.githubusercontent.com/22330612/232125364-d2b3bbac-0b4f-40cb-80ff-f55d8eafef44.png\">\n\n So the team started researching what exactly happened in that case, after some research we found that the Vyper compiler generates the wrong bytecode in that case, it generates the sequence:\n```\nCALL // call\nMLOAD // MLOAD is wrong since the CALL result is already stored in the stack\n```\n\n### Impact\nExample of buggy code:\n```vyper\n@external\ndef returnSome(calling: address, a: uint256) -> bool:\n    success: bool = false\n    success = raw_call(\n        calling,\n        _abi_encode(a, method_id=method_id(\"a(uint256)\")),\n        revert_on_failure=False\n        )\n```\n\nany contract that uses the `raw_call` with `revert_on_failure=False` and `max_outsize=0` receives the wrong response from `raw_call`. Depending on the memory garbage, the result can be either `True` or `False`.\n\n### Patches\nFix by @charles-cooper https://github.com/vyperlang/vyper/commit/851f7a1b3aa2a36fd041e3d0ed38f9355a58c8ae\n\n### Workarounds\nThe simple workaround is always to put  `max_outsize>0`.\nWorkaround example https://github.com/lidofinance/gate-seals/pull/5/files\n\n### References\nLido's fix: https://github.com/lidofinance/gate-seals/pull/5/files\n",
+      "aliases": [
+        "CVE-2023-30629",
+        "PYSEC-2023-131"
+      ],
+      "published": "2023-04-24T22:33:52Z",
+      "modified": "2026-09-10T03:50:01.176366652Z",
+      "severity": "HIGH",
+      "cwe_ids": [
+        "CWE-670"
+      ],
+      "affected": [
+        {
+          "package": "vyper",
+          "ranges": [
+            {
+              "type": "ECOSYSTEM",
+              "events": [
+                {
+                  "introduced": "0.3.1"
+                },
+                {
+                  "fixed": "0.3.8"
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "references": [
+        {
+          "type": "WEB",
+          "url": "https://github.com/vyperlang/vyper/security/advisories/GHSA-w9g2-3w7p-72g9"
+        },
+        {
+          "type": "ADVISORY",
+          "url": "https://nvd.nist.gov/vuln/detail/CVE-2023-30629"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/lidofinance/gate-seals/pull/5/files"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/vyperlang/vyper/commit/851f7a1b3aa2a36fd041e3d0ed38f9355a58c8ae"
+        },
+        {
+          "type": "WEB",
+          "url": "https://docs.vyperlang.org/en/v0.3.7/built-in-functions.html#raw_call"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/lidofinance/gate-seals/blob/051593e74df01a4131c485b4fda52e691cd4b7d8/contracts/GateSeal.vy#L164"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/pypa/advisory-database/tree/main/vulns/vyper/PYSEC-2023-131.yaml"
+        },
+        {
+          "type": "PACKAGE",
+          "url": "https://github.com/vyperlang/vyper"
+        }
+      ],
+      "source": "https://api.osv.dev/v1/vulns/GHSA-w9g2-3w7p-72g9",
+      "related_advisories": [
+        {
+          "id": "PYSEC-2023-131",
+          "summary": "",
+          "details": "Vyper is a Pythonic Smart Contract Language for the ethereum virtual machine. In versions 0.3.1 through 0.3.7, the Vyper compiler generates the wrong bytecode. Any contract that uses the `raw_call` with `revert_on_failure=False` and `max_outsize=0` receives the wrong response from `raw_call`. Depending on the memory garbage, the result can be either `True` or `False`. A patch is available and, as of time of publication, anticipated to be part of Vyper 0.3.8. As a workaround, one may always put  `max_outsize>0`.",
+          "source": "https://api.osv.dev/v1/vulns/PYSEC-2023-131"
+        }
+      ],
+      "status": "ok"
+    },
+    "fix_commit": {
+      "status": "ok",
+      "sha": "851f7a1b3aa2a36fd041e3d0ed38f9355a58c8ae",
+      "authored_at": "2023-04-24T10:41:02-07:00",
+      "committed_at": "2023-04-24T10:41:02-07:00",
+      "message": "Merge pull request from GHSA-w9g2-3w7p-72g9\n\nit was getting tagged as a pointer instead of a stack value during\ncodegen",
+      "url": "https://github.com/vyperlang/vyper/commit/851f7a1b3aa2a36fd041e3d0ed38f9355a58c8ae"
+    },
+    "pull_requests": [
+      {
+        "status": "ok",
+        "number": 5,
+        "url": "https://github.com/lidofinance/gate-seals/pull/5",
+        "title": "fix: capture response from raw_call",
+        "body": "capturing `response` to keep the compiler from what acting out,\r\nFor details, see https://docs.vyperlang.org/en/stable/built-in-functions.html#raw_call",
+        "merged_at": "2023-04-14T11:10:23Z",
+        "merge_commit_sha": "399666cc96eae5b9e314ae13fe2d0badd8eb5edc"
+      }
+    ],
+    "pull_requests_status": "ok",
+    "enriched_at": "2026-11-13T19:30:25+00:00",
+    "note": "Human-written context from OSV and the project's git history. Answer-bearing: never include in model prompts."
+  }
+}

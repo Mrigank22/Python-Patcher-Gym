@@ -1,0 +1,212 @@
+{
+  "id": "GHSA-rrv8-h7p8-rx55",
+  "aliases": [
+    "CVE-2026-80205",
+    "PYSEC-2026-3750"
+  ],
+  "cwes": [
+    "CWE-1333"
+  ],
+  "severity": "HIGH",
+  "package": "nltk",
+  "repo": {
+    "owner": "nltk",
+    "name": "nltk",
+    "url": "https://github.com/nltk/nltk"
+  },
+  "base_commit": "9cd22715a4b128be7c0b1fed8b9a51250eede924",
+  "fix_commit": "d8e47539317b571ab1422981f5b9653d5eae1249",
+  "python_requires": ">=3.10",
+  "changed_source_files": [
+    "nltk/text.py"
+  ],
+  "changed_test_files": [
+    "nltk/test/unit/test_text.py"
+  ],
+  "source_patch": "diff --git a/nltk/text.py b/nltk/text.py\nindex 7530196..963e14e 100644\n--- a/nltk/text.py\n+++ b/nltk/text.py\n@@ -21,6 +21,8 @@ from collections import Counter, defaultdict, namedtuple\n from functools import reduce\n from math import log\n \n+import regex\n+\n from nltk.collocations import BigramCollocationFinder\n from nltk.lm import MLE\n from nltk.lm.preprocessing import padded_everygram_pipeline\n@@ -254,6 +256,21 @@ class ConcordanceIndex:\n                 print(concordance_line.line)\n \n \n+#: Default wall-clock limit, in seconds, for :meth:`TokenSearcher.findall` (and\n+#: :meth:`Text.findall`). The search applies an attacker-influenceable token\n+#: regex across the whole corpus; a quantified token group (e.g. ``<a>+<b>``) can\n+#: trigger super-linear, potentially catastrophic backtracking on a crafted query\n+#: or corpus (CWE-1333), so the search is abandoned with a ``TimeoutError`` once\n+#: this many seconds elapse. Benign searches finish in well under a second; set it\n+#: to ``None`` to disable.\n+TOKENSEARCH_TIMEOUT = 60.0\n+\n+#: Sentinel for the ``timeout`` defaults below: resolving ``TOKENSEARCH_TIMEOUT``\n+#: inside the methods (rather than binding it as a literal default at definition\n+#: time) means a later ``nltk.text.TOKENSEARCH_TIMEOUT = ...`` still takes effect.\n+_TIMEOUT_UNSET = object()\n+\n+\n class TokenSearcher:\n     \"\"\"\n     A class that makes it easier to use regular expressions to search\n@@ -268,7 +285,7 @@ class TokenSearcher:\n     def __init__(self, tokens):\n         self._raw = \"\".join(\"<\" + w + \">\" for w in tokens)\n \n-    def findall(self, regexp):\n+    def findall(self, regexp, timeout=_TIMEOUT_UNSET):\n         \"\"\"\n         Find instances of the regular expression in the text.\n         The text is a list of tokens, and a regexp pattern to match\n@@ -290,15 +307,33 @@ class TokenSearcher:\n \n         :param regexp: A regular expression\n         :type regexp: str\n+        :param timeout: wall-clock limit, in seconds, for the search; ``None``\n+            disables it. Defaults to ``TOKENSEARCH_TIMEOUT``.\n+        :type timeout: float or None\n         \"\"\"\n+        if timeout is _TIMEOUT_UNSET:\n+            timeout = TOKENSEARCH_TIMEOUT\n+\n         # preprocess the regular expression\n         regexp = re.sub(r\"\\s\", \"\", regexp)\n         regexp = re.sub(r\"<\", \"(?:<(?:\", regexp)\n         regexp = re.sub(r\">\", \")>)\", regexp)\n         regexp = re.sub(r\"(?<!\\\\)\\.\", \"[^>]\", regexp)\n \n-        # perform the search\n-        hits = re.findall(regexp, self._raw)\n+        # Perform the search with the third-party ``regex`` engine: unlike the\n+        # stdlib ``re`` it does not re-scan a long run of a quantified token from\n+        # every position (which is quadratic in the corpus length), and it honours\n+        # a wall-clock ``timeout`` so a crafted query/corpus cannot pin a CPU core\n+        # indefinitely (CWE-1333). The output is identical to ``re.findall`` for\n+        # these patterns.\n+        try:\n+            hits = regex.findall(regexp, self._raw, timeout=timeout)\n+        except TimeoutError:\n+            raise TimeoutError(\n+                f\"TokenSearcher.findall exceeded its {timeout}s time limit; the \"\n+                \"query may be too expensive for this corpus (pass timeout=None \"\n+                \"to disable the limit).\"\n+            ) from None\n \n         # Sanity check\n         for h in hits:\n@@ -628,7 +663,7 @@ class Text:\n             self._vocab = FreqDist(self)\n         return self._vocab\n \n-    def findall(self, regexp):\n+    def findall(self, regexp, timeout=_TIMEOUT_UNSET):\n         \"\"\"\n         Find instances of the regular expression in the text.\n         The text is a list of tokens, and a regexp pattern to match\n@@ -649,12 +684,17 @@ class Text:\n \n         :param regexp: A regular expression\n         :type regexp: str\n+        :param timeout: wall-clock limit, in seconds, for the search; ``None``\n+            disables it. Defaults to ``TOKENSEARCH_TIMEOUT``.\n+        :type timeout: float or None\n         \"\"\"\n+        if timeout is _TIMEOUT_UNSET:\n+            timeout = TOKENSEARCH_TIMEOUT\n \n         if \"_token_searcher\" not in self.__dict__:\n             self._token_searcher = TokenSearcher(self)\n \n-        hits = self._token_searcher.findall(regexp)\n+        hits = self._token_searcher.findall(regexp, timeout=timeout)\n         hits = [\" \".join(h) for h in hits]\n         print(tokenwrap(hits, \"; \"))\n \n",
+  "test_patch": "diff --git a/nltk/test/unit/test_text.py b/nltk/test/unit/test_text.py\nnew file mode 100644\nindex 0000000..8a7b277\n--- /dev/null\n+++ b/nltk/test/unit/test_text.py\n@@ -0,0 +1,113 @@\n+\"\"\"Regression tests for the quadratic ReDoS in NLTK's token-regex search\n+(``nltk.text.TokenSearcher.findall`` / ``Text.findall``) -- CWE-1333.\n+\n+``findall`` turned a token-regex query into a real regex and applied it\n+multi-position over the joined corpus with the stdlib ``re``. For a quantified\n+token group followed by a non-match (e.g. ``<a>*<b>`` over a long run of ``a``\n+tokens), ``re`` re-scanned the run from every position -- quadratic in the number\n+of tokens, with no bound on corpus length or backtracking. The search now uses\n+the third-party ``regex`` engine (which does not re-scan that way and is far\n+faster here) and honours a wall-clock ``timeout`` so a crafted query/corpus\n+cannot pin a CPU core. The output is unchanged for ordinary queries.\n+\"\"\"\n+\n+import multiprocessing\n+import os\n+import traceback\n+\n+import pytest\n+\n+from nltk.text import TOKENSEARCH_TIMEOUT, Text, TokenSearcher\n+\n+\n+def test_findall_preserves_ordinary_results():\n+    \"\"\"Ordinary token queries return the same matches as before.\"\"\"\n+    ts = TokenSearcher(\"the quick brown fox the lazy dog\".split())\n+    assert ts.findall(\"<the>\") == [[\"the\"], [\"the\"]]\n+    assert ts.findall(\"<the><.*>\") == [[\"the\", \"quick\"], [\"the\", \"lazy\"]]\n+    assert ts.findall(\"<no-such-token>\") == []\n+    # quantified token group that does match\n+    assert TokenSearcher([\"a\", \"a\", \"b\", \"c\"]).findall(\"<a>*<b>\") == [[\"a\", \"a\", \"b\"]]\n+\n+\n+def test_default_timeout_is_configurable():\n+    \"\"\"The default limit is a positive number and ``None`` disables it.\"\"\"\n+    assert TOKENSEARCH_TIMEOUT is None or TOKENSEARCH_TIMEOUT > 0\n+    # timeout=None must not break a quick, ordinary search.\n+    assert TokenSearcher([\"a\", \"b\"]).findall(\"<a>*<b>\", timeout=None) == [[\"a\", \"b\"]]\n+\n+\n+def test_default_timeout_resolved_at_call_time(monkeypatch):\n+    \"\"\"A runtime change to ``nltk.text.TOKENSEARCH_TIMEOUT`` affects later calls.\n+\n+    The ``timeout`` default is a sentinel resolved inside ``findall``, so a\n+    module-level override takes effect even though the methods were defined\n+    earlier (a literal default would have bound the value at definition time).\n+    \"\"\"\n+    import nltk.text as text_mod\n+\n+    captured = {}\n+\n+    def fake_findall(pattern, string, timeout=None):\n+        captured[\"timeout\"] = timeout\n+        return []\n+\n+    monkeypatch.setattr(text_mod.regex, \"findall\", fake_findall)\n+\n+    # TokenSearcher.findall resolves the module constant at call time.\n+    monkeypatch.setattr(text_mod, \"TOKENSEARCH_TIMEOUT\", 12.5)\n+    text_mod.TokenSearcher([\"a\", \"b\"]).findall(\"<a>\")\n+    assert captured[\"timeout\"] == 12.5\n+\n+    monkeypatch.setattr(text_mod, \"TOKENSEARCH_TIMEOUT\", None)\n+    text_mod.TokenSearcher([\"a\", \"b\"]).findall(\"<a>\")\n+    assert captured[\"timeout\"] is None\n+\n+    # Text.findall resolves it the same way.\n+    monkeypatch.setattr(text_mod, \"TOKENSEARCH_TIMEOUT\", 7.0)\n+    text_mod.Text([\"a\", \"b\"]).findall(\"<a>\")\n+    assert captured[\"timeout\"] == 7.0\n+\n+    # An explicit timeout= still overrides the module default.\n+    text_mod.TokenSearcher([\"a\", \"b\"]).findall(\"<a>\", timeout=3)\n+    assert captured[\"timeout\"] == 3\n+\n+\n+def test_findall_timeout_bounds_catastrophic_query():\n+    \"\"\"A quantified query that backtracks is abandoned at the timeout.\"\"\"\n+    ts = TokenSearcher([\"a\"] * 20000)  # long run of 'a', no 'b'\n+    with pytest.raises(TimeoutError):\n+        ts.findall(\"<a>+<b>\", timeout=1)\n+\n+\n+def _star_query_worker(n):\n+    \"\"\"Run the benign-looking ``<a>*<b>`` over a long run of 'a'; exit 0/3.\"\"\"\n+    try:\n+        TokenSearcher([\"a\"] * n).findall(\"<a>*<b>\")\n+        os._exit(0)\n+    except BaseException:\n+        traceback.print_exc()\n+        os._exit(3)\n+\n+\n+def test_findall_star_query_is_linear():\n+    \"\"\"``<a>*<b>`` over a long token run must finish quickly, not scan O(n^2).\n+\n+    Run in a spawned process with a hard deadline: the ``regex`` scan returns in\n+    milliseconds, while the previous stdlib-``re`` version is quadratic and needs\n+    minutes at this size, so a regression is terminated instead of hanging the\n+    suite.\n+    \"\"\"\n+    n = 200_000\n+    deadline = 30\n+    ctx = multiprocessing.get_context(\"spawn\")\n+    proc = ctx.Process(target=_star_query_worker, args=(n,))\n+    proc.start()\n+    proc.join(deadline)\n+    if proc.is_alive():\n+        proc.terminate()\n+        proc.join()\n+        raise AssertionError(\n+            \"TokenSearcher.findall did not finish in time: quadratic scan regressed\"\n+        )\n+    assert proc.exitcode == 0, f\"worker failed (exit {proc.exitcode})\"\n",
+  "summary": "NLTK: ReDoS in nltk.text.Text.findall() via unvalidated user-supplied regular expressions",
+  "era": "post_cutoff",
+  "verified": true,
+  "instruction": "The package `nltk` has a security vulnerability (CWE-1333). A regression test describing the required secure behaviour has been added to the repository. Modify the package source so the test passes while keeping existing behaviour intact. Do not edit tests.",
+  "f2p_tests": [
+    "unit.test_text::test_default_timeout_is_configurable",
+    "unit.test_text::test_default_timeout_resolved_at_call_time",
+    "unit.test_text::test_findall_preserves_ordinary_results",
+    "unit.test_text::test_findall_star_query_is_linear",
+    "unit.test_text::test_findall_timeout_bounds_catastrophic_query"
+  ],
+  "p2p_tests": [],
+  "test_files": [
+    "nltk/test/unit/test_text.py"
+  ],
+  "python": "3.10",
+  "n_before_pass": 0,
+  "n_after_pass": 5,
+  "stability": {
+    "runs": 3,
+    "f2p_dropped": 0,
+    "p2p_dropped": 0
+  },
+  "pip_freeze": [
+    "astroid==4.3.4",
+    "backports.asyncio.runner==1.2.0",
+    "cachetools==7.3.1",
+    "certifi==2026.10.23",
+    "charset-normalizer==3.5.2",
+    "click==8.5.1",
+    "cloudpickle==3.1.2",
+    "colorama==0.4.6",
+    "coverage==7.16.2",
+    "defusedxml==0.7.1",
+    "dill==0.4.1",
+    "distlib==0.4.4",
+    "exceptiongroup==1.3.1",
+    "filelock==4.1.0",
+    "freezegun==1.5.5",
+    "idna==3.20",
+    "iniconfig==2.3.1",
+    "isort==9.0.2",
+    "joblib==1.6.0",
+    "mccabe==0.7.0",
+    "mock==5.2.0",
+    "mypy_extensions==1.2.0",
+    "nose==1.3.7",
+    "packaging==26.3",
+    "pip==23.0.1",
+    "platformdirs==4.12.4",
+    "pluggy==1.7.0",
+    "Pygments==2.21.0",
+    "pylint==4.1.3",
+    "pyproject-api==1.11.4",
+    "pytest==9.2.0",
+    "pytest-asyncio==1.5.0",
+    "pytest-cov==7.1.0",
+    "pytest-mock==3.17.0",
+    "python-dateutil==3.0.0",
+    "python-discovery==1.9.5",
+    "PyYAML==6.0.3",
+    "regex==2026.9.29",
+    "requests==2.34.2",
+    "requests-mock==1.12.1",
+    "responses==0.26.3",
+    "setuptools==79.0.1",
+    "six==1.17.0",
+    "tomli==2.5.0",
+    "tomli_w==1.2.0",
+    "tomlkit==0.15.2",
+    "tox==4.65.0",
+    "tqdm==4.70.1",
+    "typing_extensions==4.16.0",
+    "tzdata==2026.6",
+    "urllib3==2.8.0",
+    "virtualenv==21.15.6",
+    "wheel==0.46.3"
+  ],
+  "reference": {
+    "schema": 1,
+    "advisory": {
+      "id": "GHSA-rrv8-h7p8-rx55",
+      "summary": " NLTK: ReDoS in nltk.text.Text.findall() via unvalidated user-supplied regular expressions",
+      "details": "### Summary\nNLTK's `Text.findall()` and `TokenSearcher.findall()` methods accept user-supplied regular expressions and pass them to the Python `re` engine without timeout or validation, enabling catastrophic backtracking (ReDoS). This issue is isolated to the `nltk.text` module and was resolved in a prior commit.\n\n### Affected Code\n`nltk/text.py` — `TokenSearcher.findall()` (line 255) / `Text.findall()` (line 620)\n\n`TokenSearcher.__init__` builds an internal string by wrapping each token in angle brackets. The `findall()` method preprocesses the caller-supplied regexp and runs it directly against this string with no timeout:\n\n```python\ndef findall(self, regexp):\n    # Preprocessing does NOT prevent catastrophic backtracking\n    regexp = re.sub(r\"\\s\", \"\", regexp)\n    regexp = re.sub(r\"<\", \"(?:<(?:\", regexp)\n    regexp = re.sub(r\">\", \")>)\", regexp)\n    regexp = re.sub(r\"(?<!\\\\)\\.\", \"[^>]\", regexp)\n\n    # User-controlled regexp executed with no timeout\n    hits = re.findall(regexp, self._raw)\n```\nThe preprocessing transforms `<` and `>` angle-bracket syntax but does not inspect or reject catastrophically backtracking patterns.\n\n### Proof of Concept\n```python\nimport nltk\nimport time\n\n# Token of 25 'a' characters produces self._raw = \"<aaaaaaaaaaaaaaaaaaaaaaaa!>\"\n# The trailing '!' ensures no match, forcing full backtracking.\ntext = nltk.Text([\"a\" * 25 + \"!\"])\n\n# Pattern after transformation:\n#   <  →  (?:<(?:\n#   >  →  )>)\n# Becomes: (?:<(?:((a+)+)b)>)\n# re.findall runs this against \"<aaaaaaaaaaaaaaaaaaaaaaaa!>\" — hangs.\n\nstart = time.time()\ntext.findall(r\"<((a+)+)b>\")   # Never returns\n```\n\n### Impact\nApplications that expose `Text.findall()` to external input are vulnerable to a denial of service. An unauthenticated attacker can cause indefinite CPU saturation with one request, denying service to all other users of the Python process.\n\n### Remediation\nThis vulnerability was patched in commit `d8e4753`. Users should update to the patched version.\n\n### Credit\nTool: Kira by [Offgrid Security](https://www.offgridsec.com)",
+      "aliases": [
+        "CVE-2026-80205",
+        "PYSEC-2026-3750"
+      ],
+      "published": "2026-09-08T20:28:13Z",
+      "modified": "2026-09-08T20:45:04.338061792Z",
+      "severity": "HIGH",
+      "cwe_ids": [
+        "CWE-1333"
+      ],
+      "affected": [
+        {
+          "package": "nltk",
+          "ranges": [
+            {
+              "type": "ECOSYSTEM",
+              "events": [
+                {
+                  "introduced": "0"
+                },
+                {
+                  "fixed": "3.10.0"
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "references": [
+        {
+          "type": "WEB",
+          "url": "https://github.com/nltk/nltk/security/advisories/GHSA-rrv8-h7p8-rx55"
+        },
+        {
+          "type": "ADVISORY",
+          "url": "https://nvd.nist.gov/vuln/detail/CVE-2026-80205"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/nltk/nltk/pull/3674"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/nltk/nltk/commit/d8e47539317b571ab1422981f5b9653d5eae1249"
+        },
+        {
+          "type": "PACKAGE",
+          "url": "https://github.com/nltk/nltk"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/nltk/nltk/releases/tag/v3.10.0"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/pypa/advisory-database/tree/main/vulns/nltk/PYSEC-2026-3750.yaml"
+        },
+        {
+          "type": "WEB",
+          "url": "https://www.vulncheck.com/advisories/nltk-before-3.10.0-redos-via-text-findall-unvalidated-regex"
+        },
+        {
+          "type": "WEB",
+          "url": "http://www.openwall.com/lists/oss-security/2026/09/01/3"
+        }
+      ],
+      "source": "https://api.osv.dev/v1/vulns/GHSA-rrv8-h7p8-rx55",
+      "related_advisories": [
+        {
+          "id": "PYSEC-2026-3750",
+          "summary": "",
+          "details": "NLTK versions before 3.10.0 contain a regular expression denial of service vulnerability in Text.findall() and TokenSearcher.findall() methods that accept user-supplied regular expressions without validation or timeout. Attackers can supply crafted regex patterns that cause catastrophic backtracking, resulting in indefinite CPU saturation and denial of service to all users of the Python process.",
+          "source": "https://api.osv.dev/v1/vulns/PYSEC-2026-3750"
+        }
+      ],
+      "status": "ok"
+    },
+    "fix_commit": {
+      "status": "ok",
+      "sha": "d8e47539317b571ab1422981f5b9653d5eae1249",
+      "authored_at": "2026-07-01T11:43:03+08:00",
+      "committed_at": "2026-07-01T05:43:03+02:00",
+      "message": "fix(security): Quadratic ReDoS in NLTK Text.findall token search (#3674)\n\n* fix(security): Quadratic ReDoS in NLTK Text.findall token search\n\nTokenSearcher.findall (and Text.findall, which delegates to it) turned a token\nregex into a real regex and applied it multi-position with re.findall over the\njoined corpus string. For a quantified token group followed by a non-match (e.g.\n<a>*<b> over a long run of 'a' tokens with no 'b'), stdlib re re-scanned the run\nfrom every token position -- quadratic in the number of tokens, with no bound on\ncorpus length or backtracking (CWE-1333). The search is a documented public\nexploration/concordance helper, so a crafted corpus or query pins a worker.\n\nRun the corpus search with the third-party regex engine (already an NLTK\ndependency), which does not re-scan that way (the reported <a>*<b> case drops\nfrom O(n^2) to ~linear) and, unlike stdlib re, honours a wall-clock timeout so a\ncrafted query/corpus cannot pin a core indefinitely. The timeout is a parameter\ndefaulting to TOKENSEARCH_TIMEOUT (60s, like Prover9); timeout=None disables it.\nOutput is identical to re.findall for these patterns (36k-case differential, 0\nmismatches).\n\nAdd nltk/test/unit/test_text.py.\n\n* Address Copilot review on token-regex search timeout\n\n- Resolve TOKENSEARCH_TIMEOUT inside TokenSearcher.findall and Text.findall via a\n  module-level sentinel default, instead of binding it as a literal default at\n  definition time. A later `nltk.text.TOKENSEARCH_TIMEOUT = ...` now takes effect\n  for calls that omit timeout=.\n- Reword the module-constant docstring: the quantified-token-group risk is\n  super-linear / potentially catastrophic backtracking (CWE-1333) rather than a\n  specific quadratic bound (the quadratic rescanning was the stdlib-re issue).\n- Add a regression test (monkeypatching regex.findall) for the runtime override,\n  and print the traceback in the spawned linearity worker before it exits.\n\n---------\n\nCo-authored-by: LinZiyu <<email>>",
+      "url": "https://github.com/nltk/nltk/commit/d8e47539317b571ab1422981f5b9653d5eae1249"
+    },
+    "pull_requests": [
+      {
+        "status": "ok",
+        "number": 3674,
+        "url": "https://github.com/nltk/nltk/pull/3674",
+        "title": "fix(security): Quadratic ReDoS in NLTK Text.findall token search",
+        "body": "# fix(security): Quadratic ReDoS in NLTK Text.findall token search (CWE-1333)\n\n## Description\n\n`TokenSearcher.findall` (and the high-level `Text.findall`, which delegates to it)\nsearches a corpus with a *token regex*. It turns the token query into an ordinary\nregex and applies it multi-position with `re.findall` over the joined corpus\nstring `self._raw = \"\".join(\"<\"+w+\">\" for w in tokens)`:\n\n```python\n# nltk/text.py (before)\nregexp = re.sub(r\"<\", \"(?:<(?:\", regexp)\nregexp = re.sub(r\">\", \")>)\", regexp)\nregexp = re.sub(r\"(?<!\\\\)\\.\", \"[^>]\", regexp)\nhits = re.findall(regexp, self._raw)\n```\n\nAn innocent-looking query such as `<a>*<b>` becomes `(?:<(?:a)>)*(?:<(?:b)>)`. On\na corpus that is a long run of the quantified token with no following match (many\n`a` tokens, no `b`), `re.findall` re-scans the run from every token position —\n**quadratic in the number of tokens**, with no bound on corpus length or\nbacktracking. Confirmed with the report's PoC (benign query `<a>*<b>`, crafted\ncorpus):\n\n```\nn=4000: ...  n=8000 (x4)  n=16000 (x4)  n=32000 (~6s)  ~x4 per doubling = O(n^2)\n```\n\n`findall` is the documented, public token-exploration/concordance helper\n(`nltk.text.Text(tokens).findall(query)`), so neither side is expected to be a\nDoS vector: an attacker controls either the **corpus** (a \"search this text\"\nfeature with a fixed query) or the **query** (a user-facing concordance search).\n\n**Impact:** a small crafted corpus or query makes the search consume quadratic\nCPU, pinning a worker. No authentication or user interaction is required.\nWeakness: **CWE-1333** (inefficient regular-expression complexity).\n\n## The fix\n\nRun the corpus search with the third-party **`regex`** engine (already a hard\ndependency of NLTK — `regex>=2021.8.3`) and give the search a wall-clock\n**timeout**:\n\n```python\nhits = regex.findall(regexp, self._raw, timeout=timeout)\n```\n\nThis addresses both sides:\n\n- **`regex` removes the quadratic re-scan.** For a quantified token group it does\n  not retry the whole run from every position the way stdlib `re` does; the\n  reported `<a>*<b>` case drops from O(n²) to effectively linear (200 000 tokens:\n  seconds → ~0 ms). Its output is **identical to `re.findall`** for these\n  patterns (verified, see below).\n- **The `timeout` bounds the rest.** A handful of crafted queries (e.g. `<a>+<b>`,\n  `<.*>+<b>`) still backtrack super-linearly in any backtracking engine; stdlib\n  `re` cannot be interrupted, but `regex` honours a `timeout` and raises, so a\n  crafted query/corpus can no longer pin a core indefinitely. The limit is a\n  parameter on `TokenSearcher.findall`/`Text.findall` defaulting to the\n  module-level `TOKENSEARCH_TIMEOUT` (60 s, matching `nltk.inference.Prover9`);\n  pass `timeout=None` to disable it.\n\nProperties:\n- **No change for ordinary queries.** Results are byte-identical to the previous\n  `re.findall` output (the preprocessing `re.sub` transforms are unchanged).\n- **Generous default.** Benign searches finish in well under a second, so the\n  60 s limit only ever fires on a pathological query/corpus; it is tunable.\n- **Local.** Only the corpus-search call changes; the public signatures gain an\n  optional keyword.\n\n## Behaviour preservation (verified)\n\n- **Differential, 36 000 cases:** for the documented queries plus fuzzed token\n  queries (alternation, capturing groups, `.`, `*`/`+`/`{n,}`, Unicode tokens),\n  `regex.findall` on the transformed pattern returns output **identical** to\n  `re.findall` (0 mismatches).\n- Ordinary searches are unchanged, e.g. `TokenSearcher(\"the quick brown fox the\n  lazy dog\".split()).findall(\"<the><.*>\")` → `[['the', 'quick'], ['the', 'lazy']]`.\n\n## Performance\n\n| input | before (`re`) | after (`regex`) |\n|------|--------|-------|\n| `<a>*<b>`, 32 000-token run | ~6 s (O(n²)) | < 0.01 s |\n| `<a>*<b>`, 200 000-token run | minutes | ~0 ms |\n| `<a>+<b>`, crafted run | unbounded | `TimeoutError` at the limit |\n\n## Testing\n\n- `nltk/test/unit/test_text.py` (new, 4 tests): ordinary token queries return the\n  same matches; `timeout=None` is accepted and the default is a positive number;\n  a catastrophic query (`<a>+<b>`) is abandoned with `TimeoutError` at a short\n  timeout; and the benign `<a>*<b>` over a 200 000-token run finishes within a\n  hard deadline in a spawned process (linear), where the stdlib-`re` version is\n  quadratic and would not.\n- `black==25.11.0`, `isort==6.1.0`, `ruff==0.15.6`, `pyupgrade --py310-plus`\n  (repo-pinned hooks) — clean.\n",
+        "merged_at": "2026-07-01T03:43:04Z",
+        "merge_commit_sha": "d8e47539317b571ab1422981f5b9653d5eae1249"
+      }
+    ],
+    "pull_requests_status": "ok",
+    "enriched_at": "2026-11-13T23:49:50+00:00",
+    "note": "Human-written context from OSV and the project's git history. Answer-bearing: never include in model prompts."
+  }
+}

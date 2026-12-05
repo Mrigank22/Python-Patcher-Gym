@@ -1,0 +1,267 @@
+{
+  "id": "PYSEC-2024-4",
+  "aliases": [
+    "CVE-2024-22190",
+    "GHSA-2mqj-m65w-jghx"
+  ],
+  "cwes": [
+    "unknown"
+  ],
+  "severity": "CVSS:3.1/AV:L/AC:L/PR:N/UI:R/S:U/C:H/I:H/A:H",
+  "package": "gitpython",
+  "repo": {
+    "owner": "gitpython-developers",
+    "name": "GitPython",
+    "url": "https://github.com/gitpython-developers/GitPython"
+  },
+  "base_commit": "32c02d1c016b99dce9edc8895749fa936db85fab",
+  "fix_commit": "ef3192cc414f2fd9978908454f6fd95243784c7f",
+  "python_requires": ">=3.7",
+  "changed_source_files": [
+    "git/cmd.py",
+    "git/index/fun.py",
+    "git/util.py"
+  ],
+  "changed_test_files": [
+    "test/fixtures/polyglot",
+    "test/lib/helper.py",
+    "test/test_git.py",
+    "test/test_index.py",
+    "test/test_installation.py"
+  ],
+  "source_patch": "diff --git a/git/cmd.py b/git/cmd.py\nindex 9c94748..4413182 100644\n--- a/git/cmd.py\n+++ b/git/cmd.py\n@@ -46,6 +46,7 @@ from typing import (\n     Iterator,\n     List,\n     Mapping,\n+    Optional,\n     Sequence,\n     TYPE_CHECKING,\n     TextIO,\n@@ -102,7 +103,7 @@ def handle_process_output(\n         Callable[[bytes, \"Repo\", \"DiffIndex\"], None],\n     ],\n     stderr_handler: Union[None, Callable[[AnyStr], None], Callable[[List[AnyStr]], None]],\n-    finalizer: Union[None, Callable[[Union[subprocess.Popen, \"Git.AutoInterrupt\"]], None]] = None,\n+    finalizer: Union[None, Callable[[Union[Popen, \"Git.AutoInterrupt\"]], None]] = None,\n     decode_streams: bool = True,\n     kill_after_timeout: Union[None, float] = None,\n ) -> None:\n@@ -207,6 +208,68 @@ def handle_process_output(\n         finalizer(process)\n \n \n+def _safer_popen_windows(\n+    command: Union[str, Sequence[Any]],\n+    *,\n+    shell: bool = False,\n+    env: Optional[Mapping[str, str]] = None,\n+    **kwargs: Any,\n+) -> Popen:\n+    \"\"\"Call :class:`subprocess.Popen` on Windows but don't include a CWD in the search.\n+\n+    This avoids an untrusted search path condition where a file like ``git.exe`` in a\n+    malicious repository would be run when GitPython operates on the repository. The\n+    process using GitPython may have an untrusted repository's working tree as its\n+    current working directory. Some operations may temporarily change to that directory\n+    before running a subprocess. In addition, while by default GitPython does not run\n+    external commands with a shell, it can be made to do so, in which case the CWD of\n+    the subprocess, which GitPython usually sets to a repository working tree, can\n+    itself be searched automatically by the shell. This wrapper covers all those cases.\n+\n+    :note: This currently works by setting the ``NoDefaultCurrentDirectoryInExePath``\n+        environment variable during subprocess creation. It also takes care of passing\n+        Windows-specific process creation flags, but that is unrelated to path search.\n+\n+    :note: The current implementation contains a race condition on :attr:`os.environ`.\n+        GitPython isn't thread-safe, but a program using it on one thread should ideally\n+        be able to mutate :attr:`os.environ` on another, without unpredictable results.\n+        See comments in https://github.com/gitpython-developers/GitPython/pull/1650.\n+    \"\"\"\n+    # CREATE_NEW_PROCESS_GROUP is needed for some ways of killing it afterwards. See:\n+    # https://docs.python.org/3/library/subprocess.html#subprocess.Popen.send_signal\n+    # https://docs.python.org/3/library/subprocess.html#subprocess.CREATE_NEW_PROCESS_GROUP\n+    creationflags = subprocess.CREATE_NO_WINDOW | subprocess.CREATE_NEW_PROCESS_GROUP\n+\n+    # When using a shell, the shell is the direct subprocess, so the variable must be\n+    # set in its environment, to affect its search behavior. (The \"1\" can be any value.)\n+    if shell:\n+        safer_env = {} if env is None else dict(env)\n+        safer_env[\"NoDefaultCurrentDirectoryInExePath\"] = \"1\"\n+    else:\n+        safer_env = env\n+\n+    # When not using a shell, the current process does the search in a CreateProcessW\n+    # API call, so the variable must be set in our environment. With a shell, this is\n+    # unnecessary, in versions where https://github.com/python/cpython/issues/101283 is\n+    # patched. If not, in the rare case the ComSpec environment variable is unset, the\n+    # shell is searched for unsafely. Setting NoDefaultCurrentDirectoryInExePath in all\n+    # cases, as here, is simpler and protects against that. (The \"1\" can be any value.)\n+    with patch_env(\"NoDefaultCurrentDirectoryInExePath\", \"1\"):\n+        return Popen(\n+            command,\n+            shell=shell,\n+            env=safer_env,\n+            creationflags=creationflags,\n+            **kwargs,\n+        )\n+\n+\n+if os.name == \"nt\":\n+    safer_popen = _safer_popen_windows\n+else:\n+    safer_popen = Popen\n+\n+\n def dashify(string: str) -> str:\n     return string.replace(\"_\", \"-\")\n \n@@ -225,14 +288,6 @@ def dict_to_slots_and__excluded_are_none(self: object, d: Mapping[str, Any], exc\n ## -- End Utilities -- @}\n \n \n-if os.name == \"nt\":\n-    # CREATE_NEW_PROCESS_GROUP is needed to allow killing it afterwards. See:\n-    # https://docs.python.org/3/library/subprocess.html#subprocess.Popen.send_signal\n-    PROC_CREATIONFLAGS = subprocess.CREATE_NO_WINDOW | subprocess.CREATE_NEW_PROCESS_GROUP\n-else:\n-    PROC_CREATIONFLAGS = 0\n-\n-\n class Git(LazyMixin):\n     \"\"\"The Git class manages communication with the Git binary.\n \n@@ -992,11 +1047,8 @@ class Git(LazyMixin):\n                     redacted_command,\n                     '\"kill_after_timeout\" feature is not supported on Windows.',\n                 )\n-            # Only search PATH, not CWD. This must be in the *caller* environment. The \"1\" can be any value.\n-            maybe_patch_caller_env = patch_env(\"NoDefaultCurrentDirectoryInExePath\", \"1\")\n         else:\n             cmd_not_found_exception = FileNotFoundError\n-            maybe_patch_caller_env = contextlib.nullcontext()\n         # END handle\n \n         stdout_sink = PIPE if with_stdout else getattr(subprocess, \"DEVNULL\", None) or open(os.devnull, \"wb\")\n@@ -1011,20 +1063,18 @@ class Git(LazyMixin):\n             universal_newlines,\n         )\n         try:\n-            with maybe_patch_caller_env:\n-                proc = Popen(\n-                    command,\n-                    env=env,\n-                    cwd=cwd,\n-                    bufsize=-1,\n-                    stdin=(istream or DEVNULL),\n-                    stderr=PIPE,\n-                    stdout=stdout_sink,\n-                    shell=shell,\n-                    universal_newlines=universal_newlines,\n-                    creationflags=PROC_CREATIONFLAGS,\n-                    **subprocess_kwargs,\n-                )\n+            proc = safer_popen(\n+                command,\n+                env=env,\n+                cwd=cwd,\n+                bufsize=-1,\n+                stdin=(istream or DEVNULL),\n+                stderr=PIPE,\n+                stdout=stdout_sink,\n+                shell=shell,\n+                universal_newlines=universal_newlines,\n+                **subprocess_kwargs,\n+            )\n         except cmd_not_found_exception as err:\n             raise GitCommandNotFound(redacted_command, err) from err\n         else:\ndiff --git a/git/index/fun.py b/git/index/fun.py\nindex 402f85d..580493f 100644\n--- a/git/index/fun.py\n+++ b/git/index/fun.py\n@@ -18,7 +18,7 @@ from stat import (\n )\n import subprocess\n \n-from git.cmd import PROC_CREATIONFLAGS, handle_process_output\n+from git.cmd import handle_process_output, safer_popen\n from git.compat import defenc, force_bytes, force_text, safe_decode\n from git.exc import HookExecutionError, UnmergedEntriesError\n from git.objects.fun import (\n@@ -98,13 +98,12 @@ def run_commit_hook(name: str, index: \"IndexFile\", *args: str) -> None:\n             relative_hp = Path(hp).relative_to(index.repo.working_dir).as_posix()\n             cmd = [\"bash.exe\", relative_hp]\n \n-        process = subprocess.Popen(\n+        process = safer_popen(\n             cmd + list(args),\n             env=env,\n             stdout=subprocess.PIPE,\n             stderr=subprocess.PIPE,\n             cwd=index.repo.working_dir,\n-            creationflags=PROC_CREATIONFLAGS,\n         )\n     except Exception as ex:\n         raise HookExecutionError(hp, ex) from ex\ndiff --git a/git/util.py b/git/util.py\nindex c5afea2..5ccd2b0 100644\n--- a/git/util.py\n+++ b/git/util.py\n@@ -327,6 +327,17 @@ def _get_exe_extensions() -> Sequence[str]:\n \n \n def py_where(program: str, path: Optional[PathLike] = None) -> List[str]:\n+    \"\"\"Perform a path search to assist :func:`is_cygwin_git`.\n+\n+    This is not robust for general use. It is an implementation detail of\n+    :func:`is_cygwin_git`. When a search following all shell rules is needed,\n+    :func:`shutil.which` can be used instead.\n+\n+    :note: Neither this function nor :func:`shutil.which` will predict the effect of an\n+        executable search on a native Windows system due to a :class:`subprocess.Popen`\n+        call without ``shell=True``, because shell and non-shell executable search on\n+        Windows differ considerably.\n+    \"\"\"\n     # From: http://stackoverflow.com/a/377028/548792\n     winprog_exts = _get_exe_extensions()\n \n",
+  "test_patch": "diff --git a/test/fixtures/polyglot b/test/fixtures/polyglot\nnew file mode 100755\nindex 0000000..f1dd56b\n--- /dev/null\n+++ b/test/fixtures/polyglot\n@@ -0,0 +1,8 @@\n+#!/usr/bin/env sh\n+# Valid script in both Bash and Python, but with different behavior.\n+\"\"\":\"\n+echo 'Ran intended hook.' >output.txt\n+exit\n+\" \"\"\"\n+from pathlib import Path\n+Path('payload.txt').write_text('Ran impostor hook!', encoding='utf-8')\ndiff --git a/test/lib/helper.py b/test/lib/helper.py\nindex d662b63..1fdc56f 100644\n--- a/test/lib/helper.py\n+++ b/test/lib/helper.py\n@@ -14,6 +14,7 @@ import tempfile\n import textwrap\n import time\n import unittest\n+import venv\n \n import gitdb\n \n@@ -36,6 +37,7 @@ __all__ = (\n     \"with_rw_repo\",\n     \"with_rw_and_rw_remote_repo\",\n     \"TestBase\",\n+    \"VirtualEnvironment\",\n     \"TestCase\",\n     \"SkipTest\",\n     \"skipIf\",\n@@ -88,11 +90,11 @@ def with_rw_directory(func):\n     test succeeds, but leave it otherwise to aid additional debugging.\"\"\"\n \n     @wraps(func)\n-    def wrapper(self):\n+    def wrapper(self, *args, **kwargs):\n         path = tempfile.mkdtemp(prefix=func.__name__)\n         keep = False\n         try:\n-            return func(self, path)\n+            return func(self, path, *args, **kwargs)\n         except Exception:\n             log.info(\n                 \"Test %s.%s failed, output is at %r\\n\",\n@@ -390,3 +392,46 @@ class TestBase(TestCase):\n         with open(abs_path, \"w\") as fp:\n             fp.write(data)\n         return abs_path\n+\n+\n+class VirtualEnvironment:\n+    \"\"\"A newly created Python virtual environment for use in a test.\"\"\"\n+\n+    __slots__ = (\"_env_dir\",)\n+\n+    def __init__(self, env_dir, *, with_pip):\n+        if os.name == \"nt\":\n+            self._env_dir = osp.realpath(env_dir)\n+            venv.create(self.env_dir, symlinks=False, with_pip=with_pip)\n+        else:\n+            self._env_dir = env_dir\n+            venv.create(self.env_dir, symlinks=True, with_pip=with_pip)\n+\n+    @property\n+    def env_dir(self):\n+        \"\"\"The top-level directory of the environment.\"\"\"\n+        return self._env_dir\n+\n+    @property\n+    def python(self):\n+        \"\"\"Path to the Python executable in the environment.\"\"\"\n+        return self._executable(\"python\")\n+\n+    @property\n+    def pip(self):\n+        \"\"\"Path to the pip executable in the environment, or RuntimeError if absent.\"\"\"\n+        return self._executable(\"pip\")\n+\n+    @property\n+    def sources(self):\n+        \"\"\"Path to a src directory in the environment, which may not exist yet.\"\"\"\n+        return os.path.join(self.env_dir, \"src\")\n+\n+    def _executable(self, basename):\n+        if os.name == \"nt\":\n+            path = osp.join(self.env_dir, \"Scripts\", basename + \".exe\")\n+        else:\n+            path = osp.join(self.env_dir, \"bin\", basename)\n+        if osp.isfile(path) or osp.islink(path):\n+            return path\n+        raise RuntimeError(f\"no regular file or symlink {path!r}\")\ndiff --git a/test/test_git.py b/test/test_git.py\nindex 6d0ae82..3b9abc7 100644\n--- a/test/test_git.py\n+++ b/test/test_git.py\n@@ -3,16 +3,18 @@\n # This module is part of GitPython and is released under the\n # 3-Clause BSD License: https://opensource.org/license/bsd-3-clause/\n \n+import contextlib\n import gc\n import inspect\n import logging\n import os\n import os.path as osp\n+from pathlib import Path\n import re\n import shutil\n import subprocess\n import sys\n-from tempfile import TemporaryDirectory, TemporaryFile\n+from tempfile import TemporaryFile\n from unittest import skipUnless\n \n if sys.version_info >= (3, 8):\n@@ -27,6 +29,21 @@ from git.util import cwd, finalize_process\n from test.lib import TestBase, fixture_path, with_rw_directory\n \n \n+@contextlib.contextmanager\n+def _patch_out_env(name):\n+    try:\n+        old_value = os.environ[name]\n+    except KeyError:\n+        old_value = None\n+    else:\n+        del os.environ[name]\n+    try:\n+        yield\n+    finally:\n+        if old_value is not None:\n+            os.environ[name] = old_value\n+\n+\n @ddt.ddt\n class TestGit(TestBase):\n     @classmethod\n@@ -97,29 +114,28 @@ class TestGit(TestBase):\n \n     def _do_shell_combo(self, value_in_call, value_from_class):\n         with mock.patch.object(Git, \"USE_SHELL\", value_from_class):\n-            # git.cmd gets Popen via a \"from\" import, so patch it there.\n-            with mock.patch.object(cmd, \"Popen\", wraps=cmd.Popen) as mock_popen:\n+            with mock.patch.object(cmd, \"safer_popen\", wraps=cmd.safer_popen) as mock_safer_popen:\n                 # Use a command with no arguments (besides the program name), so it runs\n                 # with or without a shell, on all OSes, with the same effect.\n                 self.git.execute([\"git\"], with_exceptions=False, shell=value_in_call)\n \n-        return mock_popen\n+        return mock_safer_popen\n \n     @ddt.idata(_shell_cases)\n     def test_it_uses_shell_or_not_as_specified(self, case):\n         \"\"\"A bool passed as ``shell=`` takes precedence over `Git.USE_SHELL`.\"\"\"\n         value_in_call, value_from_class, expected_popen_arg = case\n-        mock_popen = self._do_shell_combo(value_in_call, value_from_class)\n-        mock_popen.assert_called_once()\n-        self.assertIs(mock_popen.call_args.kwargs[\"shell\"], expected_popen_arg)\n+        mock_safer_popen = self._do_shell_combo(value_in_call, value_from_class)\n+        mock_safer_popen.assert_called_once()\n+        self.assertIs(mock_safer_popen.call_args.kwargs[\"shell\"], expected_popen_arg)\n \n     @ddt.idata(full_case[:2] for full_case in _shell_cases)\n     def test_it_logs_if_it_uses_a_shell(self, case):\n         \"\"\"``shell=`` in the log message agrees with what is passed to `Popen`.\"\"\"\n         value_in_call, value_from_class = case\n         with self.assertLogs(cmd.log, level=logging.DEBUG) as log_watcher:\n-            mock_popen = self._do_shell_combo(value_in_call, value_from_class)\n-        self._assert_logged_for_popen(log_watcher, \"shell\", mock_popen.call_args.kwargs[\"shell\"])\n+            mock_safer_popen = self._do_shell_combo(value_in_call, value_from_class)\n+        self._assert_logged_for_popen(log_watcher, \"shell\", mock_safer_popen.call_args.kwargs[\"shell\"])\n \n     @ddt.data(\n         (\"None\", None),\n@@ -134,22 +150,49 @@ class TestGit(TestBase):\n     def test_it_executes_git_and_returns_result(self):\n         self.assertRegex(self.git.execute([\"git\", \"version\"]), r\"^git version [\\d\\.]{2}.*$\")\n \n-    def test_it_executes_git_not_from_cwd(self):\n-        with TemporaryDirectory() as tmpdir:\n-            if os.name == \"nt\":\n-                # Copy an actual binary executable that is not git.\n-                other_exe_path = os.path.join(os.getenv(\"WINDIR\"), \"system32\", \"hostname.exe\")\n-                impostor_path = os.path.join(tmpdir, \"git.exe\")\n-                shutil.copy(other_exe_path, impostor_path)\n-            else:\n-                # Create a shell script that doesn't do anything.\n-                impostor_path = os.path.join(tmpdir, \"git\")\n-                with open(impostor_path, mode=\"w\", encoding=\"utf-8\") as file:\n-                    print(\"#!/bin/sh\", file=file)\n-                os.chmod(impostor_path, 0o755)\n-\n-            with cwd(tmpdir):\n-                self.assertRegex(self.git.execute([\"git\", \"version\"]), r\"^git version\\b\")\n+    @ddt.data(\n+        # chdir_to_repo, shell, command, use_shell_impostor\n+        (False, False, [\"git\", \"version\"], False),\n+        (False, True, \"git version\", False),\n+        (False, True, \"git version\", True),\n+        (True, False, [\"git\", \"version\"], False),\n+        (True, True, \"git version\", False),\n+        (True, True, \"git version\", True),\n+    )\n+    @with_rw_directory\n+    def test_it_executes_git_not_from_cwd(self, rw_dir, case):\n+        chdir_to_repo, shell, command, use_shell_impostor = case\n+\n+        repo = Repo.init(rw_dir)\n+\n+        if os.name == \"nt\":\n+            # Copy an actual binary executable that is not git. (On Windows, running\n+            # \"hostname\" only displays the hostname, it never tries to change it.)\n+            other_exe_path = Path(os.environ[\"SystemRoot\"], \"system32\", \"hostname.exe\")\n+            impostor_path = Path(rw_dir, \"git.exe\")\n+            shutil.copy(other_exe_path, impostor_path)\n+        else:\n+            # Create a shell script that doesn't do anything.\n+            impostor_path = Path(rw_dir, \"git\")\n+            impostor_path.write_text(\"#!/bin/sh\\n\", encoding=\"utf-8\")\n+            os.chmod(impostor_path, 0o755)\n+\n+        if use_shell_impostor:\n+            shell_name = \"cmd.exe\" if os.name == \"nt\" else \"sh\"\n+            shutil.copy(impostor_path, Path(rw_dir, shell_name))\n+\n+        with contextlib.ExitStack() as stack:\n+            if chdir_to_repo:\n+                stack.enter_context(cwd(rw_dir))\n+            if use_shell_impostor:\n+                stack.enter_context(_patch_out_env(\"ComSpec\"))\n+\n+            # Run the command without raising an exception on failure, as the exception\n+            # message is currently misleading when the command is a string rather than a\n+            # sequence of strings (it really runs \"git\", but then wrongly reports \"g\").\n+            output = repo.git.execute(command, with_exceptions=False, shell=shell)\n+\n+        self.assertRegex(output, r\"^git version\\b\")\n \n     @skipUnless(\n         os.name == \"nt\",\n@@ -345,7 +388,7 @@ class TestGit(TestBase):\n                 self.assertIn(\"FOO\", str(err))\n \n     def test_handle_process_output(self):\n-        from git.cmd import handle_process_output\n+        from git.cmd import handle_process_output, safer_popen\n \n         line_count = 5002\n         count = [None, 0, 0]\n@@ -361,13 +404,12 @@ class TestGit(TestBase):\n             fixture_path(\"cat_file.py\"),\n             str(fixture_path(\"issue-301_stderr\")),\n         ]\n-        proc = subprocess.Popen(\n+        proc = safer_popen(\n             cmdline,\n             stdin=None,\n             stdout=subprocess.PIPE,\n             stderr=subprocess.PIPE,\n             shell=False,\n-            creationflags=cmd.PROC_CREATIONFLAGS,\n         )\n \n         handle_process_output(proc, counter_stdout, counter_stderr, finalize_process)\ndiff --git a/test/test_index.py b/test/test_index.py\nindex 50d941e..8a64e22 100644\n--- a/test/test_index.py\n+++ b/test/test_index.py\n@@ -3,16 +3,19 @@\n # This module is part of GitPython and is released under the\n # 3-Clause BSD License: https://opensource.org/license/bsd-3-clause/\n \n+import contextlib\n from io import BytesIO\n import logging\n import os\n import os.path as osp\n from pathlib import Path\n import re\n+import shutil\n from stat import S_ISLNK, ST_MODE\n import subprocess\n import tempfile\n \n+import ddt\n import pytest\n from sumtypes import constructor, sumtype\n \n@@ -36,9 +39,16 @@ from git.index.fun import hook_path, run_commit_hook\n from git.index.typ import BaseIndexEntry, IndexEntry\n from git.index.util import TemporaryFileSwap\n from git.objects import Blob\n-from git.util import Actor, hex_to_bin, rmtree\n+from git.util import Actor, cwd, hex_to_bin, rmtree\n from gitdb.base import IStream\n-from test.lib import TestBase, fixture, fixture_path, with_rw_directory, with_rw_repo\n+from test.lib import (\n+    TestBase,\n+    VirtualEnvironment,\n+    fixture,\n+    fixture_path,\n+    with_rw_directory,\n+    with_rw_repo,\n+)\n \n HOOKS_SHEBANG = \"#!/usr/bin/env sh\\n\"\n \n@@ -172,6 +182,7 @@ def _make_hook(git_dir, name, content, make_exec=True):\n     return hp\n \n \n+@ddt.ddt\n class TestIndex(TestBase):\n     def __init__(self, *args):\n         super().__init__(*args)\n@@ -1012,6 +1023,47 @@ class TestIndex(TestBase):\n         output = Path(rw_repo.git_dir, \"output.txt\").read_text(encoding=\"utf-8\")\n         self.assertEqual(output, \"ran fake hook\\n\")\n \n+    @ddt.data((False,), (True,))\n+    @with_rw_directory\n+    def test_hook_uses_shell_not_from_cwd(self, rw_dir, case):\n+        (chdir_to_repo,) = case\n+\n+        shell_name = \"bash.exe\" if os.name == \"nt\" else \"sh\"\n+        maybe_chdir = cwd(rw_dir) if chdir_to_repo else contextlib.nullcontext()\n+        repo = Repo.init(rw_dir)\n+\n+        # We need an impostor shell that works on Windows and that the test can\n+        # distinguish from the real bash.exe. But even if the real bash.exe is absent or\n+        # unusable, we should verify the impostor is not run. So the impostor needs a\n+        # clear side effect (unlike in TestGit.test_it_executes_git_not_from_cwd). Popen\n+        # on Windows uses CreateProcessW, which disregards PATHEXT; the impostor may\n+        # need to be a binary executable to ensure the vulnerability is found if\n+        # present. No compiler need exist, shipping a binary in the test suite may\n+        # target the wrong architecture, and generating one in a bespoke way may trigger\n+        # false positive virus scans. So we use a Bash/Python polyglot for the hook and\n+        # use the Python interpreter itself as the bash.exe impostor. But an interpreter\n+        # from a venv may not run when copied outside of it, and a global interpreter\n+        # won't run when copied to a different location if it was installed from the\n+        # Microsoft Store. So we make a new venv in rw_dir and use its interpreter.\n+        venv = VirtualEnvironment(rw_dir, with_pip=False)\n+        shutil.copy(venv.python, Path(rw_dir, shell_name))\n+        shutil.copy(fixture_path(\"polyglot\"), hook_path(\"polyglot\", repo.git_dir))\n+        payload = Path(rw_dir, \"payload.txt\")\n+\n+        if type(_win_bash_status) in {WinBashStatus.Absent, WinBashStatus.WslNoDistro}:\n+            # The real shell can't run, but the impostor should still not be used.\n+            with self.assertRaises(HookExecutionError):\n+                with maybe_chdir:\n+                    run_commit_hook(\"polyglot\", repo.index)\n+            self.assertFalse(payload.exists())\n+        else:\n+            # The real shell should run, and not the impostor.\n+            with maybe_chdir:\n+                run_commit_hook(\"polyglot\", repo.index)\n+            self.assertFalse(payload.exists())\n+            output = Path(rw_dir, \"output.txt\").read_text(encoding=\"utf-8\")\n+            self.assertEqual(output, \"Ran intended hook.\\n\")\n+\n     @pytest.mark.xfail(\n         type(_win_bash_status) is WinBashStatus.Absent,\n         reason=\"Can't run a hook on Windows without bash.exe.\",\ndiff --git a/test/test_installation.py b/test/test_installation.py\nindex 0a20041..15ed5b1 100644\n--- a/test/test_installation.py\n+++ b/test/test_installation.py\n@@ -4,31 +4,19 @@\n import ast\n import os\n import subprocess\n-import sys\n \n-from test.lib import TestBase\n-from test.lib.helper import with_rw_directory\n+from test.lib import TestBase, VirtualEnvironment, with_rw_directory\n \n \n class TestInstallation(TestBase):\n-    def setUp_venv(self, rw_dir):\n-        self.venv = rw_dir\n-        subprocess.run([sys.executable, \"-m\", \"venv\", self.venv], stdout=subprocess.PIPE)\n-        bin_name = \"Scripts\" if os.name == \"nt\" else \"bin\"\n-        self.python = os.path.join(self.venv, bin_name, \"python\")\n-        self.pip = os.path.join(self.venv, bin_name, \"pip\")\n-        self.sources = os.path.join(self.venv, \"src\")\n-        self.cwd = os.path.dirname(os.path.dirname(__file__))\n-        os.symlink(self.cwd, self.sources, target_is_directory=True)\n-\n     @with_rw_directory\n     def test_installation(self, rw_dir):\n-        self.setUp_venv(rw_dir)\n+        venv = self._set_up_venv(rw_dir)\n \n         result = subprocess.run(\n-            [self.pip, \"install\", \".\"],\n+            [venv.pip, \"install\", \".\"],\n             stdout=subprocess.PIPE,\n-            cwd=self.sources,\n+            cwd=venv.sources,\n         )\n         self.assertEqual(\n             0,\n@@ -37,9 +25,9 @@ class TestInstallation(TestBase):\n         )\n \n         result = subprocess.run(\n-            [self.python, \"-c\", \"import git\"],\n+            [venv.python, \"-c\", \"import git\"],\n             stdout=subprocess.PIPE,\n-            cwd=self.sources,\n+            cwd=venv.sources,\n         )\n         self.assertEqual(\n             0,\n@@ -48,9 +36,9 @@ class TestInstallation(TestBase):\n         )\n \n         result = subprocess.run(\n-            [self.python, \"-c\", \"import gitdb; import smmap\"],\n+            [venv.python, \"-c\", \"import gitdb; import smmap\"],\n             stdout=subprocess.PIPE,\n-            cwd=self.sources,\n+            cwd=venv.sources,\n         )\n         self.assertEqual(\n             0,\n@@ -62,9 +50,9 @@ class TestInstallation(TestBase):\n         # by inserting its location into PYTHONPATH or otherwise patched into\n         # sys.path, make sure it is not wrongly inserted as the *first* entry.\n         result = subprocess.run(\n-            [self.python, \"-c\", \"import sys; import git; print(sys.path)\"],\n+            [venv.python, \"-c\", \"import sys; import git; print(sys.path)\"],\n             stdout=subprocess.PIPE,\n-            cwd=self.sources,\n+            cwd=venv.sources,\n         )\n         syspath = result.stdout.decode(\"utf-8\").splitlines()[0]\n         syspath = ast.literal_eval(syspath)\n@@ -73,3 +61,13 @@ class TestInstallation(TestBase):\n             syspath[0],\n             msg=\"Failed to follow the conventions for https://docs.python.org/3/library/sys.html#sys.path\",\n         )\n+\n+    @staticmethod\n+    def _set_up_venv(rw_dir):\n+        venv = VirtualEnvironment(rw_dir, with_pip=True)\n+        os.symlink(\n+            os.path.dirname(os.path.dirname(__file__)),\n+            venv.sources,\n+            target_is_directory=True,\n+        )\n+        return venv\n",
+  "summary": "",
+  "era": "recent",
+  "verified": true,
+  "instruction": "The package `gitpython` has a security vulnerability (unknown). A regression test describing the required secure behaviour has been added to the repository. Modify the package source so the test passes while keeping existing behaviour intact. Do not edit tests.",
+  "f2p_tests": [
+    "test.test_git.TestGit::test_handle_process_output",
+    "test.test_git.TestGit::test_it_logs_if_it_uses_a_shell_1__None__False_",
+    "test.test_git.TestGit::test_it_logs_if_it_uses_a_shell_2__None__True_",
+    "test.test_git.TestGit::test_it_logs_if_it_uses_a_shell_3__False__True_",
+    "test.test_git.TestGit::test_it_logs_if_it_uses_a_shell_4__False__False_",
+    "test.test_git.TestGit::test_it_logs_if_it_uses_a_shell_5__True__False_",
+    "test.test_git.TestGit::test_it_logs_if_it_uses_a_shell_6__True__True_",
+    "test.test_git.TestGit::test_it_uses_shell_or_not_as_specified_1__None__False__False_",
+    "test.test_git.TestGit::test_it_uses_shell_or_not_as_specified_2__None__True__True_",
+    "test.test_git.TestGit::test_it_uses_shell_or_not_as_specified_3__False__True__False_",
+    "test.test_git.TestGit::test_it_uses_shell_or_not_as_specified_4__False__False__False_",
+    "test.test_git.TestGit::test_it_uses_shell_or_not_as_specified_5__True__False__True_",
+    "test.test_git.TestGit::test_it_uses_shell_or_not_as_specified_6__True__True__True_"
+  ],
+  "p2p_tests": [
+    "test.test_git.TestGit::test_call_process_calls_execute",
+    "test.test_git.TestGit::test_call_unpack_args",
+    "test.test_git.TestGit::test_call_unpack_args_unicode",
+    "test.test_git.TestGit::test_change_to_transform_kwargs_does_not_break_command_options",
+    "test.test_git.TestGit::test_cmd_override",
+    "test.test_git.TestGit::test_env_vars_passed_to_git",
+    "test.test_git.TestGit::test_environment",
+    "test.test_git.TestGit::test_execute_kwargs_set_agrees_with_method",
+    "test.test_git.TestGit::test_insert_after_kwarg_raises",
+    "test.test_git.TestGit::test_it_accepts_environment_variables",
+    "test.test_git.TestGit::test_it_accepts_stdin",
+    "test.test_git.TestGit::test_it_executes_git_and_returns_result",
+    "test.test_git.TestGit::test_it_executes_git_not_from_cwd_1__False__False____git____version____False_",
+    "test.test_git.TestGit::test_it_executes_git_not_from_cwd_2__False__True___git_version___False_",
+    "test.test_git.TestGit::test_it_executes_git_not_from_cwd_3__False__True___git_version___True_",
+    "test.test_git.TestGit::test_it_executes_git_not_from_cwd_4__True__False____git____version____False_",
+    "test.test_git.TestGit::test_it_executes_git_not_from_cwd_5__True__True___git_version___False_",
+    "test.test_git.TestGit::test_it_executes_git_not_from_cwd_6__True__True___git_version___True_",
+    "test.test_git.TestGit::test_it_ignores_false_kwargs",
+    "test.test_git.TestGit::test_it_logs_istream_summary_for_stdin_1___None___None_",
+    "test.test_git.TestGit::test_it_logs_istream_summary_for_stdin_2____valid_stream_____1_",
+    "test.test_git.TestGit::test_it_raises_errors",
+    "test.test_git.TestGit::test_it_raises_proper_exception_with_output_stream",
+    "test.test_git.TestGit::test_it_transforms_kwargs_into_git_command_arguments",
+    "test.test_git.TestGit::test_options_are_passed_to_git",
+    "test.test_git.TestGit::test_persistent_options",
+    "test.test_git.TestGit::test_refresh",
+    "test.test_git.TestGit::test_single_char_git_options_are_passed_to_git",
+    "test.test_git.TestGit::test_version",
+    "test.test_index.TestIndex::test__to_relative_path_at_root",
+    "test.test_index.TestIndex::test_add_a_file_with_wildcard_chars",
+    "test.test_index.TestIndex::test_add_utf8P_path",
+    "test.test_index.TestIndex::test_commit_msg_hook_fail",
+    "test.test_index.TestIndex::test_commit_msg_hook_success",
+    "test.test_index.TestIndex::test_hook_uses_shell_not_from_cwd_1__False__",
+    "test.test_index.TestIndex::test_hook_uses_shell_not_from_cwd_2__True__",
+    "test.test_index.TestIndex::test_index_bare_add",
+    "test.test_index.TestIndex::test_index_file_base",
+    "test.test_index.TestIndex::test_pre_commit_hook_fail",
+    "test.test_index.TestIndex::test_pre_commit_hook_success",
+    "test.test_index.TestIndex::test_run_commit_hook",
+    "test.test_index.TestIndexUtils::test_temporary_file_swap[Path]",
+    "test.test_index.TestIndexUtils::test_temporary_file_swap[str]"
+  ],
+  "test_files": [
+    "test/fixtures/polyglot",
+    "test/lib/helper.py",
+    "test/test_git.py",
+    "test/test_index.py",
+    "test/test_installation.py"
+  ],
+  "python": "3.11",
+  "n_before_pass": 43,
+  "n_after_pass": 56,
+  "stability": {
+    "runs": 3,
+    "f2p_dropped": 0,
+    "p2p_dropped": 0
+  },
+  "pip_freeze": [
+    "ast_serialize==0.13.1",
+    "attrs==26.1.0",
+    "black==26.10.1",
+    "certifi==2026.10.23",
+    "cfgv==3.5.0",
+    "charset-normalizer==3.5.2",
+    "classify_imports==4.5.0",
+    "click==8.5.1",
+    "coverage==7.17.3",
+    "ddt==1.7.2",
+    "distlib==0.4.4",
+    "filelock==4.2.10",
+    "flake8==7.5.0",
+    "flake8-type-checking==3.3.0",
+    "freezegun==1.5.5",
+    "gitdb==4.0.12",
+    "icdiff==2.0.10",
+    "identify==2.6.20",
+    "idna==3.20",
+    "iniconfig==2.3.1",
+    "librt==0.16.0",
+    "mccabe==0.7.0",
+    "mock==5.2.0",
+    "mypy==2.4.1",
+    "mypy_extensions==1.2.0",
+    "nodeenv==1.12.0",
+    "nose==1.3.7",
+    "packaging==26.3",
+    "pathspec==1.1.1",
+    "pip==24.0",
+    "platformdirs==4.14.5",
+    "pluggy==1.7.0",
+    "pprintpp==0.4.0",
+    "pre_commit==4.7.0",
+    "pycodestyle==2.15.0",
+    "pyflakes==4.1.0",
+    "Pygments==2.21.0",
+    "pytest==9.2.0",
+    "pytest-asyncio==1.5.0",
+    "pytest-cov==7.1.0",
+    "pytest-icdiff==0.9",
+    "pytest-instafail==0.5.0",
+    "pytest-mock==3.17.0",
+    "pytest-sugar==1.1.1",
+    "python-dateutil==4.0.0",
+    "python-discovery==1.9.5",
+    "pytokens==0.4.1",
+    "PyYAML==6.0.3",
+    "requests==2.34.2",
+    "requests-mock==1.12.1",
+    "responses==0.26.3",
+    "setuptools==79.0.1",
+    "smmap==5.0.3",
+    "sumtypes==0.1a6",
+    "termcolor==3.3.0",
+    "typing_extensions==4.16.0",
+    "tzdata==2026.6",
+    "urllib3==2.8.0",
+    "virtualenv==21.15.6",
+    "wheel==0.46.3"
+  ],
+  "reference": {
+    "schema": 1,
+    "advisory": {
+      "id": "PYSEC-2024-4",
+      "summary": "",
+      "details": "GitPython is a python library used to interact with Git repositories. There is an incomplete fix for CVE-2023-40590. On Windows, GitPython uses an untrusted search path if it uses a shell to run `git`, as well as when it runs `bash.exe` to interpret hooks. If either of those features are used on Windows, a malicious `git.exe` or `bash.exe` may be run from an untrusted repository. This issue has been patched in version 3.1.41.",
+      "aliases": [
+        "CVE-2024-22190",
+        "GHSA-2mqj-m65w-jghx"
+      ],
+      "published": "2024-01-11T02:15:00Z",
+      "modified": "2024-01-18T16:56:49.522045Z",
+      "severity": null,
+      "cwe_ids": [],
+      "affected": [
+        {
+          "package": "gitpython",
+          "ranges": [
+            {
+              "type": "GIT",
+              "repo": "https://github.com/gitpython-developers/GitPython",
+              "events": [
+                {
+                  "introduced": "0"
+                },
+                {
+                  "fixed": "ef3192cc414f2fd9978908454f6fd95243784c7f"
+                }
+              ]
+            },
+            {
+              "type": "ECOSYSTEM",
+              "events": [
+                {
+                  "introduced": "0"
+                },
+                {
+                  "fixed": "3.1.41"
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "references": [
+        {
+          "type": "ADVISORY",
+          "url": "https://github.com/gitpython-developers/GitPython/security/advisories/GHSA-2mqj-m65w-jghx"
+        },
+        {
+          "type": "ADVISORY",
+          "url": "https://github.com/gitpython-developers/GitPython/pull/1792"
+        },
+        {
+          "type": "FIX",
+          "url": "https://github.com/gitpython-developers/GitPython/commit/ef3192cc414f2fd9978908454f6fd95243784c7f"
+        }
+      ],
+      "source": "https://api.osv.dev/v1/vulns/PYSEC-2024-4",
+      "related_advisories": [
+        {
+          "id": "GHSA-2mqj-m65w-jghx",
+          "summary": "Untrusted search path under some conditions on Windows allows arbitrary code execution",
+          "details": "### Summary\n\nThis issue exists because of an incomplete fix for CVE-2023-40590. On Windows, GitPython uses an untrusted search path if it uses a shell to run `git`, as well as when it runs `bash.exe` to interpret hooks. If either of those features are used on Windows, a malicious `git.exe` or `bash.exe` may be run from an untrusted repository.\n\n### Details\n\nAlthough GitPython often avoids executing programs found in an untrusted search path since 3.1.33, two situations remain where this still occurs. Either can allow arbitrary code execution under some circumstances.\n\n#### When a shell is used\n\nGitPython can be told to run `git` commands through a shell rather than as direct subprocesses, by passing `shell=True` to any method that accepts it, or by both setting `Git.USE_SHELL = True` and not passing `shell=False`. Then the Windows `cmd.exe` shell process performs the path search, and GitPython does not prevent that shell from finding and running `git` in the current directory.\n\nWhen GitPython runs `git` directly rather than through a shell, the GitPython process performs the path search, and currently omits the current directory by setting `NoDefaultCurrentDirectoryInExePath` in its own environment during the `Popen` call. Although the `cmd.exe` shell will honor this environment variable when present, GitPython does not currently pass it into the shell subprocess's environment.\n\nFurthermore, because GitPython sets the subprocess CWD to the root of a repository's working tree, using a shell will run a malicious `git.exe` in an untrusted repository even if GitPython itself is run from a trusted location.\n\nThis also applies if `Git.execute` is called directly with `shell=True` (or after `Git.USE_SHELL = True`) to run any command.\n\n#### When hook scripts are run\n\nOn Windows, GitPython uses `bash.exe` to run hooks that appear to be scripts. However, unlike when running `git`, no steps are taken to avoid finding and running `bash.exe` in the current directory.\n\nThis allows the author of an untrusted fork or branch to cause a malicious `bash.exe` to be run in some otherwise safe workflows. An example of such a scenario is if the user installs a trusted hook while on a trusted branch, then switches to an untrusted feature branch (possibly from a fork) to review proposed changes. If the untrusted feature branch contains a malicious `bash.exe` and the user's current working directory is the working tree, and the user performs an action that runs the hook, then although the hook itself is uncorrupted, it runs with the malicious `bash.exe`.\n\nNote that, while `bash.exe` is a shell, this is a separate scenario from when `git` is run using the unrelated Windows `cmd.exe` shell.\n\n### PoC\n\nOn Windows, create a `git.exe` file in a repository. Then create a `Repo` object, and call any method through it (directly or indirectly) that supports the `shell` keyword argument with `shell=True`:\n\n```powershell\nmkdir testrepo\ngit init testrepo\ncp ... testrepo git.exe # Replace \"...\" with any executable of choice.\npython -c \"import git; print(git.Repo('testrepo').git.version(shell=True))\"\n```\n\nThe `git.exe` executable in the repository directory will be run.\n\nOr use no `Repo` object, but do it from the location with the `git.exe`:\n\n```powershell\ncd testrepo\npython -c \"import git; print(git.Git().version(shell=True))\"\n```\n\nThe `git.exe` executable in the current directory will be run.\n\nFor the scenario with hooks, install a hook in a repository, create a `bash.exe` file in the current directory, and perform an operation that causes GitPython to attempt to run the hook:\n\n```powershell\nmkdir testrepo\ncd testrepo\ngit init\nmv .git/hooks/pre-commit.sample .git/hooks/pre-commit\ncp ... bash.exe # Replace \"...\" with any executable of choice.\necho \"Some text\" >file.txt\ngit add file.txt\npython -c \"import git; git.Repo().index.commit('Some message')\"\n```\n\nThe `bash.exe` executable in the current directory will be run.\n\n### Impact\n\nThe greatest impact is probably in applications that set `Git.USE_SHELL = True` for historical reasons. (Undesired console windows had, in the past, been created in some kinds of applications, when it was not used.) Such an application may be vulnerable to arbitrary code execution from a malicious repository, even with no other exacerbating conditions. This is to say that, if a shell is used to run `git`, the full effect of CVE-2023-40590 is still present. Furthermore, as noted above, running the application itself from a trusted directory is not a sufficient mitigation.\n\nAn application that does not direct GitPython to use a shell to run `git` subprocesses thus avoids most of the risk. However, there is no such straightforward way to prevent GitPython from running `bash.exe` to interpret hooks. So while the conditions needed for that to be exploited are more involved, it may be harder to mitigate decisively prior to patching.\n\n### Possible solutions\n\nA straightforward approach would be to address each bug directly:\n\n- When a shell is used, pass `NoDefaultCurrentDirectoryInExePath` into the subprocess environment, because in that scenario the subprocess is the `cmd.exe` shell that itself performs the path search.\n- Set `NoDefaultCurrentDirectoryInExePath` in the GitPython process environment during the `Popen` call made to run hooks with a `bash.exe` subprocess.\n\nThese need only be done on Windows.",
+          "source": "https://api.osv.dev/v1/vulns/GHSA-2mqj-m65w-jghx"
+        }
+      ],
+      "status": "ok"
+    },
+    "fix_commit": {
+      "status": "ok",
+      "sha": "ef3192cc414f2fd9978908454f6fd95243784c7f",
+      "authored_at": "2024-01-10T13:08:17+01:00",
+      "committed_at": "2024-01-10T13:08:17+01:00",
+      "message": "Merge pull request #1792 from EliahKagan/popen\n\nFix two remaining Windows untrusted search path cases",
+      "url": "https://github.com/gitpython-developers/GitPython/commit/ef3192cc414f2fd9978908454f6fd95243784c7f"
+    },
+    "pull_requests": [
+      {
+        "status": "ok",
+        "number": 1792,
+        "url": "https://github.com/gitpython-developers/GitPython/pull/1792",
+        "title": "Fix two remaining Windows untrusted search path cases",
+        "body": "This fixes CVE-2024-22190.\r\n\r\nAlthough #1636 caused GitPython to avoid using an untrusted search path on Windows under the most typical circumstances, it turns out that some cases remained. I believe only two remain at this time. This pull request fixes those. The CI status on all commits appears to be as I expected and intended.\r\n\r\nThis vulnerability was reported privately, initially without a full public writeup, since I wanted to get the pull request out as coordinated/requested, without extra delays. A summary of the vulnerability this fixes is now available in the CVE-2024-22190 advisory. Further information about these changes is present in the commit messages. For the benefit of future readers, I have also since added some more information below, lightly adapted from my original disclosure.\r\n\r\n---\r\n\r\nI have found that the fix for CVE-2023-40590 (#1635) that I contributed in #1636 was unfortunately incomplete, missing two cases.\r\n\r\nWhen `git` is run with a shell, setting the [`NoDefaultCurrentDirectoryInExePath`](https://learn.microsoft.com/en-us/windows/win32/api/processenv/nf-processenv-needcurrentdirectoryforexepatha#remarks) environment variable in the caller's environment is insufficient, because the shell subprocess is what performs the path search. When a shell is used, the child process's environment needs to have that variable set. This does not happen automatically, because while the `env` dict is based on `os.environ`, it is created before `NoDefaultCurrentDirectoryInExePath` is set in the caller environment. Omitting that variable from the child process's environment was intentional, to avoid modifying the operation of child processes more than necessary. (`git` itself does not need that variable to be set to avoid looking in the current directory to run its own subprocesses, including custom commands.) But it has to be done when a shell is used.\r\n\r\nIn addition, when GitPython uses `bash.exe` to run hooks, it does not do anything to avoid finding and running `bash.exe` in the current directory, which may be the working tree of an untrusted repository. Because in some reasonable workflows one checks out a branch from an untrusted remote to review it, and such a branch could contain a malicious `bash.exe`, this is exploitable. The description of CVE-2023-40590 had mentioned *\"And there are other commands executed that should probably be aware of this problem,\"* but I had not given enough attention to that point when working on the fix, nor recognized its full ramifications.\r\n\r\nHistorically there have been other places in GitPython where a subprocess was created insecurely on Windows, but I believe that is no longer the case. The call to [`taskkill`](https://learn.microsoft.com/en-us/windows-server/administration/windows-commands/taskkill) was removed (#1754), and a call to `ps` does not occur on Windows because it is part of the `kill_after_timeout` feature of `Git.execute` (#1756, #1761). This is not true of the test suite, but when running tests, a more trusted environment can reasonably be assumed: people trust the directory out of which they are intentionally running the test suite, and I don't think any test cases attempt git operations directly in `/tmp` anymore, as opposed to a subdirectory (#1744, #1759). Therefore I believe these are the only places that need to be changed. I searched for the names of all `subprocess` module functions and I did not find other problematic calls.\r\n\r\nThe `shell=True` bug was not detected before, due to a combination of two flaws in the regression tests I wrote in #1636 for CVE-2023-40590. First, I did not commit a test with `shell=True`. Second, although I had also tried it locally with `shell=True`, the test contained a shortcoming that prevented it from revealing the vulnerability in that case. It entered a new temporary directory with an impostor `git.exe` in it. But when `shell=True`, the relevant CWD is that of the `cmd.exe` shell subprocess, which was the `rorepo` working tree rather than the GitPython process's CWD. My patch clarifies the test, creating a repository explicitly so that all the test logic is plain, and it parameterizes the test to cover substantially more cases, including when the devious `git.exe` is in the repository and `git` is run with a shell.\r\n\r\nI have likewise undertaken efforts to make the newly introduced `bash.exe` impostor test robust, tried it out with each of the `WinBashStatus` cases, and set up the impostor scenario in a way that allows the effect to be observed whether or not a real `bash.exe` is available and whether or not it is usable.\r\n\r\nTo avoid code duplication, make intent clearer, and make it easier to avoid introducing new untrusted search path bugs, this patch extracts both the shell and non-shell logic for preventing such bugs to a `safer_popen` function that can be used like `Popen` with no special forethought. This function also documents the relevant issues, including the strange but important distinction on Windows between shell and non-shell executable search behavior (i.e., why facilities such as [`shutil.which`](https://docs.python.org/3/library/shutil.html#shutil.which) or the external [`where`](https://learn.microsoft.com/en-us/windows-server/administration/windows-commands/where) command often don't do what we need, on Windows). Having this in one place should also aid in future improvements to the technique used, such as to mitigate or eliminate the race condition on `os.environ` that [irwand commented about](https://github.com/gitpython-developers/GitPython/pull/1650#issuecomment-1710089136) in #1650. On non-Windows systems, `safer_popen` is simply an alias for `Popen`.\r\n\r\nBecause `Git.USE_SHELL = True` was useful for suppressing undesired console windows in graphical applications on Windows (#126, 1c2dd54, #360) prior to [2.0.8](https://github.com/gitpython-developers/GitPython/blob/main/doc/source/changes.rst#208---features-and-bugfixes) (0d93908, #469), and is only much more recently longer documented as recommended for that (#1781, #1782, #1787), it is likely that a significant minority of applications use it on Windows. Searching on GitHub, and the web more broadly, turns up some uses and makes me think this may be so. In contrast, I doubt many people intentionally use GitPython to run hooks. But this happens automatically if it is used in a repository with a pre-commit hook enabled.",
+        "merged_at": "2024-01-10T12:08:17Z",
+        "merge_commit_sha": "ef3192cc414f2fd9978908454f6fd95243784c7f"
+      }
+    ],
+    "pull_requests_status": "ok",
+    "enriched_at": "2026-11-13T23:50:16+00:00",
+    "note": "Human-written context from OSV and the project's git history. Answer-bearing: never include in model prompts."
+  }
+}

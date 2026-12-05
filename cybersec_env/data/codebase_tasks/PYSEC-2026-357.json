@@ -1,0 +1,190 @@
+{
+  "id": "PYSEC-2026-357",
+  "aliases": [
+    "CVE-2025-58438",
+    "GHSA-wx3r-v6h7-frjp"
+  ],
+  "cwes": [
+    "unknown"
+  ],
+  "severity": "CVSS:4.0/AV:N/AC:L/AT:N/PR:N/UI:P/VC:H/VI:H/VA:H/SC:H/SI:H/SA:H/E:X/CR:X/IR:X/AR:X/MAV:X/MAC:X/MAT:X/MPR:X/MUI:X/MVC:X/MVI:X/MVA:X/MSC:X/MSI:X/MSA:X/S:X/AU:X/R:X/V:X/RE:X/U:X",
+  "package": "internetarchive",
+  "repo": {
+    "owner": "jjjake",
+    "name": "internetarchive",
+    "url": "https://github.com/jjjake/internetarchive"
+  },
+  "base_commit": "a3e45e23bb9482d5049cbe3725dd7db9929298b6",
+  "fix_commit": "cba2d459e10a9489fb35caeba0b03e80f5f5d7c2",
+  "python_requires": "",
+  "changed_source_files": [
+    "internetarchive/__version__.py",
+    "internetarchive/files.py",
+    "internetarchive/utils.py"
+  ],
+  "changed_test_files": [
+    "tests/test_files.py",
+    "tests/test_utils.py"
+  ],
+  "source_patch": "diff --git a/internetarchive/__version__.py b/internetarchive/__version__.py\nindex a154c96..45e4cae 100644\n--- a/internetarchive/__version__.py\n+++ b/internetarchive/__version__.py\n@@ -1 +1 @@\n-__version__ = '5.6.0.dev1'\n+__version__ = '5.5.1'\ndiff --git a/internetarchive/files.py b/internetarchive/files.py\nindex 84a8294..55eebca 100644\n--- a/internetarchive/files.py\n+++ b/internetarchive/files.py\n@@ -29,6 +29,7 @@ import socket\n import sys\n from contextlib import nullcontext, suppress\n from email.utils import parsedate_to_datetime\n+from pathlib import Path\n from time import sleep\n from urllib.parse import quote\n \n@@ -233,6 +234,14 @@ class File(BaseFile):\n         self.item.session.mount_http_adapter(max_retries=retries)\n         file_path = file_path or self.name\n \n+        # Critical security check: Sanitize only the filename portion of file_path to\n+        # prevent invalid characters and potential directory traversal issues.\n+        # We use `utils.sanitize_filepath` instead of `utils.sanitize_filename` because:\n+        # - `sanitize_filepath` preserves the directory path intact (does not encode path separators),\n+        # - allowing `os.makedirs` to create intermediate directories correctly,\n+        # - while still sanitizing just the filename to ensure it is safe for filesystem use.\n+        file_path = utils.sanitize_filepath(file_path)\n+\n         if destdir:\n             if return_responses is not True:\n                 try:\n@@ -243,6 +252,19 @@ class File(BaseFile):\n                 raise OSError(f'{destdir} is not a directory!')\n             file_path = os.path.join(destdir, file_path)\n \n+        # Critical security check: Prevent directory traversal attacks by ensuring\n+        # the download path doesn't escape the target directory using path resolution\n+        # and relative path validation. This protects against malicious filenames\n+        # containing ../ sequences or other path manipulation attempts.\n+        try:\n+            # Resolve both paths to handle symlinks and absolute paths\n+            target_path = Path(file_path).resolve()\n+            base_dir = Path(destdir).resolve() if destdir else Path.cwd().resolve()\n+            # Ensure the target path is relative to base directory\n+            target_path.relative_to(base_dir)\n+        except ValueError:\n+            raise ValueError(f\"Download path {file_path} is outside target directory {base_dir}\")\n+\n         parent_dir = os.path.dirname(file_path)\n \n         # Check if we should skip...\ndiff --git a/internetarchive/utils.py b/internetarchive/utils.py\nindex 3f22711..1a1ef40 100644\n--- a/internetarchive/utils.py\n+++ b/internetarchive/utils.py\n@@ -29,8 +29,10 @@ from __future__ import annotations\n \n import hashlib\n import os\n+import platform\n import re\n import sys\n+import warnings\n from collections.abc import Mapping\n from typing import Iterable\n from xml.dom.minidom import parseString\n@@ -464,3 +466,136 @@ def is_valid_email(email):\n     # Ensures the TLD has at least 2 characters\n     pattern = r'^[a-zA-Z0-9_.+-]+@[a-zA-Z0-9-]+\\.[a-zA-Z]{2,}$'\n     return re.match(pattern, email) is not None\n+\n+\n+def is_windows() -> bool:\n+    return (\n+        platform.system().lower() == \"windows\"\n+        or sys.platform.startswith(\"win\")\n+    )\n+\n+\n+def sanitize_filepath(filepath: str, avoid_colon: bool = False) -> str:\n+    \"\"\"\n+    Sanitizes only the filename part of a full file path, leaving the directory path intact.\n+\n+    This is useful when you need to ensure the filename is safe for filesystem use\n+    without modifying the directory structure. Typically used before creating files\n+    or directories to prevent invalid filename characters.\n+\n+    Args:\n+        filepath (str): The full file path to sanitize.\n+        avoid_colon (bool): If True, colon ':' in the filename will be percent-encoded\n+            for macOS compatibility. Defaults to False.\n+\n+    Returns:\n+        str: The sanitized file path with the filename portion percent-encoded as needed.\n+    \"\"\"\n+    parent_dir = os.path.dirname(filepath)\n+    filename = os.path.basename(filepath)\n+    sanitized_filename = sanitize_filename(filename, avoid_colon)\n+    return os.path.join(parent_dir, sanitized_filename)\n+\n+\n+def sanitize_filename(name: str, avoid_colon: bool = False) -> str:\n+    \"\"\"\n+    Sanitizes a filename by replacing invalid characters with percent-encoded values.\n+    This function is designed to be compatible with both Windows and POSIX systems.\n+\n+    Args:\n+        name (str): The original string to sanitize.\n+        avoid_colon (bool): If True, colon ':' will be percent-encoded.\n+\n+    Returns:\n+        str: A sanitized version of the filename.\n+    \"\"\"\n+    original = name\n+    if is_windows():\n+        sanitized = sanitize_filename_windows(name)\n+    else:\n+        sanitized = sanitize_filename_posix(name, avoid_colon)\n+\n+    if sanitized != original:\n+        warnings.warn(\n+            f\"Filename sanitized: original='{original}' sanitized='{sanitized}'\",\n+            UserWarning,\n+            stacklevel=2\n+        )\n+\n+    return sanitized\n+\n+\n+def unsanitize_filename(name: str) -> str:\n+    \"\"\"\n+    Reverses percent-encoding of the form %XX back to original characters.\n+    Works for filenames sanitized by sanitize_filename (Windows or POSIX).\n+\n+    Args:\n+        name (str): Sanitized filename string with %XX encodings.\n+\n+    Returns:\n+        str: Original filename with all %XX sequences decoded.\n+    \"\"\"\n+    if '%' in name:\n+        if re.search(r'%[0-9A-Fa-f]{2}', name):\n+            warnings.warn(\n+                \"Filename contains percent-encoded sequences that will be decoded.\",\n+                UserWarning,\n+                stacklevel=2\n+            )\n+    def decode_match(match):\n+        hex_value = match.group(1)\n+        return chr(int(hex_value, 16))\n+\n+    return re.sub(r'%([0-9A-Fa-f]{2})', decode_match, name)\n+\n+\n+def sanitize_filename_windows(name: str) -> str:\n+    r\"\"\"\n+    Replaces Windows-invalid filename characters with percent-encoded values.\n+    Characters replaced: < > : \" / \\ | ? * %\n+\n+    Args:\n+        name (str): The original string.\n+\n+    Returns:\n+        str: A sanitized version safe for filesystem use.\n+    \"\"\"\n+    # Encode `%` so that it's possible to round-trip (i.e. via `unsanitize_filename`)\n+    invalid_chars = r'[<>:\"/\\\\|?*\\x00-\\x1F%]'\n+\n+    def encode(char):\n+        return f'%{ord(char.group()):02X}'\n+\n+    # Replace invalid characters\n+    name = re.sub(invalid_chars, encode, name)\n+\n+    # Remove trailing dots or spaces (not allowed in Windows filenames)\n+    return name.rstrip(' .')\n+\n+\n+def sanitize_filename_posix(name: str, avoid_colon: bool = False) -> str:\n+    \"\"\"\n+    Sanitizes filenames for Linux, BSD, and Unix-like systems.\n+\n+    - Percent-encodes forward slash '/' (always)\n+    - Optionally percent-encodes colon ':' for macOS compatibility\n+\n+    Args:\n+        name (str): Original filename string.\n+        avoid_colon (bool): If True, colon ':' will be encoded.\n+\n+    Returns:\n+        str: Sanitized filename safe for POSIX systems.\n+    \"\"\"\n+    # Build regex pattern dynamically\n+    chars_to_encode = r'/'\n+    if avoid_colon:\n+        chars_to_encode += ':'\n+\n+    pattern = f'[{re.escape(chars_to_encode)}]'\n+\n+    def encode_char(match):\n+        return f'%{ord(match.group()):02X}'\n+\n+    return re.sub(pattern, encode_char, name)\n",
+  "test_patch": "diff --git a/tests/test_files.py b/tests/test_files.py\nnew file mode 100644\nindex 0000000..23b6eef\n--- /dev/null\n+++ b/tests/test_files.py\n@@ -0,0 +1,42 @@\n+import os\n+import re\n+from unittest.mock import patch\n+\n+import pytest\n+import responses\n+\n+from tests.conftest import PROTOCOL, IaRequestsMock\n+\n+DOWNLOAD_URL_RE = re.compile(f'{PROTOCOL}//archive.org/download/.*')\n+EXPECTED_LAST_MOD_HEADER = {\"Last-Modified\": \"Tue, 14 Nov 2023 20:25:48 GMT\"}\n+\n+\n+def test_file_download_sanitizes_filename(tmpdir, nasa_item):\n+    tmpdir.chdir()\n+\n+    # Mock is_windows to return True to test Windows-style sanitization\n+    with patch('internetarchive.utils.is_windows', return_value=True):\n+        with IaRequestsMock(assert_all_requests_are_fired=False) as rsps:\n+            rsps.add(responses.GET, DOWNLOAD_URL_RE,\n+                     body='test content',\n+                     adding_headers=EXPECTED_LAST_MOD_HEADER)\n+            # Test filename with Windows-invalid characters\n+            file_obj = nasa_item.get_file('nasa_meta.xml')\n+            problematic_name = 'file:with<illegal>chars.xml'\n+            file_obj.download(file_path=problematic_name, destdir=str(tmpdir))\n+\n+            # Should create sanitized filename with percent encoding\n+            expected_name = 'file%3Awith%3Cillegal%3Echars.xml'\n+            expected_path = os.path.join(str(tmpdir), expected_name)\n+            assert os.path.exists(expected_path)\n+\n+\n+def test_file_download_prevents_directory_traversal(tmpdir, nasa_item):\n+    tmpdir.chdir()\n+    # Don't mock the request since it won't be made due to the security check\n+    with IaRequestsMock(assert_all_requests_are_fired=False):\n+        # Test directory traversal attempt by getting the file and calling download directly\n+        file_obj = nasa_item.get_file('nasa_meta.xml')\n+        malicious_path = os.path.join('..', 'nasa_meta.xml')\n+        with pytest.raises(ValueError, match=\"outside target directory\"):\n+            file_obj.download(file_path=malicious_path, destdir=str(tmpdir))\ndiff --git a/tests/test_utils.py b/tests/test_utils.py\nindex 298305f..5867cfd 100644\n--- a/tests/test_utils.py\n+++ b/tests/test_utils.py\n@@ -1,4 +1,8 @@\n import string\n+import warnings\n+from unittest.mock import patch\n+\n+import pytest\n \n import internetarchive.utils\n from tests.conftest import NASA_METADATA_PATH, IaRequestsMock\n@@ -95,3 +99,89 @@ def test_is_valid_metadata_key():\n \n     for metadata_key in invalid:\n         assert not internetarchive.utils.is_valid_metadata_key(metadata_key)\n+\n+\n+def test_is_windows():\n+    with patch('platform.system', return_value='Windows'), \\\n+         patch('sys.platform', 'win32'):\n+        assert internetarchive.utils.is_windows() is True\n+\n+    with patch('platform.system', return_value='Linux'), \\\n+         patch('sys.platform', 'linux'):\n+        assert internetarchive.utils.is_windows() is False\n+\n+def test_sanitize_filename_windows():\n+    test_cases = [\n+        ('file:name.txt', 'file%3Aname.txt'),\n+        ('file%name.txt', 'file%25name.txt'),\n+        ('con.txt', 'con.txt'),  # Reserved name, but no invalid chars so unchanged\n+        ('file .txt', 'file .txt'),  # Internal space preserved (not trailing)\n+        ('file  ', 'file'),  # Trailing spaces removed\n+        ('file..', 'file'),  # Trailing dots removed\n+        ('file . ', 'file'),  # Trailing space and dot removed\n+    ]\n+\n+    for input_name, expected in test_cases:\n+        result = internetarchive.utils.sanitize_filename_windows(input_name)\n+        assert result == expected\n+\n+\n+def test_sanitize_filename_posix():\n+    # Test without colon encoding\n+    result = internetarchive.utils.sanitize_filename_posix('file/name.txt', False)\n+    assert result == 'file%2Fname.txt'\n+\n+    # Test with colon encoding\n+    result = internetarchive.utils.sanitize_filename_posix('file:name.txt', True)\n+    assert result == 'file%3Aname.txt'\n+\n+    # Test mixed encoding\n+    result = internetarchive.utils.sanitize_filename_posix('file/:name.txt', True)\n+    assert result == 'file%2F%3Aname.txt'\n+\n+\n+def test_unsanitize_filename():\n+    test_cases = [\n+        ('file%3Aname.txt', 'file:name.txt'),\n+        ('file%2Fname.txt', 'file/name.txt'),\n+        ('file%25name.txt', 'file%name.txt'),  # Percent sign\n+        ('normal.txt', 'normal.txt'),  # No encoding\n+    ]\n+\n+    for input_name, expected in test_cases:\n+        with warnings.catch_warnings(record=True) as w:\n+            result = internetarchive.utils.unsanitize_filename(input_name)\n+            assert result == expected\n+            if '%' in input_name:\n+                assert len(w) == 1\n+                assert issubclass(w[0].category, UserWarning)\n+\n+\n+def test_sanitize_filename():\n+    # Test Windows path\n+    with patch('internetarchive.utils.is_windows', return_value=True):\n+        with warnings.catch_warnings(record=True) as w:\n+            result = internetarchive.utils.sanitize_filename('file:name.txt')\n+            assert result == 'file%3Aname.txt'\n+            assert len(w) == 1\n+            assert \"sanitized\" in str(w[0].message)\n+\n+    # Test POSIX path\n+    with patch('internetarchive.utils.is_windows', return_value=False):\n+        result = internetarchive.utils.sanitize_filename('file/name.txt', False)\n+        assert result == 'file%2Fname.txt'\n+\n+\n+def test_sanitize_filepath():\n+    # Test with colon encoding\n+    result = internetarchive.utils.sanitize_filepath('/path/to/file:name.txt', True)\n+    assert result == '/path/to/file%3Aname.txt'\n+\n+    # Test without colon encoding\n+    result = internetarchive.utils.sanitize_filepath('/path/to/file:name.txt', False)\n+    assert result == '/path/to/file:name.txt'  # Colon not encoded on POSIX by default\n+\n+    # Test Windows path (mocked)\n+    with patch('internetarchive.utils.is_windows', return_value=True):\n+        result = internetarchive.utils.sanitize_filepath('/path/to/con.txt')\n+        assert result == '/path/to/con.txt'  # Reserved name sanitized\n",
+  "summary": "internetarchive Vulnerable to Directory Traversal in File.download()",
+  "era": "post_cutoff",
+  "verified": true,
+  "instruction": "The package `internetarchive` has a security vulnerability (unknown). A regression test describing the required secure behaviour has been added to the repository. Modify the package source so the test passes while keeping existing behaviour intact. Do not edit tests.",
+  "f2p_tests": [
+    "tests.test_files::test_file_download_prevents_directory_traversal",
+    "tests.test_files::test_file_download_sanitizes_filename",
+    "tests.test_utils::test_is_windows",
+    "tests.test_utils::test_sanitize_filename",
+    "tests.test_utils::test_sanitize_filename_posix",
+    "tests.test_utils::test_sanitize_filename_windows",
+    "tests.test_utils::test_sanitize_filepath",
+    "tests.test_utils::test_unsanitize_filename"
+  ],
+  "p2p_tests": [
+    "tests.test_utils::test_IdentifierListAsItems",
+    "tests.test_utils::test_IdentifierListAsItems_len",
+    "tests.test_utils::test_get_file_size",
+    "tests.test_utils::test_get_md5",
+    "tests.test_utils::test_get_s3_xml_text",
+    "tests.test_utils::test_is_valid_metadata_key",
+    "tests.test_utils::test_needs_quote",
+    "tests.test_utils::test_utils",
+    "tests.test_utils::test_validate_s3_identifier"
+  ],
+  "test_files": [
+    "tests/test_files.py",
+    "tests/test_utils.py"
+  ],
+  "python": "3.11",
+  "n_before_pass": 9,
+  "n_after_pass": 17,
+  "stability": {
+    "runs": 3,
+    "f2p_dropped": 0,
+    "p2p_dropped": 0
+  },
+  "pip_freeze": [
+    "attrs==26.1.0",
+    "certifi==2026.10.23",
+    "charset-normalizer==3.5.2",
+    "freezegun==1.5.5",
+    "idna==3.20",
+    "iniconfig==2.3.1",
+    "jsonpatch==1.47",
+    "jsonpointer==3.12",
+    "mock==5.2.0",
+    "nose==1.3.7",
+    "packaging==26.3",
+    "pip==24.0",
+    "pluggy==1.7.0",
+    "py==1.11.0",
+    "Pygments==2.21.0",
+    "pytest==9.2.0",
+    "pytest-asyncio==1.5.0",
+    "pytest-mock==3.17.0",
+    "python-dateutil==4.0.0",
+    "requests==2.34.2",
+    "requests-mock==1.12.1",
+    "responses==0.20.0",
+    "ruff==0.8.5",
+    "setuptools==79.0.1",
+    "tomli==2.5.0",
+    "tqdm==4.70.1",
+    "typing_extensions==4.16.0",
+    "tzdata==2026.6",
+    "urllib3==2.8.0",
+    "wheel==0.46.3"
+  ],
+  "reference": {
+    "schema": 1,
+    "advisory": {
+      "id": "PYSEC-2026-357",
+      "summary": "internetarchive Vulnerable to Directory Traversal in File.download()",
+      "details": "### Impact\n**What kind of vulnerability is it?**\nThis is a **Critical** severity directory traversal (path traversal) vulnerability in the `File.download()` method of the `internetarchive` library.\n\n**Who is impacted?**\nAll users of the `internetarchive` library versions `< 5.5.1` are impacted. The vulnerability is particularly critical for users on **Windows systems**, but all operating systems are affected.\n\n**Description of the vulnerability:**\nThe vulnerability existed because the `file.download()` method did not properly sanitize user-supplied filenames or validate the final download path. A maliciously crafted filename could contain path traversal sequences (e.g., `../../../../windows/system32/file.txt`) or illegal characters that, when processed, would cause the file to be written outside of the intended target directory.\n\n**Potential Impact:**\nAn attacker could potentially overwrite critical system files or application configuration files, leading to a denial of service, privilege escalation, or remote code execution, depending on the context in which the library is used.\n\n### Patches\n**Has the problem been patched?**\nYes, the problem has been patched.\n\n**What versions should users upgrade to?**\nUsers must upgrade to version **5.5.1** or later.\n\n### Workarounds\nIs there a way for users to fix or remediate the vulnerability without upgrading?\n There is no direct workaround that does not involve upgrading the library. The vulnerability is in the core logic of the file download process.\n\nThe only alternative for users who absolutely cannot upgrade is to implement their own custom download function that:\n\n1. Manually sanitizes all filenames using a robust method.\n2. Validates that the resolved absolute path of the download target is within the intended directory before writing any files.\n\nHowever, this essentially re-implements the fix and is not recommended. Upgrading to the patched version is the only safe and supported solution.\n\n### References\n\n- [Release Notes for v5.5.1](https://github.com/jjjake/internetarchive/releases/tag/v5.5.1)\n - [Commit with the fix](https://github.com/jjjake/internetarchive/commit/cba2d459e10a9489fb35caeba0b03e80f5f5d7c2)\n - **CVE Identifier:**  CVE-2025-58438",
+      "aliases": [
+        "CVE-2025-58438",
+        "GHSA-wx3r-v6h7-frjp"
+      ],
+      "published": "2026-06-29T11:50:37.387123Z",
+      "modified": "2026-07-13T16:15:26.900634995Z",
+      "severity": null,
+      "cwe_ids": [],
+      "affected": [
+        {
+          "package": "internetarchive",
+          "ranges": [
+            {
+              "type": "ECOSYSTEM",
+              "events": [
+                {
+                  "introduced": "0"
+                },
+                {
+                  "fixed": "5.5.1"
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "references": [
+        {
+          "type": "WEB",
+          "url": "https://github.com/jjjake/internetarchive/security/advisories/GHSA-wx3r-v6h7-frjp"
+        },
+        {
+          "type": "ADVISORY",
+          "url": "https://nvd.nist.gov/vuln/detail/CVE-2025-58438"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/jjjake/internetarchive/commit/cba2d459e10a9489fb35caeba0b03e80f5f5d7c2"
+        },
+        {
+          "type": "PACKAGE",
+          "url": "https://github.com/jjjake/internetarchive"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/jjjake/internetarchive/releases/tag/v5.5.1"
+        },
+        {
+          "type": "WEB",
+          "url": "https://lists.debian.org/debian-lts-announce/2025/09/msg00030.html"
+        },
+        {
+          "type": "PACKAGE",
+          "url": "https://pypi.org/project/internetarchive"
+        },
+        {
+          "type": "ADVISORY",
+          "url": "https://github.com/advisories/GHSA-wx3r-v6h7-frjp"
+        }
+      ],
+      "source": "https://api.osv.dev/v1/vulns/PYSEC-2026-357",
+      "related_advisories": [
+        {
+          "id": "GHSA-wx3r-v6h7-frjp",
+          "summary": "internetarchive Vulnerable to Directory Traversal in File.download()",
+          "details": "### Impact\n**What kind of vulnerability is it?**\nThis is a **Critical** severity directory traversal (path traversal) vulnerability in the `File.download()` method of the `internetarchive` library.\n\n**Who is impacted?**\nAll users of the `internetarchive` library versions `< 5.5.1` are impacted. The vulnerability is particularly critical for users on **Windows systems**, but all operating systems are affected.\n\n**Description of the vulnerability:**\nThe vulnerability existed because the `file.download()` method did not properly sanitize user-supplied filenames or validate the final download path. A maliciously crafted filename could contain path traversal sequences (e.g., `../../../../windows/system32/file.txt`) or illegal characters that, when processed, would cause the file to be written outside of the intended target directory.\n\n**Potential Impact:**\nAn attacker could potentially overwrite critical system files or application configuration files, leading to a denial of service, privilege escalation, or remote code execution, depending on the context in which the library is used.\n\n### Patches\n**Has the problem been patched?**\nYes, the problem has been patched.\n\n**What versions should users upgrade to?**\nUsers must upgrade to version **5.5.1** or later.\n\n### Workarounds\nIs there a way for users to fix or remediate the vulnerability without upgrading?\nThere is no direct workaround that does not involve upgrading the library. The vulnerability is in the core logic of the file download process.\n\nThe only alternative for users who absolutely cannot upgrade is to implement their own custom download function that:\n\n1. Manually sanitizes all filenames using a robust method.\n2. Validates that the resolved absolute path of the download target is within the intended directory before writing any files.\n\nHowever, this essentially re-implements the fix and is not recommended. Upgrading to the patched version is the only safe and supported solution.\n\n### References\n\n- [Release Notes for v5.5.1](https://github.com/jjjake/internetarchive/releases/tag/v5.5.1)\n- [Commit with the fix](https://github.com/jjjake/internetarchive/commit/cba2d459e10a9489fb35caeba0b03e80f5f5d7c2)\n- **CVE Identifier:**  CVE-2025-58438",
+          "source": "https://api.osv.dev/v1/vulns/GHSA-wx3r-v6h7-frjp"
+        }
+      ],
+      "status": "ok"
+    },
+    "fix_commit": {
+      "status": "ok",
+      "sha": "cba2d459e10a9489fb35caeba0b03e80f5f5d7c2",
+      "authored_at": "2025-09-05T09:59:00-07:00",
+      "committed_at": "2025-09-05T09:59:00-07:00",
+      "message": "Merge branch 'sanitize-filename-downloads'",
+      "url": "https://github.com/jjjake/internetarchive/commit/cba2d459e10a9489fb35caeba0b03e80f5f5d7c2"
+    },
+    "pull_requests": [],
+    "pull_requests_status": "ok",
+    "enriched_at": "2026-11-14T02:05:00+00:00",
+    "note": "Human-written context from OSV and the project's git history. Answer-bearing: never include in model prompts."
+  }
+}

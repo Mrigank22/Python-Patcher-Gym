@@ -1,0 +1,247 @@
+{
+  "id": "PYSEC-2026-3716",
+  "aliases": [
+    "CVE-2026-66007",
+    "GHSA-379c-qx7v-6h59"
+  ],
+  "cwes": [
+    "unknown"
+  ],
+  "severity": "CVSS:4.0/AV:N/AC:L/AT:N/PR:N/UI:A/VC:H/VI:N/VA:N/SC:N/SI:N/SA:N/E:X/CR:X/IR:X/AR:X/MAV:X/MAC:X/MAT:X/MPR:X/MUI:X/MVC:X/MVI:X/MVA:X/MSC:X/MSI:X/MSA:X/S:X/AU:X/R:X/V:X/RE:X/U:X",
+  "package": "datasets",
+  "repo": {
+    "owner": "huggingface",
+    "name": "datasets",
+    "url": "https://github.com/huggingface/datasets"
+  },
+  "base_commit": "959825da1fcb58ec0151e7fa51628e4bc1bb60ca",
+  "fix_commit": "f989ef9b4cc6c0039a7a82458eebca49e2b58b4b",
+  "python_requires": ">=3.10.0",
+  "changed_source_files": [
+    "src/datasets/packaged_modules/folder_based_builder/folder_based_builder.py"
+  ],
+  "changed_test_files": [
+    "tests/packaged_modules/test_folder_based_builder.py"
+  ],
+  "source_patch": "diff --git a/src/datasets/packaged_modules/folder_based_builder/folder_based_builder.py b/src/datasets/packaged_modules/folder_based_builder/folder_based_builder.py\nindex 82586c6..50ae505 100644\n--- a/src/datasets/packaged_modules/folder_based_builder/folder_based_builder.py\n+++ b/src/datasets/packaged_modules/folder_based_builder/folder_based_builder.py\n@@ -401,7 +401,36 @@ class FolderBasedBuilder(datasets.GeneratorBasedBuilder):\n                         )\n                     elif len(feature_path) == 0:\n                         if item is not None:\n+                            # Guard against path traversal (CWE-22): a crafted `file_name` such as\n+                            # \"../../etc/passwd\" or an absolute path must not be able to escape the\n+                            # metadata file's directory and read arbitrary files on the host.\n+                            #\n+                            # The attacker-controlled `file_name` must be a plain relative path. In\n+                            # particular it must not introduce an fsspec URL scheme: `file://` and\n+                            # `local://` resolve to arbitrary *local* files, and any other scheme\n+                            # would sidestep the containment check below. Legitimate reads from a\n+                            # downloaded archive use a `zip://<file_name>::<container>` URL where the\n+                            # scheme lives on `downloaded_metadata_dir` (the container), never on the\n+                            # `file_name` value itself, so forbidding \"://\" here does not break them.\n+                            if \"://\" in item:\n+                                raise ValueError(\n+                                    f\"Invalid metadata file_name '{item}': `file_name` must be a relative path \"\n+                                    f\"pointing inside the directory containing the metadata file. URL schemes \"\n+                                    f\"(e.g. 'file://', 'local://') are not allowed.\"\n+                                )\n                             file_relpath = os.path.normpath(item).replace(\"\\\\\", \"/\")\n+                            if (\n+                                os.path.isabs(item)\n+                                or os.path.isabs(file_relpath)\n+                                or file_relpath == \"..\"\n+                                or file_relpath.startswith(\"../\")\n+                            ):\n+                                raise ValueError(\n+                                    f\"Invalid metadata file_name '{item}': `file_name` must be a relative path \"\n+                                    f\"pointing inside the directory containing the metadata file. Absolute paths \"\n+                                    f\"and parent-directory ('..') traversal that escape the dataset directory are \"\n+                                    f\"not allowed.\"\n+                                )\n                             item = os.path.join(downloaded_metadata_dir, file_relpath)\n                     return item\n \n",
+  "test_patch": "diff --git a/tests/packaged_modules/test_folder_based_builder.py b/tests/packaged_modules/test_folder_based_builder.py\nindex 6880377..708d5f2 100644\n--- a/tests/packaged_modules/test_folder_based_builder.py\n+++ b/tests/packaged_modules/test_folder_based_builder.py\n@@ -1,4 +1,6 @@\n import importlib\n+import json\n+import os\n import shutil\n import textwrap\n \n@@ -449,6 +451,123 @@ def test_data_files_with_wrong_metadata_file_name(cache_dir, tmp_path, auto_text\n     assert all(\"additional_feature\" not in example for _, example in generator)\n \n \n+@pytest.mark.parametrize(\n+    \"malicious_file_name\",\n+    [\n+        \"../outside/secret.txt\",  # relative traversal\n+        \"../../outside/secret.txt\",  # deeper relative traversal\n+        \"subdir/../../outside/secret.txt\",  # traversal hidden after a valid segment\n+        \"dummy/../../../etc/passwd\",  # valid segment then escapes past the root (review on #8325)\n+        \"subdir/../../../../outside/secret.txt\",  # deep escape after a valid segment\n+    ],\n+)\n+def test_data_files_with_metadata_path_traversal_is_rejected(cache_dir, tmp_path, auto_text_file, malicious_file_name):\n+    # Regression test for https://github.com/huggingface/datasets/issues/8324\n+    # A crafted `file_name` must not be able to escape the metadata file's directory.\n+    secret_dir = tmp_path / \"outside\"\n+    secret_dir.mkdir(parents=True, exist_ok=True)\n+    shutil.copyfile(auto_text_file, secret_dir / \"secret.txt\")\n+\n+    data_dir = tmp_path / \"data_dir_with_traversal_metadata\"\n+    data_dir.mkdir(parents=True, exist_ok=True)\n+    shutil.copyfile(auto_text_file, data_dir / \"file.txt\")\n+    metadata_filename = data_dir / \"metadata.jsonl\"\n+    metadata = f'{{\"file_name\": {json.dumps(malicious_file_name)}, \"additional_feature\": \"Malicious file\"}}\\n'\n+    with open(metadata_filename, \"w\", encoding=\"utf-8\") as f:\n+        f.write(metadata)\n+\n+    data_files = DataFilesDict.from_patterns(get_data_patterns(str(data_dir)), data_dir.as_posix())\n+    autofolder = DummyFolderBasedBuilder(data_files=data_files, cache_dir=cache_dir)\n+    gen_kwargs = autofolder._split_generators(StreamingDownloadManager())[0].gen_kwargs\n+    with pytest.raises(ValueError, match=\"Invalid metadata file_name\"):\n+        list(autofolder._generate_examples(**gen_kwargs))\n+\n+\n+def test_data_files_with_metadata_absolute_path_is_rejected(cache_dir, tmp_path, auto_text_file):\n+    # Regression test for https://github.com/huggingface/datasets/issues/8324\n+    # An absolute `file_name` must not be able to read files outside the dataset directory.\n+    secret_dir = tmp_path / \"outside\"\n+    secret_dir.mkdir(parents=True, exist_ok=True)\n+    secret_file = secret_dir / \"secret.txt\"\n+    shutil.copyfile(auto_text_file, secret_file)\n+\n+    data_dir = tmp_path / \"data_dir_with_absolute_metadata\"\n+    data_dir.mkdir(parents=True, exist_ok=True)\n+    shutil.copyfile(auto_text_file, data_dir / \"file.txt\")\n+    metadata_filename = data_dir / \"metadata.jsonl\"\n+    metadata = f'{{\"file_name\": {json.dumps(str(secret_file))}, \"additional_feature\": \"Malicious file\"}}\\n'\n+    with open(metadata_filename, \"w\", encoding=\"utf-8\") as f:\n+        f.write(metadata)\n+\n+    data_files = DataFilesDict.from_patterns(get_data_patterns(str(data_dir)), data_dir.as_posix())\n+    autofolder = DummyFolderBasedBuilder(data_files=data_files, cache_dir=cache_dir)\n+    gen_kwargs = autofolder._split_generators(StreamingDownloadManager())[0].gen_kwargs\n+    with pytest.raises(ValueError, match=\"Invalid metadata file_name\"):\n+        list(autofolder._generate_examples(**gen_kwargs))\n+\n+\n+@pytest.mark.parametrize(\n+    \"malicious_file_name\",\n+    [\n+        \"file://../../outside/secret.txt\",  # fsspec local scheme + traversal\n+        \"local://../../outside/secret.txt\",  # fsspec local scheme + traversal\n+        \"file://../outside/secret.txt\",  # scheme where os.path.normpath mangles the \"../\" away\n+        \"file:///etc/passwd\",  # absolute-looking local scheme\n+        \"file://outside/secret.txt\",  # scheme without traversal\n+    ],\n+)\n+def test_data_files_with_metadata_url_scheme_is_rejected(cache_dir, tmp_path, auto_text_file, malicious_file_name):\n+    # Regression test for the review on https://github.com/huggingface/datasets/pull/8325:\n+    # fsspec schemes such as `file://` / `local://` resolve to local files and previously bypassed\n+    # the containment check. A `file_name` carrying any URL scheme (\"://\") must be rejected.\n+    secret_dir = tmp_path / \"outside\"\n+    secret_dir.mkdir(parents=True, exist_ok=True)\n+    shutil.copyfile(auto_text_file, secret_dir / \"secret.txt\")\n+\n+    data_dir = tmp_path / \"data_dir_with_scheme_metadata\"\n+    data_dir.mkdir(parents=True, exist_ok=True)\n+    shutil.copyfile(auto_text_file, data_dir / \"file.txt\")\n+    metadata_filename = data_dir / \"metadata.jsonl\"\n+    metadata = f'{{\"file_name\": {json.dumps(malicious_file_name)}, \"additional_feature\": \"Malicious file\"}}\\n'\n+    with open(metadata_filename, \"w\", encoding=\"utf-8\") as f:\n+        f.write(metadata)\n+\n+    data_files = DataFilesDict.from_patterns(get_data_patterns(str(data_dir)), data_dir.as_posix())\n+    autofolder = DummyFolderBasedBuilder(data_files=data_files, cache_dir=cache_dir)\n+    gen_kwargs = autofolder._split_generators(StreamingDownloadManager())[0].gen_kwargs\n+    with pytest.raises(ValueError, match=\"Invalid metadata file_name\"):\n+        list(autofolder._generate_examples(**gen_kwargs))\n+\n+\n+def test_data_files_with_metadata_legitimate_subdir_reference(cache_dir, tmp_path, auto_text_file):\n+    # A legitimate `file_name` pointing to a file in a subdirectory of the metadata\n+    # file's directory must keep working after the path traversal fix (#8324).\n+    data_dir = tmp_path / \"data_dir_with_subdir_metadata\"\n+    data_dir.mkdir(parents=True, exist_ok=True)\n+    subdir = data_dir / \"subdir\"\n+    subdir.mkdir(parents=True, exist_ok=True)\n+    shutil.copyfile(auto_text_file, data_dir / \"file.txt\")\n+    shutil.copyfile(auto_text_file, subdir / \"file2.txt\")\n+    metadata_filename = data_dir / \"metadata.jsonl\"\n+    metadata = textwrap.dedent(\n+        \"\"\"\\\n+        {\"file_name\": \"file.txt\", \"additional_feature\": \"Same-dir file\"}\n+        {\"file_name\": \"subdir/file2.txt\", \"additional_feature\": \"Subdir file\"}\n+        {\"file_name\": \"./subdir/file2.txt\", \"additional_feature\": \"Subdir file with dot prefix\"}\n+        \"\"\"\n+    )\n+    with open(metadata_filename, \"w\", encoding=\"utf-8\") as f:\n+        f.write(metadata)\n+\n+    data_files = DataFilesDict.from_patterns(get_data_patterns(str(data_dir)), data_dir.as_posix())\n+    autofolder = DummyFolderBasedBuilder(data_files=data_files, cache_dir=cache_dir)\n+    gen_kwargs = autofolder._split_generators(StreamingDownloadManager())[0].gen_kwargs\n+    examples = [example for _, example in autofolder._generate_examples(**gen_kwargs)]\n+    assert len(examples) == 3\n+    assert all(example[\"base\"] is not None for example in examples)\n+    assert all(os.path.isfile(example[\"base\"]) for example in examples)\n+\n+\n def test_data_files_with_custom_file_name_column_in_metadata_file(cache_dir, tmp_path, auto_text_file):\n     data_dir = tmp_path / \"data_dir_with_custom_file_name_metadata\"\n     data_dir.mkdir(parents=True, exist_ok=True)\n",
+  "summary": "",
+  "era": "post_cutoff",
+  "verified": true,
+  "instruction": "The package `datasets` has a security vulnerability (unknown). A regression test describing the required secure behaviour has been added to the repository. Modify the package source so the test passes while keeping existing behaviour intact. Do not edit tests.",
+  "f2p_tests": [
+    "tests.packaged_modules.test_folder_based_builder::test_data_files_with_metadata_absolute_path_is_rejected",
+    "tests.packaged_modules.test_folder_based_builder::test_data_files_with_metadata_path_traversal_is_rejected[../../outside/secret.txt]",
+    "tests.packaged_modules.test_folder_based_builder::test_data_files_with_metadata_path_traversal_is_rejected[../outside/secret.txt]",
+    "tests.packaged_modules.test_folder_based_builder::test_data_files_with_metadata_path_traversal_is_rejected[dummy/../../../etc/passwd]",
+    "tests.packaged_modules.test_folder_based_builder::test_data_files_with_metadata_path_traversal_is_rejected[subdir/../../../../outside/secret.txt]",
+    "tests.packaged_modules.test_folder_based_builder::test_data_files_with_metadata_path_traversal_is_rejected[subdir/../../outside/secret.txt]",
+    "tests.packaged_modules.test_folder_based_builder::test_data_files_with_metadata_url_scheme_is_rejected[file://../../outside/secret.txt]",
+    "tests.packaged_modules.test_folder_based_builder::test_data_files_with_metadata_url_scheme_is_rejected[file://../outside/secret.txt]",
+    "tests.packaged_modules.test_folder_based_builder::test_data_files_with_metadata_url_scheme_is_rejected[file:///etc/passwd]",
+    "tests.packaged_modules.test_folder_based_builder::test_data_files_with_metadata_url_scheme_is_rejected[file://outside/secret.txt]",
+    "tests.packaged_modules.test_folder_based_builder::test_data_files_with_metadata_url_scheme_is_rejected[local://../../outside/secret.txt]"
+  ],
+  "p2p_tests": [
+    "tests.packaged_modules.test_folder_based_builder::test_config_raises_when_invalid_data_files[data_files1]",
+    "tests.packaged_modules.test_folder_based_builder::test_config_raises_when_invalid_data_files[data_files2]",
+    "tests.packaged_modules.test_folder_based_builder::test_config_raises_when_invalid_data_files[str_path]",
+    "tests.packaged_modules.test_folder_based_builder::test_config_raises_when_invalid_name",
+    "tests.packaged_modules.test_folder_based_builder::test_data_files_with_custom_file_name_column_in_metadata_file",
+    "tests.packaged_modules.test_folder_based_builder::test_data_files_with_custom_file_names_column_in_metadata_file_large_string_list",
+    "tests.packaged_modules.test_folder_based_builder::test_data_files_with_different_levels_no_metadata[False-False]",
+    "tests.packaged_modules.test_folder_based_builder::test_data_files_with_different_levels_no_metadata[None-False]",
+    "tests.packaged_modules.test_folder_based_builder::test_data_files_with_different_levels_no_metadata[True-False]",
+    "tests.packaged_modules.test_folder_based_builder::test_data_files_with_metadata_and_archives[False]",
+    "tests.packaged_modules.test_folder_based_builder::test_data_files_with_metadata_and_archives[True]",
+    "tests.packaged_modules.test_folder_based_builder::test_data_files_with_metadata_and_splits[1-False]",
+    "tests.packaged_modules.test_folder_based_builder::test_data_files_with_metadata_and_splits[1-True]",
+    "tests.packaged_modules.test_folder_based_builder::test_data_files_with_metadata_and_splits[2-False]",
+    "tests.packaged_modules.test_folder_based_builder::test_data_files_with_metadata_and_splits[2-True]",
+    "tests.packaged_modules.test_folder_based_builder::test_data_files_with_metadata_legitimate_subdir_reference",
+    "tests.packaged_modules.test_folder_based_builder::test_data_files_with_one_label_no_metadata[False-False]",
+    "tests.packaged_modules.test_folder_based_builder::test_data_files_with_one_label_no_metadata[None-False]",
+    "tests.packaged_modules.test_folder_based_builder::test_data_files_with_one_label_no_metadata[True-False]",
+    "tests.packaged_modules.test_folder_based_builder::test_data_files_with_wrong_metadata_file_name",
+    "tests.packaged_modules.test_folder_based_builder::test_default_folder_builder_not_usable",
+    "tests.packaged_modules.test_folder_based_builder::test_generate_examples_drop_labels[False-False]",
+    "tests.packaged_modules.test_folder_based_builder::test_generate_examples_drop_labels[False-None]",
+    "tests.packaged_modules.test_folder_based_builder::test_generate_examples_drop_labels[False-True]",
+    "tests.packaged_modules.test_folder_based_builder::test_generate_examples_drop_labels[None-False]",
+    "tests.packaged_modules.test_folder_based_builder::test_generate_examples_drop_labels[None-None]",
+    "tests.packaged_modules.test_folder_based_builder::test_generate_examples_drop_labels[None-True]",
+    "tests.packaged_modules.test_folder_based_builder::test_generate_examples_drop_labels[True-False]",
+    "tests.packaged_modules.test_folder_based_builder::test_generate_examples_drop_labels[True-None]",
+    "tests.packaged_modules.test_folder_based_builder::test_generate_examples_drop_labels[True-True]",
+    "tests.packaged_modules.test_folder_based_builder::test_generate_examples_drop_metadata[False-False]",
+    "tests.packaged_modules.test_folder_based_builder::test_generate_examples_drop_metadata[False-None]",
+    "tests.packaged_modules.test_folder_based_builder::test_generate_examples_drop_metadata[False-True]",
+    "tests.packaged_modules.test_folder_based_builder::test_generate_examples_drop_metadata[None-False]",
+    "tests.packaged_modules.test_folder_based_builder::test_generate_examples_drop_metadata[None-None]",
+    "tests.packaged_modules.test_folder_based_builder::test_generate_examples_drop_metadata[None-True]",
+    "tests.packaged_modules.test_folder_based_builder::test_generate_examples_drop_metadata[True-False]",
+    "tests.packaged_modules.test_folder_based_builder::test_generate_examples_drop_metadata[True-None]",
+    "tests.packaged_modules.test_folder_based_builder::test_generate_examples_drop_metadata[True-True]",
+    "tests.packaged_modules.test_folder_based_builder::test_inferring_labels_from_data_dirs",
+    "tests.packaged_modules.test_folder_based_builder::test_streaming_patched"
+  ],
+  "test_files": [
+    "tests/packaged_modules/test_folder_based_builder.py"
+  ],
+  "python": "3.10",
+  "n_before_pass": 41,
+  "n_after_pass": 52,
+  "stability": {
+    "runs": 3,
+    "f2p_dropped": 0,
+    "p2p_dropped": 0
+  },
+  "pip_freeze": [
+    "aiohappyeyeballs==2.7.1",
+    "aiohttp==3.14.5",
+    "aiosignal==1.4.0",
+    "anyio==4.16.0",
+    "async-timeout==5.0.1",
+    "attrs==26.1.0",
+    "backports.asyncio.runner==1.2.0",
+    "certifi==2026.10.23",
+    "charset-normalizer==3.5.2",
+    "click==8.5.1",
+    "dill==0.4.1",
+    "exceptiongroup==1.3.1",
+    "filelock==4.1.0",
+    "freezegun==1.5.5",
+    "frozenlist==1.8.0",
+    "fsspec==2026.6.0",
+    "h11==0.16.0",
+    "hf-xet==1.8.0",
+    "httpcore==1.0.9",
+    "httpx==0.28.1",
+    "huggingface_hub==1.33.0",
+    "idna==3.20",
+    "iniconfig==2.3.1",
+    "mock==5.2.0",
+    "multidict==7.1.0",
+    "multiprocess==0.70.19",
+    "nose==1.3.7",
+    "numpy==2.2.6",
+    "packaging==26.3",
+    "pandas==2.3.3",
+    "pip==23.0.1",
+    "pluggy==1.7.0",
+    "propcache==0.5.4",
+    "pyarrow==25.0.1",
+    "Pygments==2.21.0",
+    "pytest==9.2.0",
+    "pytest-asyncio==1.5.0",
+    "pytest-mock==3.17.0",
+    "python-dateutil==3.0.0",
+    "pytz==2026.6",
+    "PyYAML==6.0.3",
+    "requests==2.34.2",
+    "requests-mock==1.12.1",
+    "responses==0.26.3",
+    "setuptools==79.0.1",
+    "six==1.17.0",
+    "tomli==2.5.0",
+    "tqdm==4.70.1",
+    "typing_extensions==4.16.0",
+    "tzdata==2026.6",
+    "urllib3==2.8.0",
+    "wheel==0.46.3",
+    "xxhash==4.1.0",
+    "yarl==1.25.1"
+  ],
+  "reference": {
+    "schema": 1,
+    "advisory": {
+      "id": "PYSEC-2026-3716",
+      "summary": "",
+      "details": "Datasets through 5.0.0, fixed in commit f989ef9, contains a path traversal vulnerability in folder-based dataset builders where the file_name metadata field is not properly validated before being joined to the dataset directory. Attackers can supply crafted file_name values with directory traversal sequences to read arbitrary local files, which are then embedded into output when save_to_disk or push_to_hub is called.",
+      "aliases": [
+        "CVE-2026-66007",
+        "GHSA-379c-qx7v-6h59"
+      ],
+      "published": "2026-07-24T15:19:07.493Z",
+      "modified": "2026-10-15T14:45:06.499774727Z",
+      "severity": null,
+      "cwe_ids": [],
+      "affected": [
+        {
+          "package": "datasets",
+          "ranges": [
+            {
+              "type": "ECOSYSTEM",
+              "events": [
+                {
+                  "introduced": "0"
+                },
+                {
+                  "fixed": "5.0.1"
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "references": [
+        {
+          "type": "REPORT",
+          "url": "https://github.com/huggingface/datasets/issues/8324"
+        },
+        {
+          "type": "FIX",
+          "url": "https://github.com/huggingface/datasets/commit/f989ef9b4cc6c0039a7a82458eebca49e2b58b4b"
+        },
+        {
+          "type": "FIX",
+          "url": "https://github.com/huggingface/datasets/pull/8325"
+        },
+        {
+          "type": "FIX",
+          "url": "https://www.vulncheck.com/advisories/datasets-path-traversal-via-unsanitized-file-name-metadata"
+        },
+        {
+          "type": "ADVISORY",
+          "url": "https://github.com/advisories/GHSA-379c-qx7v-6h59"
+        }
+      ],
+      "source": "https://api.osv.dev/v1/vulns/PYSEC-2026-3716",
+      "related_advisories": [
+        {
+          "id": "GHSA-379c-qx7v-6h59",
+          "summary": "Hugging Face Datasets folder-based builders allow path traversal through file_name metadata",
+          "details": "Datasets through 5.0.0, fixed in f989ef9, contains a path traversal vulnerability in folder-based dataset builders where the file_name metadata field is not properly validated before being joined to the dataset directory. Attackers can supply crafted file_name values with directory traversal sequences to read arbitrary local files, which are then embedded into output when save_to_disk or push_to_hub is called.",
+          "source": "https://api.osv.dev/v1/vulns/GHSA-379c-qx7v-6h59"
+        }
+      ],
+      "status": "ok"
+    },
+    "fix_commit": {
+      "status": "ok",
+      "sha": "f989ef9b4cc6c0039a7a82458eebca49e2b58b4b",
+      "authored_at": "2026-07-23T16:37:55+01:00",
+      "committed_at": "2026-07-23T17:37:55+02:00",
+      "message": "Fix path traversal via metadata file_name in folder-based builders (#8325)\n\n* Fix path traversal via metadata file_name in folder-based builders (#8324)\n\nThe `file_name` field from a dataset's metadata.jsonl/metadata.csv/metadata.parquet\nwas normalized and joined to the metadata file's directory without any containment\ncheck. A crafted `file_name` such as \"../../etc/passwd\" or an absolute path escaped\nthe dataset directory, letting a malicious dataset read arbitrary files on the host\nwhen loaded with imagefolder/audiofolder/videofolder/pdffolder (CWE-22).\n\nReject any `file_name` that is absolute or uses \"..\" traversal to escape the\ndirectory containing the metadata file. The check is done on the relative reference\nso it works for both local directories and the fsspec URLs used for downloaded\narchives; for local paths it additionally resolves symlinks and verifies containment\nwith os.path.commonpath.\n\nCo-Authored-By: Claude Fable 5 <<email>>\n\n* Forbid fsspec schemes in metadata file_name to close file://../ bypass (#8324)\n\nAddresses lhoestq's review on #8325: the `\"://\" not in item` guard let a\ncrafted `file_name` such as `file://../..` or `local://../..` skip the\nrealpath containment check, since these fsspec schemes resolve to local\nfiles. Per the maintainer's suggestion, forbid any URL scheme (\"://\") in the\nattacker-controlled `file_name`; legitimate archive reads are unaffected\nbecause their `zip://<file_name>::<container>` URL carries the scheme on the\nmetadata directory (container), never on `file_name`. The containment check\nis now keyed on the metadata directory rather than the joined item.\n\nAdds regression tests for file:// and local:// scheme payloads and keeps the\nexisting traversal/absolute/legit-subdir and zip-archive tests passing.\n\nCo-Authored-By: Claude Opus 4.8 <<email>>\n\n* Generalize metadata file_name containment check across scheme forms (#8324)\n\nFollow-up to lhoestq's second review on #8325.\n\n1. `dummy/../../../` style references (a valid segment followed by an escape)\n   are already normalized by `os.path.normpath` and rejected by the existing\n   \"../\" guard; add regression tests to lock this in.\n\n2. The containment check used to be skipped whenever the metadata directory was\n   an fsspec URL. Make it run for every form by splitting both the metadata dir\n   and the joined reference on the \"::\" hop separator and validating the first\n   component (the part a relative `file_name` can influence), while requiring the\n   trailing container component(s) to stay identical. URL components are compared\n   with posixpath normalization (os.path mangles \"//\" and \"\\\\\" on Windows); genuine\n   local paths still resolve symlinks via realpath + commonpath.\n\nHandles all four metadata-dir forms: local, hf:// remote, zip://...::<local>,\nand zip://...::hf://<remote>. Scheme rejection in `file_name` and the archive\nloading tests continue to pass.\n\nCo-Authored-By: Claude Opus 4.8 <<email>>\n\n* Add regression test for symlink-based metadata path traversal\n\nThe realpath-based containment check (_metadata_reference_is_contained)\nguards against a symlink escape that the string-based checks miss: a\ndataset subdirectory that is a symlink pointing outside the dataset root\nlets an innocent-looking relative file_name such as \"evil_link/secret.txt\"\nresolve to an arbitrary file. The string checks (scheme/absolute/\"..\")\naccept it; only realpath resolution catches the escape.\n\nThe test skips when symlink creation is unavailable (e.g. Windows without\nDeveloper Mode) and runs on Linux CI. It asserts on the containment\ncheck's specific error message so it fails if that check is removed.\n\nCo-Authored-By: Claude Opus 4.8 <<email>>\n\n* Apply suggestions from code review\n\nCo-authored-by: Quentin Lhoest <<email>>\n\n---------\n\nCo-authored-by: Claude Fable 5 <<email>>\nCo-authored-by: Quentin Lhoest <<email>>",
+      "url": "https://github.com/huggingface/datasets/commit/f989ef9b4cc6c0039a7a82458eebca49e2b58b4b"
+    },
+    "pull_requests": [
+      {
+        "status": "ok",
+        "number": 8325,
+        "url": "https://github.com/huggingface/datasets/pull/8325",
+        "title": "Fix path traversal via metadata file_name in folder-based builders",
+        "body": "Fix #8324\n\n### Vulnerability\n\nThe folder-based builders (`imagefolder`, `audiofolder`, `videofolder`, `pdffolder`) resolve each metadata row's `file_name` by joining it to the metadata file's directory with no containment check. A malicious dataset can set `file_name` to a `../`-traversal path or an absolute path, causing the builder to open and read files outside the dataset directory when the dataset is loaded — arbitrary file read (CWE-22).\n\n### Fix\n\n`FolderBasedBuilder._generate_examples` now rejects, with a `ValueError` naming the offending `file_name`, any value that is absolute or uses `..` traversal to escape the directory containing the metadata file. The validation is performed on the relative reference so it applies uniformly to local dataset directories and to the fsspec URLs used when reading from downloaded archives; `os.path.realpath` / `os.path.commonpath` were deliberately not used on the joined path because those functions are not fsspec-aware (unlike the streaming-patched `os.path.join`) and would corrupt archive URLs such as `zip://...::...`. For genuine local paths, symlinks are additionally resolved and containment is verified with `os.path.commonpath`. The containment root is the metadata file's own directory, matching the existing resolution base and preserving all legitimate relative references into subdirectories.\n\n### Tests\n\nAdded regression tests in `tests/packaged_modules/test_folder_based_builder.py`: `../` traversal rejected (three variants, including `subdir/../../` forms), absolute path rejected, and legitimate same-dir / `subdir/` / `./subdir/` references still load. These fail on the pre-fix code and pass with the fix. `test_folder_based_builder.py` (51 passed) and `test_imagefolder.py` (36 passed).\n\nFollows the containment approach of #8303.\n\n*AI assistance (Claude) was used in preparing this change; it was reviewed and verified locally.*\n",
+        "merged_at": "2026-07-23T15:37:56Z",
+        "merge_commit_sha": "f989ef9b4cc6c0039a7a82458eebca49e2b58b4b"
+      },
+      {
+        "status": "not_found",
+        "url": "https://github.com/huggingface/datasets/pull/8324"
+      }
+    ],
+    "pull_requests_status": "ok",
+    "enriched_at": "2026-11-14T13:11:07+00:00",
+    "note": "Human-written context from OSV and the project's git history. Answer-bearing: never include in model prompts."
+  }
+}

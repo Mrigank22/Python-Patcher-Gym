@@ -1,0 +1,233 @@
+{
+  "id": "GHSA-hmx6-r76c-85g9",
+  "aliases": [
+    "CVE-2024-1729",
+    "PYSEC-2026-1416"
+  ],
+  "cwes": [
+    "CWE-367"
+  ],
+  "severity": "MODERATE",
+  "package": "gradio",
+  "repo": {
+    "owner": "gradio-app",
+    "name": "gradio",
+    "url": "https://github.com/gradio-app/gradio"
+  },
+  "base_commit": "6b8a7e5d36887cdfcfbfec1536a915128df0d6b2",
+  "fix_commit": "e329f1fd38935213fe0e73962e8cbd5d3af6e87b",
+  "python_requires": ">=3.8",
+  "changed_source_files": [
+    "gradio/route_utils.py",
+    "gradio/routes.py"
+  ],
+  "changed_test_files": [
+    "test/test_routes.py"
+  ],
+  "source_patch": "diff --git a/gradio/route_utils.py b/gradio/route_utils.py\nindex 097bd26..7bc14cf 100644\n--- a/gradio/route_utils.py\n+++ b/gradio/route_utils.py\n@@ -1,6 +1,7 @@\n from __future__ import annotations\n \n import hashlib\n+import hmac\n import json\n import shutil\n from collections import deque\n@@ -569,8 +570,12 @@ def update_root_in_config(config: dict, root: str) -> dict:\n     root url has changed, all of the urls in the config that correspond to component\n     file urls are updated to use the new root url.\n     \"\"\"\n-    previous_root = config.get(\"root\", None)\n+    previous_root = config.get(\"root\")\n     if previous_root is None or previous_root != root:\n         config[\"root\"] = root\n         config = processing_utils.add_root_url(config, root, previous_root)\n     return config\n+\n+\n+def compare_passwords_securely(input_password: str, correct_password: str) -> bool:\n+    return hmac.compare_digest(input_password.encode(), correct_password.encode())\ndiff --git a/gradio/routes.py b/gradio/routes.py\nindex ef8d2ea..077c513 100644\n--- a/gradio/routes.py\n+++ b/gradio/routes.py\n@@ -63,6 +63,7 @@ from gradio.route_utils import (  # noqa: F401\n     GradioUploadFile,\n     MultiPartException,\n     Request,\n+    compare_passwords_securely,\n     move_uploaded_files_to_cache,\n )\n from gradio.state_holder import StateHolder\n@@ -271,7 +272,7 @@ class App(FastAPI):\n             if (\n                 not callable(app.auth)\n                 and username in app.auth\n-                and app.auth[username] == password\n+                and compare_passwords_securely(password, app.auth[username])  # type: ignore\n             ) or (callable(app.auth) and app.auth.__call__(username, password)):\n                 token = secrets.token_urlsafe(16)\n                 app.tokens[token] = username\n",
+  "test_patch": "diff --git a/test/test_routes.py b/test/test_routes.py\nindex f54da98..e7c3ae1 100644\n--- a/test/test_routes.py\n+++ b/test/test_routes.py\n@@ -25,7 +25,11 @@ from gradio import (\n     routes,\n     wasm_utils,\n )\n-from gradio.route_utils import FnIndexInferError, get_root_url\n+from gradio.route_utils import (\n+    FnIndexInferError,\n+    compare_passwords_securely,\n+    get_root_url,\n+)\n \n \n @pytest.fixture()\n@@ -921,3 +925,11 @@ def test_component_server_endpoints(connect):\n def test_get_root_url(request_url, route_path, root_path, expected_root_url):\n     request = Request({\"path\": request_url, \"type\": \"http\", \"headers\": {}})\n     assert get_root_url(request, route_path, root_path) == expected_root_url\n+\n+\n+def test_compare_passwords_securely():\n+    password1 = \"password\"\n+    password2 = \"pässword\"\n+    assert compare_passwords_securely(password1, password1)\n+    assert not compare_passwords_securely(password1, password2)\n+    assert compare_passwords_securely(password2, password2)\n",
+  "summary": "Gradio apps vulnerable to timing attacks to guess password",
+  "era": "recent",
+  "verified": true,
+  "instruction": "The package `gradio` has a security vulnerability (CWE-367). A regression test describing the required secure behaviour has been added to the repository. Modify the package source so the test passes while keeping existing behaviour intact. Do not edit tests.",
+  "f2p_tests": [
+    "test.test_routes.TestApp::test_create_app",
+    "test.test_routes.TestDevMode::test_mount_gradio_app_set_dev_mode_false",
+    "test.test_routes.TestRoutes::test_mount_gradio_app_with_app_kwargs",
+    "test.test_routes.TestRoutes::test_proxy_does_not_leak_hf_token_externally",
+    "test.test_routes.TestRoutes::test_proxy_route_is_restricted_to_load_urls",
+    "test.test_routes.TestShowAPI::test_show_api_false_when_is_wasm_true",
+    "test.test_routes.TestShowAPI::test_show_api_true_when_is_wasm_false",
+    "test.test_routes::test_compare_passwords_securely",
+    "test.test_routes::test_get_root_url[http://localhost:7860/-/-None-http://localhost:7860]",
+    "test.test_routes::test_get_root_url[http://localhost:7860/demo/test-/demo/test-None-http://localhost:7860]",
+    "test.test_routes::test_get_root_url[http://localhost:7860/demo/test/-/demo/test-None-http://localhost:7860]",
+    "test.test_routes::test_get_root_url[http://localhost:7860/demo/test?query=1-/demo/test-/gradio/-http://localhost:7860/gradio]",
+    "test.test_routes::test_get_root_url[http://localhost:7860/demo/test?query=1-/demo/test-None-http://localhost:7860]",
+    "test.test_routes::test_get_root_url[http://localhost:7860/demo/test?query=1-/demo/test/-/gradio/-http://localhost:7860/gradio]",
+    "test.test_routes::test_get_root_url[https://localhost:7860/demo/test?query=1-/demo/test-/gradio/-https://localhost:7860/gradio]"
+  ],
+  "p2p_tests": [],
+  "test_files": [
+    "test/test_routes.py"
+  ],
+  "python": "3.8",
+  "n_before_pass": 0,
+  "n_after_pass": 15,
+  "stability": {
+    "runs": 3,
+    "f2p_dropped": 0,
+    "p2p_dropped": 0
+  },
+  "pip_freeze": [
+    "aiofiles==23.2.1",
+    "altair==5.4.1",
+    "annotated-doc==0.0.4",
+    "annotated-types==0.7.0",
+    "anyio==4.5.2",
+    "attrs==25.3.0",
+    "certifi==2026.10.23",
+    "charset-normalizer==3.5.2",
+    "click==8.1.8",
+    "contourpy==1.1.1",
+    "cycler==0.12.1",
+    "exceptiongroup==1.3.1",
+    "fastapi==0.124.4",
+    "ffmpy==0.5.0",
+    "filelock==3.16.1",
+    "fonttools==4.57.0",
+    "freezegun==1.5.5",
+    "fsspec==2025.3.0",
+    "gradio_client==0.10.0",
+    "h11==0.16.0",
+    "hf-xet==1.8.0",
+    "httpcore==1.0.9",
+    "httpx==0.28.1",
+    "huggingface_hub==0.36.2",
+    "idna==3.15",
+    "importlib_resources==6.4.5",
+    "iniconfig==2.1.0",
+    "Jinja2==3.1.6",
+    "jsonschema==4.23.0",
+    "jsonschema-specifications==2023.12.1",
+    "kiwisolver==1.4.7",
+    "markdown-it-py==3.0.0",
+    "MarkupSafe==2.1.5",
+    "matplotlib==3.7.5",
+    "mdurl==0.1.2",
+    "mock==5.2.0",
+    "narwhals==1.42.1",
+    "nose==1.3.7",
+    "numpy==1.24.4",
+    "orjson==3.10.15",
+    "packaging==26.2",
+    "pandas==2.0.3",
+    "pillow==10.4.0",
+    "pip==23.0.1",
+    "pkgutil_resolve_name==1.3.10",
+    "pluggy==1.5.0",
+    "pydantic==2.10.6",
+    "pydantic_core==2.27.2",
+    "pydub==0.25.1",
+    "Pygments==2.19.2",
+    "pyparsing==3.1.4",
+    "pytest==8.3.5",
+    "pytest-asyncio==0.24.0",
+    "pytest-mock==3.14.1",
+    "python-dateutil==3.0.0",
+    "python-multipart==0.0.20",
+    "pytz==2026.6",
+    "PyYAML==6.0.3",
+    "referencing==0.35.1",
+    "requests==2.32.4",
+    "requests-mock==1.12.1",
+    "responses==0.26.3",
+    "rich==14.3.4",
+    "rpds-py==0.20.1",
+    "ruff==0.17.5",
+    "semantic-version==2.10.0",
+    "setuptools==57.5.0",
+    "shellingham==1.5.4",
+    "six==1.17.0",
+    "sniffio==1.3.1",
+    "starlette==0.44.0",
+    "tomli==2.5.0",
+    "tomlkit==0.12.0",
+    "tqdm==4.70.1",
+    "typer==0.20.1",
+    "typing_extensions==4.13.2",
+    "tzdata==2026.6",
+    "urllib3==2.2.3",
+    "uvicorn==0.33.0",
+    "websockets==11.0.3",
+    "wheel==0.44.0",
+    "zipp==3.20.2"
+  ],
+  "reference": {
+    "schema": 1,
+    "advisory": {
+      "id": "GHSA-hmx6-r76c-85g9",
+      "summary": "Gradio apps vulnerable to timing attacks to guess password",
+      "details": "### Impact\nThis security policy is with regards to a timing attack that allows users of Gradio apps to potentially guess the password of password-protected Gradio apps. This relies on the fact that string comparisons in Python terminate early, as soon as there is a string mismatch. Because Gradio apps are, by default, not rate-limited, a user could brute-force millions of guesses to figure out the correct username and password.\n\n### Patches\nYes, the problem has been patched in Gradio version 4.19.2 or higher. We have no knowledge of this exploit being used against users of Gradio applications, but we encourage all users to upgrade to Gradio 4.19.2 or higher.\n\nFixed in: https://github.com/gradio-app/gradio/commit/e329f1fd38935213fe0e73962e8cbd5d3af6e87b",
+      "aliases": [
+        "CVE-2024-1729",
+        "PYSEC-2026-1416"
+      ],
+      "published": "2024-02-22T22:09:22Z",
+      "modified": "2026-09-10T03:50:06.179675521Z",
+      "severity": "MODERATE",
+      "cwe_ids": [
+        "CWE-367"
+      ],
+      "affected": [
+        {
+          "package": "gradio",
+          "ranges": [
+            {
+              "type": "ECOSYSTEM",
+              "events": [
+                {
+                  "introduced": "0"
+                },
+                {
+                  "fixed": "4.19.2"
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "references": [
+        {
+          "type": "WEB",
+          "url": "https://github.com/gradio-app/gradio/security/advisories/GHSA-hmx6-r76c-85g9"
+        },
+        {
+          "type": "ADVISORY",
+          "url": "https://nvd.nist.gov/vuln/detail/CVE-2024-1729"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/gradio-app/gradio/commit/e329f1fd38935213fe0e73962e8cbd5d3af6e87b"
+        },
+        {
+          "type": "PACKAGE",
+          "url": "https://github.com/gradio-app/gradio"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/gradio-app/gradio/releases/tag/gradio%404.19.2"
+        },
+        {
+          "type": "WEB",
+          "url": "https://huntr.com/bounties/f6a10a8d-f538-4cb7-9bb2-85d9f5708124"
+        }
+      ],
+      "source": "https://api.osv.dev/v1/vulns/GHSA-hmx6-r76c-85g9",
+      "related_advisories": [],
+      "status": "ok"
+    },
+    "fix_commit": {
+      "status": "ok",
+      "sha": "e329f1fd38935213fe0e73962e8cbd5d3af6e87b",
+      "authored_at": "2024-02-15T12:59:08-08:00",
+      "committed_at": "2024-02-15T12:59:08-08:00",
+      "message": "Prevent timing attacks to guess Gradio passwords (#7440)\n\n* secure timing\n\n* add changeset\n\n* format\n\n* add changeset\n\n---------\n\nCo-authored-by: gradio-pr-bot <<email>>",
+      "url": "https://github.com/gradio-app/gradio/commit/e329f1fd38935213fe0e73962e8cbd5d3af6e87b"
+    },
+    "pull_requests": [
+      {
+        "status": "ok",
+        "number": 7440,
+        "url": "https://github.com/gradio-app/gradio/pull/7440",
+        "title": "Prevent timing attacks to guess Gradio passwords",
+        "body": "This way we compare passwords is vulnerable to timing attack to guess the password. This PR uses `hmac` to prevent that, as described here: https://sqreen.github.io/DevelopersSecurityBestPractices/timing-attack/python",
+        "merged_at": "2024-02-15T20:59:08Z",
+        "merge_commit_sha": "e329f1fd38935213fe0e73962e8cbd5d3af6e87b"
+      }
+    ],
+    "pull_requests_status": "ok",
+    "enriched_at": "2026-11-13T21:43:42+00:00",
+    "note": "Human-written context from OSV and the project's git history. Answer-bearing: never include in model prompts."
+  }
+}

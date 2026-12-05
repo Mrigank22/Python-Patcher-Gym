@@ -12,8 +12,7 @@ and a dataset of real, executable Python vulnerability fixes.*
 2. **A repository-level dataset** of real Python security advisories, each a
    Docker-runnable repository at the vulnerable commit with hidden tests that
    fail before the human fix and pass after it, plus the human-written advisory,
-   commit message and PR text (§8). Construction is in progress; numbers here
-   are as of 2026-10-20.
+   commit message and PR text (§8). Construction finished on 2026-11-14: 661 verified tasks (§8.3).
 
 **Headline result (hardened run, 2026-10-19).** GRPO training of
 Qwen2.5-Coder-1.5B-Instruct (LoRA, 400 steps, one RTX 4060 laptop GPU) on the
@@ -421,21 +420,22 @@ automatically:
 A ledger (`data/codebase/ledger.json`) records every advisory's outcome, so any
 crash resumes where it stopped and nothing is processed twice.
 
-### 8.3 Funnel (as of 2026-10-20, verification in progress)
+### 8.3 Funnel (final, 2026-11-14)
 
 | Stage | Count | Lost, and why |
 |---|---|---|
 | PyPI advisories with a GitHub fix commit | 8,186 | |
 | Fix changes source **and** a test | 3,570 | 3,540 fixes contain no test; 895 change no source code; 181 could not be fetched or parsed |
-| Verified so far | 87 of 722 decided (12%) | 565 not fail-to-pass, 51 timed out, 19 do not build; 25 fetch failures to retry |
-| Still queued | ~2,820 | |
+| Verified | **661** (plus 9 quarantined by the final re-check) | 2,729 not fail-to-pass, 111 timed out, 48 do not build, about 20 other errors |
+| Still queued | 0 | |
 
-Projected final size: **about 400–500 verified tasks**, roughly 5–6% of the
-advisories collected. For comparison, SWE-bench kept 2,294 of roughly 90,000
+Final size: **661 verified tasks**, about 8% of the advisories collected
+(161 projects, 120 distinct CWE labels, 532 published after mid-2024). For comparison, SWE-bench kept 2,294 of roughly 90,000
 pull requests (2.5%), and SWE-bench Verified has 500 tasks.
 
-Of the 87 verified so far: 43 are from after mid-2024 (useful for
-contamination-free evaluation of current models), 41 distinct CWEs appear.
+Of the 661: 532 are from after mid-2024 (useful for contamination-aware
+evaluation of current models). All 661 have the 3-run stability check, a
+`pip_freeze` and the human-written advisory text.
 
 ### 8.4 Why most candidates are rejected
 

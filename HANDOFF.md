@@ -14,10 +14,10 @@
 | **Function-level RL environment** | ✅ Complete | 8 CWE families + 708 benchmark tasks; hardened grader (12 attack strategies, 300+ attempts, all fail) |
 | **GRPO training** | ✅ Complete | Qwen2.5-Coder-1.5B + LoRA: held-out **33.4% → 61.0%** (+27.6, p < 0.001); no transfer to CWEval |
 | **Frontier comparison** | ✅ Complete (2026-10-25) | Claude Opus 5.5: 100% procedural, 89.1% SecCodePLT, 100% CWEval; cost about $1.50 |
-| **Repository-level dataset** | ⏸ Paused | 87 verified tasks, 2,823 queued; paused on disk space (§5) |
+| **Repository-level dataset** | ✅ Complete (2026-11-14) | 661 verified tasks, all with 3-run check, `pip_freeze` and advisory text; 9 quarantined |
 | **Report** | ✅ Up to date | `REPORT.md` covers everything above, failures included |
 
-**No more environment work is planned.** Only the dataset is still in progress.
+**No more environment work is planned.** The dataset is complete; the pre-release items (licences, pinned rebuild, red-teaming the repository grader, measuring difficulty) are listed in §6.
 
 ---
 
@@ -124,17 +124,14 @@ REPORT.md             full technical report  ·  README.md  project front page
 | Status | Count |
 |---|---|
 | No test in the fix / no source change / clone failed | 3,540 / 895 / 173 |
-| **Queued (`spec_written`)** | **2,823** |
-| **Verified** | **87** (90 spec files on disk) |
-| Not fail-to-pass / timeout / build failed / fetch failed | 565 / 51 / 19 / 25 |
+| **Queued (`spec_written`)** | **0** |
+| **Verified** | **668 in the ledger; 661 spec files are the truth** (9 were quarantined by the final re-check) |
+| Not fail-to-pass / timeout / build failed / other | 2,729 / 111 / 48 / about 20 |
 
 **Verification checks:**
 - **Flakiness:** every task is re-run 3 times and flaky tests are dropped.
 - **Packages:** each task records `pip freeze`.
-- **Backfill pending:** tasks verified before 2026-10-20 still need both (§6).
-- **Projection:** roughly 400–500 tasks.
-- **Remaining run time:** about 12–15 h of verify, at 200–250 tasks per hour
-  with 8 workers.
+- **Backfill:** done; all 661 tasks have both.
 
 ---
 

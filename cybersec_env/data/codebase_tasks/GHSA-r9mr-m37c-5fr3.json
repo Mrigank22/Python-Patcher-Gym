@@ -1,0 +1,282 @@
+{
+  "id": "GHSA-r9mr-m37c-5fr3",
+  "aliases": [
+    "CVE-2026-73625",
+    "PYSEC-2026-3953"
+  ],
+  "cwes": [
+    "CWE-78",
+    "CWE-88"
+  ],
+  "severity": "HIGH",
+  "package": "gitpython",
+  "repo": {
+    "owner": "gitpython-developers",
+    "name": "GitPython",
+    "url": "https://github.com/gitpython-developers/GitPython"
+  },
+  "base_commit": "faf3c09038b03bc2bdd8545ef34bbf6d7f1cd11f",
+  "fix_commit": "e8d0fbf774d1f6baa3b481adfe48bd262e43b453",
+  "python_requires": ">=3.7",
+  "changed_source_files": [
+    "git/cmd.py"
+  ],
+  "changed_test_files": [
+    "test/test_git.py"
+  ],
+  "source_patch": "diff --git a/git/cmd.py b/git/cmd.py\nindex 1868862..5cba11f 100644\n--- a/git/cmd.py\n+++ b/git/cmd.py\n@@ -1039,11 +1039,18 @@ class Git(metaclass=_GitMeta):\n             option for option in cls._unpack_args([arg for arg in args if arg is not None]) if option.startswith(\"-\")\n         ]\n         if kwargs:\n+            split_single_char_options = kwargs.get(\"split_single_char_options\", True)\n             for key, value in kwargs.items():\n                 values = value if isinstance(value, (list, tuple)) else (value,)\n                 if any(value is True or (value is not False and value is not None) for value in values):\n                     key = str(key)\n                     options.append(f\"-{key}\" if len(key) == 1 else f\"--{dashify(key)}\")\n+                    if len(key) == 1 and split_single_char_options:\n+                        options.extend(\n+                            str(value)\n+                            for value in values\n+                            if value is not True and value not in (False, None) and str(value).startswith(\"-\")\n+                        )\n         return options\n \n     AutoInterrupt: TypeAlias = _AutoInterrupt\n",
+  "test_patch": "diff --git a/test/test_git.py b/test/test_git.py\nindex e95992b..a6698a0 100644\n--- a/test/test_git.py\n+++ b/test/test_git.py\n@@ -214,6 +214,23 @@ class TestGit(TestBase):\n \n         self.assertEqual(options, [\"--max-count\"])\n \n+    def test_option_candidates_include_split_single_char_option_values(self):\n+        cases = [\n+            ({\"n\": \"--upload-pack=helper\"}, [\"-n\", \"--upload-pack=helper\"], [\"--upload-pack\"]),\n+            ({\"g\": (\"safe\", \"--out=target\")}, [\"-g\", \"--out=target\"], [\"--output\"]),\n+        ]\n+\n+        for kwargs, candidates, unsafe_options in cases:\n+            self.assertEqual(Git._option_candidates(kwargs=kwargs), candidates)\n+            with self.assertRaises(UnsafeOptionError):\n+                Git.check_unsafe_options(options=candidates, unsafe_options=unsafe_options)\n+\n+        self.assertEqual(self.git.transform_kwargs(n=\"--upload-pack=helper\"), [\"-n\", \"--upload-pack=helper\"])\n+\n+        unsplit_kwargs = {\"n\": \"--upload-pack=helper\", \"split_single_char_options\": False}\n+        self.assertEqual(self.git.transform_kwargs(**unsplit_kwargs), [\"-n--upload-pack=helper\"])\n+        self.assertEqual(Git._option_candidates(kwargs=unsplit_kwargs), [\"-n\"])\n+\n     _shell_cases = (\n         # value_in_call, value_from_class, expected_popen_arg\n         (None, False, False),\n",
+  "summary": "GitPython: Unsafe git option guard bypass via single-character kwarg value token smuggling enables arbitrary command execution",
+  "era": "post_cutoff",
+  "verified": true,
+  "instruction": "The package `gitpython` has a security vulnerability (CWE-78, CWE-88). A regression test describing the required secure behaviour has been added to the repository. Modify the package source so the test passes while keeping existing behaviour intact. Do not edit tests.",
+  "f2p_tests": [
+    "test.test_git.TestGit::test_option_candidates_include_split_single_char_option_values"
+  ],
+  "p2p_tests": [
+    "test.test_git.TestGit::test_call_process_calls_execute",
+    "test.test_git.TestGit::test_call_unpack_args",
+    "test.test_git.TestGit::test_call_unpack_args_unicode",
+    "test.test_git.TestGit::test_change_to_transform_kwargs_does_not_break_command_options",
+    "test.test_git.TestGit::test_check_unsafe_options_allows_attached_safe_short_option_values",
+    "test.test_git.TestGit::test_check_unsafe_options_does_not_treat_option_values_as_abbreviations",
+    "test.test_git.TestGit::test_check_unsafe_options_does_not_treat_short_options_as_abbreviations",
+    "test.test_git.TestGit::test_check_unsafe_options_normalizes_kwargs",
+    "test.test_git.TestGit::test_check_unsafe_options_rejects_joined_unsafe_short_options",
+    "test.test_git.TestGit::test_cmd_override",
+    "test.test_git.TestGit::test_env_vars_passed_to_git",
+    "test.test_git.TestGit::test_environment",
+    "test.test_git.TestGit::test_execute_kwargs_set_agrees_with_method",
+    "test.test_git.TestGit::test_failed_refresh_with_arg_does_not_invalidate_cached_version_info",
+    "test.test_git.TestGit::test_failed_refresh_with_env_does_not_invalidate_cached_version_info",
+    "test.test_git.TestGit::test_git_exc_name_is_git",
+    "test.test_git.TestGit::test_handle_process_output",
+    "test.test_git.TestGit::test_initial_refresh_from_bad_git_path_env_error_1___2___",
+    "test.test_git.TestGit::test_initial_refresh_from_bad_git_path_env_error_2___r___",
+    "test.test_git.TestGit::test_initial_refresh_from_bad_git_path_env_error_3___raise___",
+    "test.test_git.TestGit::test_initial_refresh_from_bad_git_path_env_error_4___e___",
+    "test.test_git.TestGit::test_initial_refresh_from_bad_git_path_env_error_5___error___",
+    "test.test_git.TestGit::test_initial_refresh_from_bad_git_path_env_quiet_1___0___",
+    "test.test_git.TestGit::test_initial_refresh_from_bad_git_path_env_quiet_2___q___",
+    "test.test_git.TestGit::test_initial_refresh_from_bad_git_path_env_quiet_3___quiet___",
+    "test.test_git.TestGit::test_initial_refresh_from_bad_git_path_env_quiet_4___s___",
+    "test.test_git.TestGit::test_initial_refresh_from_bad_git_path_env_quiet_5___silence___",
+    "test.test_git.TestGit::test_initial_refresh_from_bad_git_path_env_quiet_6___silent___",
+    "test.test_git.TestGit::test_initial_refresh_from_bad_git_path_env_quiet_7___n___",
+    "test.test_git.TestGit::test_initial_refresh_from_bad_git_path_env_quiet_8___none___",
+    "test.test_git.TestGit::test_initial_refresh_from_bad_git_path_env_warn_1___1___",
+    "test.test_git.TestGit::test_initial_refresh_from_bad_git_path_env_warn_2___w___",
+    "test.test_git.TestGit::test_initial_refresh_from_bad_git_path_env_warn_3___warn___",
+    "test.test_git.TestGit::test_initial_refresh_from_bad_git_path_env_warn_4___warning___",
+    "test.test_git.TestGit::test_initial_refresh_from_bad_git_path_env_warn_5___l___",
+    "test.test_git.TestGit::test_initial_refresh_from_bad_git_path_env_warn_6___log___",
+    "test.test_git.TestGit::test_initial_refresh_from_good_absolute_git_path_env",
+    "test.test_git.TestGit::test_initial_refresh_from_good_relative_git_path_env",
+    "test.test_git.TestGit::test_insert_after_kwarg_raises",
+    "test.test_git.TestGit::test_it_accepts_environment_variables",
+    "test.test_git.TestGit::test_it_accepts_stdin",
+    "test.test_git.TestGit::test_it_executes_git_and_returns_result",
+    "test.test_git.TestGit::test_it_executes_git_not_from_cwd_1__False__False____git____version____False_",
+    "test.test_git.TestGit::test_it_executes_git_not_from_cwd_2__False__True___git_version___False_",
+    "test.test_git.TestGit::test_it_executes_git_not_from_cwd_3__False__True___git_version___True_",
+    "test.test_git.TestGit::test_it_executes_git_not_from_cwd_4__True__False____git____version____False_",
+    "test.test_git.TestGit::test_it_executes_git_not_from_cwd_5__True__True___git_version___False_",
+    "test.test_git.TestGit::test_it_executes_git_not_from_cwd_6__True__True___git_version___True_",
+    "test.test_git.TestGit::test_it_executes_git_without_stdout_redirect",
+    "test.test_git.TestGit::test_it_ignores_false_kwargs",
+    "test.test_git.TestGit::test_it_logs_if_it_uses_a_shell_1__None__False_",
+    "test.test_git.TestGit::test_it_logs_if_it_uses_a_shell_2__None__True_",
+    "test.test_git.TestGit::test_it_logs_if_it_uses_a_shell_3__False__True_",
+    "test.test_git.TestGit::test_it_logs_if_it_uses_a_shell_4__False__False_",
+    "test.test_git.TestGit::test_it_logs_if_it_uses_a_shell_5__True__False_",
+    "test.test_git.TestGit::test_it_logs_if_it_uses_a_shell_6__True__True_",
+    "test.test_git.TestGit::test_it_logs_istream_summary_for_stdin_1___None___None_",
+    "test.test_git.TestGit::test_it_logs_istream_summary_for_stdin_2____valid_stream_____1_",
+    "test.test_git.TestGit::test_it_output_stream_with_stdout_is_false",
+    "test.test_git.TestGit::test_it_raises_errors",
+    "test.test_git.TestGit::test_it_raises_proper_exception_with_output_stream",
+    "test.test_git.TestGit::test_it_transforms_kwargs_into_git_command_arguments",
+    "test.test_git.TestGit::test_it_uses_shell_or_not_as_specified_1__None__False__False_",
+    "test.test_git.TestGit::test_it_uses_shell_or_not_as_specified_2__None__True__True_",
+    "test.test_git.TestGit::test_it_uses_shell_or_not_as_specified_3__False__True__False_",
+    "test.test_git.TestGit::test_it_uses_shell_or_not_as_specified_4__False__False__False_",
+    "test.test_git.TestGit::test_it_uses_shell_or_not_as_specified_5__True__False__True_",
+    "test.test_git.TestGit::test_it_uses_shell_or_not_as_specified_6__True__True__True_",
+    "test.test_git.TestGit::test_option_candidates_ignore_untransformed_kwargs",
+    "test.test_git.TestGit::test_options_are_passed_to_git",
+    "test.test_git.TestGit::test_persistent_options",
+    "test.test_git.TestGit::test_refresh_from_bad_absolute_git_path_env",
+    "test.test_git.TestGit::test_refresh_from_bad_relative_git_path_env",
+    "test.test_git.TestGit::test_refresh_from_good_absolute_git_path_env",
+    "test.test_git.TestGit::test_refresh_from_good_relative_git_path_env",
+    "test.test_git.TestGit::test_refresh_with_bad_absolute_git_path_arg",
+    "test.test_git.TestGit::test_refresh_with_bad_relative_git_path_arg",
+    "test.test_git.TestGit::test_refresh_with_good_absolute_git_path_arg",
+    "test.test_git.TestGit::test_refresh_with_good_relative_git_path_arg",
+    "test.test_git.TestGit::test_single_char_git_options_are_passed_to_git",
+    "test.test_git.TestGit::test_successful_default_refresh_invalidates_cached_version_info",
+    "test.test_git.TestGit::test_successful_refresh_with_arg_invalidates_cached_version_info",
+    "test.test_git.TestGit::test_successful_refresh_with_env_invalidates_cached_version_info",
+    "test.test_git.TestGit::test_successful_refresh_with_same_arg_invalidates_cached_version_info",
+    "test.test_git.TestGit::test_successful_refresh_with_same_env_invalidates_cached_version_info",
+    "test.test_git.TestGit::test_version_info",
+    "test.test_git.TestGit::test_version_info_cache_is_not_pickled",
+    "test.test_git.TestGit::test_version_info_cache_is_per_instance",
+    "test.test_git.TestGit::test_version_info_is_cached",
+    "test.test_git.TestGit::test_version_info_is_leading_numbers_1____123____456____789_____123__456__789__",
+    "test.test_git.TestGit::test_version_info_is_leading_numbers_2____12____34____56____78_____12__34__56__78__",
+    "test.test_git.TestGit::test_version_info_is_leading_numbers_3____12____34____56____78____90_____12__34__56__78__",
+    "test.test_git.TestGit::test_version_info_is_leading_numbers_4____1____2____a____3_____1__2__",
+    "test.test_git.TestGit::test_version_info_is_leading_numbers_5____1_____2____3_____1___",
+    "test.test_git.TestGit::test_version_info_is_leading_numbers_6____1____2a____3_____1___",
+    "test.test_git.TestGit::test_version_info_pickleable"
+  ],
+  "test_files": [
+    "test/test_git.py"
+  ],
+  "python": "3.11",
+  "n_before_pass": 96,
+  "n_after_pass": 97,
+  "stability": {
+    "runs": 3,
+    "f2p_dropped": 0,
+    "p2p_dropped": 0
+  },
+  "pip_freeze": [
+    "certifi==2026.10.23",
+    "cfgv==3.5.0",
+    "charset-normalizer==3.5.2",
+    "coverage==7.17.3",
+    "ddt==1.7.2",
+    "distlib==0.4.4",
+    "filelock==4.2.10",
+    "freezegun==1.5.5",
+    "gitdb==4.0.12",
+    "identify==2.6.20",
+    "idna==3.20",
+    "iniconfig==2.3.1",
+    "mock==5.2.0",
+    "mypy==1.18.2",
+    "mypy_extensions==1.2.0",
+    "nodeenv==1.12.0",
+    "nose==1.3.7",
+    "packaging==26.3",
+    "pathspec==1.1.1",
+    "pip==24.0",
+    "platformdirs==4.14.5",
+    "pluggy==1.7.0",
+    "pre_commit==4.7.0",
+    "Pygments==2.21.0",
+    "pytest==9.2.0",
+    "pytest-asyncio==1.5.0",
+    "pytest-cov==7.1.0",
+    "pytest-instafail==0.5.0",
+    "pytest-mock==3.17.0",
+    "pytest-sugar==1.1.1",
+    "python-dateutil==4.0.0",
+    "python-discovery==1.9.5",
+    "PyYAML==6.0.3",
+    "requests==2.34.2",
+    "requests-mock==1.12.1",
+    "responses==0.26.3",
+    "setuptools==79.0.1",
+    "smmap==5.0.3",
+    "termcolor==3.3.0",
+    "typing_extensions==4.16.0",
+    "tzdata==2026.6",
+    "urllib3==2.8.0",
+    "virtualenv==21.15.6",
+    "wheel==0.46.3"
+  ],
+  "reference": {
+    "schema": 1,
+    "advisory": {
+      "id": "GHSA-r9mr-m37c-5fr3",
+      "summary": "GitPython: Unsafe git option guard bypass via single-character kwarg value token smuggling enables arbitrary command execution",
+      "details": "## Summary\nGitPython's `check_unsafe_options` guard (the control introduced by CVE-2026-42215 / GHSA-2f96 and hardened since) can be bypassed for **every** guarded method (`clone`/`clone_from`, `fetch`/`pull`/`push`, `ls_remote`, `iter_commits`, `blame`, `archive`) by smuggling an option token inside the VALUE of a single-character kwarg. In the default `allow_unsafe_options=False` configuration this yields arbitrary command execution via `--upload-pack`.\n\n## Root Cause\nThe guard builds its candidate option list from kwarg KEYS only: `_option_candidates([], {\"n\":\"--upload-pack=<cmd>\"})` returns `['-n']` (cmd.py:1042-1046 derives the candidate from the key, never the value). `-n` is not on the denylist, so `check_unsafe_options` passes. But `transform_kwarg('n', value, split_single_char_options=True)` (cmd.py:1600-1606) emits **two** argv tokens `['-n', '--upload-pack=<cmd>']`. git then parses the second token as `--upload-pack` and executes the attacker-supplied command. The guard never inspects the value that becomes a separate argv token.\n\n## Impact\nArbitrary OS command execution as the host process (via `--upload-pack`) in the default configuration, affecting all guarded methods since they all build candidates through the name-only `_option_candidates`.\n\n## Proof of Concept\n```python\nfrom git import Repo\nRepo.clone_from(bare_repo, out_dir, n=\"--upload-pack=touch /tmp/ACE;git-upload-pack\")\n# /tmp/ACE created -> ACE. Direct-name form upload_pack=\"...\" is correctly BLOCKED.\n```\nFile-write variant on a guarded revision command: `iter_commits('HEAD', g='--output=/path')` -> candidate `['-g']` passes, argv `['-g','--output=/path']`, victim file truncated.\n\n## Attack Chain\n1. Entry: app forwards a user-supplied options dict -> `Repo.clone_from(url, path, n=\"--upload-pack=touch /tmp/ACE;git-upload-pack\")`. Guard: `check_unsafe_options(options=_option_candidates([], kwargs), unsafe=unsafe_git_clone_options)` at base.py. Bypass proof: `_option_candidates([], {\"n\":\"--upload-pack=...\"})` -> `['-n']` (key-only), not on denylist -> no UnsafeOptionError (verified live).\n2. Transform: `transform_kwarg('n', value, split_single_char_options=True)` -> `['-n', '--upload-pack=touch /tmp/ACE;git-upload-pack']`. Guard: none (guard already passed on name-only candidate). Bypass proof: verified transform emits two tokens.\n3. Sink: `git clone -n --upload-pack='touch ...;git-upload-pack' -- <src> <dst>`; git parses and runs the second token. Impact: ACE (marker created, verified end-to-end).\n\n## Bypass Evidence\nLive-verified on HEAD (tag 3.1.53): `_option_candidates` returns key-only candidate `['-n']`; `transform_kwargs` emits the smuggled `--upload-pack=` token; clone_from with the payload created the marker file; the direct-name `upload_pack=` form raised UnsafeOptionError. All prior bypasses (GHSA-rpm5 underscore key, GHSA-2f96 long-option abbreviation, GHSA-v396 joined short option, GHSA-x2qx multi-before-split) are BLOCKED on HEAD — this is a distinct kwarg-value->separate-token vector.\n\n## Affected Versions\n`<= 3.1.53`\n\n## Suggested Fix\nMake `_option_candidates` also emit candidates derived from single-character kwarg VALUES when `split_single_char_options` is in effect, OR run `check_unsafe_options` over the fully-transformed argv rather than the reconstructed name-only candidate list.\n\n---\nReported by **zx (Jace)** — GitHub: @manus-use",
+      "aliases": [
+        "CVE-2026-73625",
+        "PYSEC-2026-3953"
+      ],
+      "published": "2026-07-24T16:42:57Z",
+      "modified": "2026-09-10T13:10:47.448946391Z",
+      "severity": "HIGH",
+      "cwe_ids": [
+        "CWE-78",
+        "CWE-88"
+      ],
+      "affected": [
+        {
+          "package": "gitpython",
+          "ranges": [
+            {
+              "type": "ECOSYSTEM",
+              "events": [
+                {
+                  "introduced": "0"
+                },
+                {
+                  "fixed": "3.1.54"
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "references": [
+        {
+          "type": "WEB",
+          "url": "https://github.com/gitpython-developers/GitPython/security/advisories/GHSA-r9mr-m37c-5fr3"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/gitpython-developers/GitPython/pull/2180"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/gitpython-developers/GitPython/commit/e8d0fbf774d1f6baa3b481adfe48bd262e43b453"
+        },
+        {
+          "type": "PACKAGE",
+          "url": "https://github.com/gitpython-developers/GitPython"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/gitpython-developers/GitPython/releases/tag/3.1.54"
+        }
+      ],
+      "source": "https://api.osv.dev/v1/vulns/GHSA-r9mr-m37c-5fr3",
+      "related_advisories": [
+        {
+          "id": "PYSEC-2026-3953",
+          "summary": "",
+          "details": "GitPython versions before 3.1.54 contain a remote code execution vulnerability in the check_unsafe_options guard that can be bypassed by smuggling git options inside single-character kwarg values. Attackers can supply crafted option dictionaries to clone_from, fetch, pull, push, ls_remote, iter_commits, blame, or archive methods to execute arbitrary OS commands via the --upload-pack parameter.",
+          "source": "https://api.osv.dev/v1/vulns/PYSEC-2026-3953"
+        }
+      ],
+      "status": "ok"
+    },
+    "fix_commit": {
+      "status": "ok",
+      "sha": "e8d0fbf774d1f6baa3b481adfe48bd262e43b453",
+      "authored_at": "2026-07-22T04:39:00+02:00",
+      "committed_at": "2026-07-22T05:54:45+02:00",
+      "message": "fix: validate split short-option values\n\n<!-- agent -->\n\nSingle-character keyword arguments are transformed into an option token and\na separate value token. The unsafe-option candidate builder only checked the\nkeyword name, allowing an option-like value to bypass guards shared by clone,\nremote, revision, blame, and archive operations.\n\nInclude dash-prefixed values only when short options are actually split,\nincluding sequence values, while preserving bare values and the non-splitting\ncompatibility path.\n\nGit baseline a23bace9 defines clone -n and --upload-pack as distinct options,\nmatching the argv boundary this validation now preserves.\n\nRefs GHSA-r9mr-m37c-5fr3.\n\nCo-authored-by: Sebastian Thiel <<email>>",
+      "url": "https://github.com/gitpython-developers/GitPython/commit/e8d0fbf774d1f6baa3b481adfe48bd262e43b453"
+    },
+    "pull_requests": [
+      {
+        "status": "ok",
+        "number": 2180,
+        "url": "https://github.com/gitpython-developers/GitPython/pull/2180",
+        "title": "Harden unsafe Git option validation",
+        "body": "## Tasks\n\nThis section is for Byron only. Models continuing this PR must not add, remove, check, uncheck, rename, or reorder checkboxes here.\n\n- [ ] refackiew\n\n----\n\nEverything below this line was generated by Codex GPT-5.\n\nCreated by Codex on behalf of Byron. Byron will review before this is ready to merge.\n\n## Summary\n\nHarden GitPython's unsafe-option validation against three high-severity advisories affecting GitPython <= 3.1.53:\n\n- [GHSA-r9mr-m37c-5fr3](https://github.com/gitpython-developers/GitPython/security/advisories/GHSA-r9mr-m37c-5fr3): prevent split single-character keyword values from smuggling unsafe option tokens.\n- [GHSA-6p8h-3wgx-97gf](https://github.com/gitpython-developers/GitPython/security/advisories/GHSA-6p8h-3wgx-97gf): reject caller-controlled clone templates by default because they can install executable hooks.\n- [GHSA-fjr4-x663-mwxc](https://github.com/gitpython-developers/GitPython/security/advisories/GHSA-fjr4-x663-mwxc): reject diff output options before revision parsing or Git invocation to prevent arbitrary file overwrite.\n\nNo CVEs or patched release versions are assigned yet.\n\n## Changes\n\n- Validate option-like values emitted when single-character kwargs are split.\n- Add `--template` to the unsafe clone-option denylist.\n- Add `allow_unsafe_options=False` to commit/tree/index diff paths and consistently guard `--output`/`-o`.\n- Preserve explicit opt-in behavior with `allow_unsafe_options=True`.\n- Add regression coverage for each bypass and affected call path.\n\n## Validation\n\n- Focused Python 3.12 security tests: 3 passed.\n- Ruff lint and formatting: passed.\n- Mypy: passed.\n- Full pre-commit suite: passed.\n- Full Python 3.12 suite: 667 passed, 75 skipped, 35 unrelated fixture/environment failures caused by uninitialized nested test submodules and local Git defaults.\n\nGit behavior was checked against baseline `a23bace9`.\n",
+        "merged_at": "2026-07-22T04:05:19Z",
+        "merge_commit_sha": "a4dc70d4eec15825aac2dfd7484c961f6fc8491b"
+      }
+    ],
+    "pull_requests_status": "ok",
+    "enriched_at": "2026-11-13T22:25:34+00:00",
+    "note": "Human-written context from OSV and the project's git history. Answer-bearing: never include in model prompts."
+  }
+}

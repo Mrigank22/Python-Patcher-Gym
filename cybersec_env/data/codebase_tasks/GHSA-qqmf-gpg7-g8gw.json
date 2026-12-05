@@ -1,0 +1,300 @@
+{
+  "id": "GHSA-qqmf-gpg7-g8gw",
+  "aliases": [
+    "CVE-2026-58659",
+    "PYSEC-2026-3624",
+    "PYSEC-2026-3967"
+  ],
+  "cwes": [
+    "CWE-470"
+  ],
+  "severity": "HIGH",
+  "package": "lightning",
+  "repo": {
+    "owner": "Lightning-AI",
+    "name": "pytorch-lightning",
+    "url": "https://github.com/Lightning-AI/pytorch-lightning"
+  },
+  "base_commit": "8116c5d7fed26994c0d4f10f0e56e57386ab0949",
+  "fix_commit": "d710d689510d50e800f53b3cd773cbca20b1f86f",
+  "python_requires": "",
+  "changed_source_files": [
+    "src/lightning/pytorch/core/saving.py"
+  ],
+  "changed_test_files": [
+    "tests/tests_pytorch/core/test_saving.py"
+  ],
+  "source_patch": "diff --git a/src/lightning/pytorch/core/saving.py b/src/lightning/pytorch/core/saving.py\nindex 391e9dd..ac6e2a2 100644\n--- a/src/lightning/pytorch/core/saving.py\n+++ b/src/lightning/pytorch/core/saving.py\n@@ -49,6 +49,12 @@ log = logging.getLogger(__name__)\n # the older shall be on the top\n CHECKPOINT_PAST_HPARAMS_KEYS = (\"hparams\", \"module_arguments\")  # used in 0.7.6\n \n+# instantiator import paths trusted to resolve from a checkpoint, to prevent code execution (#21822)\n+_ALLOWED_INSTANTIATORS = {\n+    \"lightning.pytorch.cli.instantiate_module\",\n+    \"pytorch_lightning.cli.instantiate_module\",\n+}\n+\n \n def _load_from_checkpoint(\n     cls: Union[type[\"pl.LightningModule\"], type[\"pl.LightningDataModule\"]],\n@@ -156,7 +162,12 @@ def _load_state(\n     instantiator = None\n     instantiator_path = _cls_kwargs.pop(\"_instantiator\", None)\n     if instantiator_path is not None:\n-        # import custom instantiator\n+        if instantiator_path not in _ALLOWED_INSTANTIATORS:\n+            raise ValueError(\n+                f\"The instantiator {instantiator_path!r} from the checkpoint is not in the allowlist of trusted\"\n+                \" instantiators and was blocked to prevent arbitrary code execution. If you trust this checkpoint,\"\n+                \" add the path to `lightning.pytorch.core.saving._ALLOWED_INSTANTIATORS` before loading.\"\n+            )\n         module_path, name = instantiator_path.rsplit(\".\", 1)\n         instantiator = getattr(__import__(module_path, fromlist=[name]), name)\n \n",
+  "test_patch": "diff --git a/tests/tests_pytorch/core/test_saving.py b/tests/tests_pytorch/core/test_saving.py\nindex 8e1e958..72ad539 100644\n--- a/tests/tests_pytorch/core/test_saving.py\n+++ b/tests/tests_pytorch/core/test_saving.py\n@@ -154,3 +154,38 @@ def test_load_from_checkpoint_strict(strict, strict_loading, expected, tmp_path)\n     else:\n         model = LoadingModel.load_from_checkpoint(tmp_path / \"checkpoint.ckpt\", strict=strict)\n         model.load_state_dict.assert_called_once_with(ANY, strict=expected)\n+\n+\n+def test_load_from_checkpoint_blocks_untrusted_instantiator(tmp_path):\n+    \"\"\"A checkpoint pointing ``_instantiator`` at an arbitrary import target must be rejected, not executed.\"\"\"\n+    checkpoint = {\n+        \"state_dict\": {},\n+        \"hyper_parameters\": {\"_instantiator\": \"os.system\"},\n+        \"pytorch-lightning_version\": pl.__version__,\n+    }\n+    ckpt_path = tmp_path / \"malicious.ckpt\"\n+    torch.save(checkpoint, ckpt_path)\n+\n+    with pytest.raises(ValueError, match=\"not in the allowlist of trusted instantiators\"):\n+        BoringModel.load_from_checkpoint(ckpt_path, strict=False)\n+\n+\n+def test_load_from_checkpoint_allows_lightning_instantiator(tmp_path, monkeypatch):\n+    \"\"\"An allowlisted instantiator is still resolved and used to build the model.\"\"\"\n+    import lightning.pytorch.cli as cli\n+\n+    instantiator = Mock(side_effect=lambda cls, kwargs: cls())\n+    monkeypatch.setattr(cli, \"instantiate_module\", instantiator)\n+\n+    checkpoint = {\n+        \"state_dict\": {},\n+        \"hyper_parameters\": {\"_instantiator\": \"lightning.pytorch.cli.instantiate_module\"},\n+        \"pytorch-lightning_version\": pl.__version__,\n+    }\n+    ckpt_path = tmp_path / \"checkpoint.ckpt\"\n+    torch.save(checkpoint, ckpt_path)\n+\n+    # the allowlisted path resolves without raising and the instantiator is used to build the model\n+    model = BoringModel.load_from_checkpoint(ckpt_path, strict=False)\n+    assert isinstance(model, BoringModel)\n+    instantiator.assert_called_once()\n",
+  "summary": "PyTorch Lightning allows arbitrary code execution through checkpoint _instantiator hyperparameters",
+  "era": "post_cutoff",
+  "verified": true,
+  "instruction": "The package `lightning` has a security vulnerability (CWE-470). A regression test describing the required secure behaviour has been added to the repository. Modify the package source so the test passes while keeping existing behaviour intact. Do not edit tests.",
+  "f2p_tests": [
+    "tests.tests_pytorch.core.test_saving::test_load_from_checkpoint_blocks_untrusted_instantiator"
+  ],
+  "p2p_tests": [
+    "tests.tests_pytorch.core.test_saving::test_load_from_checkpoint_allows_lightning_instantiator",
+    "tests.tests_pytorch.core.test_saving::test_load_from_checkpoint_map_location_automatic[cpu]",
+    "tests.tests_pytorch.core.test_saving::test_load_from_checkpoint_map_location_cpu[<lambda>]",
+    "tests.tests_pytorch.core.test_saving::test_load_from_checkpoint_map_location_cpu[None]",
+    "tests.tests_pytorch.core.test_saving::test_load_from_checkpoint_map_location_cpu[cpu]",
+    "tests.tests_pytorch.core.test_saving::test_load_from_checkpoint_map_location_cpu[map_location2]",
+    "tests.tests_pytorch.core.test_saving::test_load_from_checkpoint_map_location_cpu[map_location4]",
+    "tests.tests_pytorch.core.test_saving::test_load_from_checkpoint_strict[False-False-False]",
+    "tests.tests_pytorch.core.test_saving::test_load_from_checkpoint_strict[False-None-False]",
+    "tests.tests_pytorch.core.test_saving::test_load_from_checkpoint_strict[False-True-error]",
+    "tests.tests_pytorch.core.test_saving::test_load_from_checkpoint_strict[None-False-False]",
+    "tests.tests_pytorch.core.test_saving::test_load_from_checkpoint_strict[None-None-True]",
+    "tests.tests_pytorch.core.test_saving::test_load_from_checkpoint_strict[None-True-True]",
+    "tests.tests_pytorch.core.test_saving::test_load_from_checkpoint_strict[True-False-error]",
+    "tests.tests_pytorch.core.test_saving::test_load_from_checkpoint_strict[True-None-True]",
+    "tests.tests_pytorch.core.test_saving::test_load_from_checkpoint_strict[True-True-True]",
+    "tests.tests_pytorch.core.test_saving::test_load_from_checkpoint_warn_on_empty_state_dict"
+  ],
+  "test_files": [
+    "tests/tests_pytorch/core/test_saving.py"
+  ],
+  "python": "3.11",
+  "n_before_pass": 17,
+  "n_after_pass": 18,
+  "stability": {
+    "runs": 3,
+    "f2p_dropped": 0,
+    "p2p_dropped": 0
+  },
+  "pip_freeze": [
+    "absl-py==2.5.1",
+    "aiohappyeyeballs==2.7.1",
+    "aiohttp==3.14.5",
+    "aiosignal==1.4.0",
+    "annotated-doc==0.0.6",
+    "annotated-types==0.8.0",
+    "anyio==4.16.0",
+    "attrs==26.1.0",
+    "certifi==2026.10.23",
+    "charset-normalizer==3.5.2",
+    "click==8.3.1",
+    "cloudpickle==3.1.2",
+    "coverage==7.13.5",
+    "cuda-bindings==13.5.0",
+    "cuda-pathfinder==1.9.0",
+    "cuda-toolkit==13.2.2",
+    "fastapi==0.162.7",
+    "filelock==4.2.10",
+    "flatbuffers==25.12.19",
+    "freezegun==1.5.5",
+    "frozenlist==1.8.0",
+    "fsspec==2026.3.0",
+    "grpcio==1.85.1",
+    "h11==0.16.0",
+    "hf-xet==1.8.0",
+    "httpcore==1.0.9",
+    "httpx==0.28.1",
+    "huggingface_hub==1.16.1",
+    "idna==3.20",
+    "iniconfig==2.3.1",
+    "Jinja2==3.1.6",
+    "joblib==1.6.0",
+    "lightning-utilities==0.15.3",
+    "Markdown==3.11.3",
+    "markdown-it-py==4.3.0",
+    "MarkupSafe==3.0.4",
+    "mdurl==0.1.2",
+    "ml_dtypes==0.5.4",
+    "mock==5.2.0",
+    "mpmath==1.3.0",
+    "multidict==7.2.1",
+    "narwhals==2.28.0",
+    "networkx==3.6.1",
+    "nose==1.3.7",
+    "numpy==1.26.4",
+    "nvidia-cublas==13.4.1.3",
+    "nvidia-cublas-cu12==12.8.4.1",
+    "nvidia-cuda-cccl==13.3.5.0.6",
+    "nvidia-cuda-cupti==13.2.86",
+    "nvidia-cuda-cupti-cu12==12.8.90",
+    "nvidia-cuda-nvrtc==13.2.86",
+    "nvidia-cuda-nvrtc-cu12==12.8.93",
+    "nvidia-cuda-runtime==13.2.86",
+    "nvidia-cuda-runtime-cu12==12.8.90",
+    "nvidia-cudnn-cu12==9.10.2.21",
+    "nvidia-cudnn-cu13==9.26.0.51",
+    "nvidia-cufft==12.2.0.57",
+    "nvidia-cufft-cu12==11.3.3.83",
+    "nvidia-cufile==1.17.1.22",
+    "nvidia-cufile-cu12==1.13.1.3",
+    "nvidia-curand-cu12==10.3.9.90",
+    "nvidia-cusolver==12.2.0.11",
+    "nvidia-cusolver-cu12==11.7.3.90",
+    "nvidia-cusparse==12.7.10.12",
+    "nvidia-cusparse-cu12==12.5.8.93",
+    "nvidia-cusparselt-cu12==0.7.1",
+    "nvidia-cusparselt-cu13==0.8.1",
+    "nvidia-nccl-cu12==2.27.5",
+    "nvidia-nccl-cu13==2.30.7",
+    "nvidia-nvjitlink==13.5.37",
+    "nvidia-nvjitlink-cu12==12.8.93",
+    "nvidia-nvshmem-cu12==3.3.20",
+    "nvidia-nvshmem-cu13==3.7.2",
+    "nvidia-nvtx==13.2.86",
+    "nvidia-nvtx-cu12==12.8.90",
+    "onnx==1.23.2",
+    "onnx-ir==1.1.0",
+    "onnxruntime==1.32.0",
+    "onnxscript==0.7.2",
+    "opentelemetry-api==1.45.2",
+    "packaging==26.0",
+    "pandas==3.0.6",
+    "pillow==13.0.0",
+    "pip==24.0",
+    "pluggy==1.7.0",
+    "propcache==0.5.4",
+    "protobuf==7.36.2",
+    "psutil==7.2.2",
+    "pydantic==2.14.3",
+    "pydantic_core==2.50.4",
+    "Pygments==2.21.0",
+    "pytest==9.0.2",
+    "pytest-asyncio==1.5.0",
+    "pytest-cov==7.0.0",
+    "pytest-mock==3.17.0",
+    "pytest-random-order==1.2.0",
+    "pytest-rerunfailures==16.1",
+    "pytest-timeout==2.4.0",
+    "python-dateutil==4.0.0",
+    "pytorch-lightning==2.6.6",
+    "PyYAML==6.0.3",
+    "requests==2.34.2",
+    "requests-mock==1.12.1",
+    "responses==0.26.3",
+    "rich==15.0.0",
+    "scikit-learn==1.9.1",
+    "scipy==1.17.1",
+    "setuptools==79.0.1",
+    "shellingham==1.5.4",
+    "starlette==1.10.0",
+    "sympy==1.14.0",
+    "tensorboard==2.21.0",
+    "tensorboard-data-server==0.7.2",
+    "tensorboardX==2.6.5",
+    "threadpoolctl==3.8.0",
+    "torch==2.9.1",
+    "torchmetrics==1.8.2",
+    "tqdm==4.67.3",
+    "triton==3.5.1",
+    "typer==0.29.1",
+    "typing-inspection==0.4.5",
+    "typing_extensions==4.15.0",
+    "tzdata==2026.6",
+    "urllib3==2.8.0",
+    "uvicorn==0.54.0",
+    "Werkzeug==3.1.9",
+    "wheel==0.46.3",
+    "yarl==1.25.1"
+  ],
+  "reference": {
+    "schema": 1,
+    "advisory": {
+      "id": "GHSA-qqmf-gpg7-g8gw",
+      "summary": " PyTorch Lightning allows arbitrary code execution through checkpoint _instantiator hyperparameters",
+      "details": "PyTorch Lightning through 2.6.5, fixed in commit d710d68, contains a remote code execution vulnerability in the _load_state function that imports and executes attacker-controlled module names from checkpoint _instantiator hyperparameters. Attackers can craft malicious checkpoint files that bypass weights_only=True protections to execute arbitrary code when LightningModule.load_from_checkpoint is called.",
+      "aliases": [
+        "CVE-2026-58659",
+        "PYSEC-2026-3624",
+        "PYSEC-2026-3967"
+      ],
+      "published": "2026-07-15T18:31:58Z",
+      "modified": "2026-09-24T15:45:09.719284514Z",
+      "severity": "HIGH",
+      "cwe_ids": [
+        "CWE-470"
+      ],
+      "affected": [
+        {
+          "package": "lightning",
+          "ranges": [
+            {
+              "type": "ECOSYSTEM",
+              "events": [
+                {
+                  "introduced": "0"
+                },
+                {
+                  "fixed": "2.6.6"
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "references": [
+        {
+          "type": "ADVISORY",
+          "url": "https://nvd.nist.gov/vuln/detail/CVE-2026-58659"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/Lightning-AI/pytorch-lightning/issues/21822"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/Lightning-AI/pytorch-lightning/pull/21832"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/Lightning-AI/pytorch-lightning/commit/d710d689510d50e800f53b3cd773cbca20b1f86f"
+        },
+        {
+          "type": "PACKAGE",
+          "url": "https://github.com/Lightning-AI/pytorch-lightning"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/Lightning-AI/pytorch-lightning/releases/tag/2.6.6"
+        },
+        {
+          "type": "ADVISORY",
+          "url": "https://github.com/advisories/GHSA-qqmf-gpg7-g8gw"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/pypa/advisory-database/tree/main/vulns/lightning/PYSEC-2026-3624.yaml"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/pypa/advisory-database/tree/main/vulns/pytorch-lightning/PYSEC-2026-3967.yaml"
+        },
+        {
+          "type": "WEB",
+          "url": "https://www.vulncheck.com/advisories/pytorch-lightning-arbitrary-code-execution-via-instantiator-hyperparameter"
+        }
+      ],
+      "source": "https://api.osv.dev/v1/vulns/GHSA-qqmf-gpg7-g8gw",
+      "related_advisories": [],
+      "status": "ok"
+    },
+    "fix_commit": {
+      "status": "ok",
+      "sha": "d710d689510d50e800f53b3cd773cbca20b1f86f",
+      "authored_at": "2026-07-14T15:44:44+05:45",
+      "committed_at": "2026-07-14T09:59:44Z",
+      "message": "fix(checkpoint): prevent arbitrary code execution via `_instantiator` in `load_from_checkpoint` (#21832)\n\nPrevent arbitrary code execution via _instantiator in load_from_checkpoint\n\nRestrict the checkpoint _instantiator hyperparameter to an allowlist of\ntrusted instantiators. Previously any import path stored in a checkpoint\nwas imported and called, allowing arbitrary code execution even under\ntorch.load(weights_only=True). Fixes #21822.",
+      "url": "https://github.com/Lightning-AI/pytorch-lightning/commit/d710d689510d50e800f53b3cd773cbca20b1f86f"
+    },
+    "pull_requests": [
+      {
+        "status": "ok",
+        "number": 21832,
+        "url": "https://github.com/Lightning-AI/pytorch-lightning/pull/21832",
+        "title": "fix(checkpoint): prevent arbitrary code execution via `_instantiator` in `load_from_checkpoint`",
+        "body": "## What does this PR do?\r\n\r\nFixes #21822. \r\n\r\nA checkpoint's `_instantiator` hyperparameter was imported and called directly, allowing arbitrary code execution when loading an untrusted checkpoint — even under `torch.load(weights_only=True)`. \r\n\r\nThis pr restricts `_instantiator` resolution to an allowlist of trusted instantiators, so legitimate CLI checkpoints keep working while malicious paths are rejected before any import happens.\r\n",
+        "merged_at": "2026-07-14T09:59:45Z",
+        "merge_commit_sha": "d710d689510d50e800f53b3cd773cbca20b1f86f"
+      }
+    ],
+    "pull_requests_status": "ok",
+    "enriched_at": "2026-11-13T22:14:50+00:00",
+    "note": "Human-written context from OSV and the project's git history. Answer-bearing: never include in model prompts."
+  }
+}

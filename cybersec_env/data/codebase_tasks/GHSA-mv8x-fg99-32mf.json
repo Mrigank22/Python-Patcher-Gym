@@ -1,0 +1,343 @@
+{
+  "id": "GHSA-mv8x-fg99-32mf",
+  "aliases": [
+    "CVE-2026-10222",
+    "PYSEC-2026-2513"
+  ],
+  "cwes": [
+    "CWE-74"
+  ],
+  "severity": "LOW",
+  "package": "hermes-agent",
+  "repo": {
+    "owner": "NousResearch",
+    "name": "hermes-agent",
+    "url": "https://github.com/NousResearch/hermes-agent"
+  },
+  "base_commit": "8b11074a11fe5eb8ede4f7f49f7b7087adaea4d6",
+  "fix_commit": "b944c6e821c2177eac6da857c99ff24566aa56b0",
+  "python_requires": ">=3.11,<3.14",
+  "changed_source_files": [
+    "hermes_cli/config.py"
+  ],
+  "changed_test_files": [
+    "tests/hermes_cli/test_config.py"
+  ],
+  "source_patch": "diff --git a/hermes_cli/config.py b/hermes_cli/config.py\nindex b19ef54..c34fb80 100644\n--- a/hermes_cli/config.py\n+++ b/hermes_cli/config.py\n@@ -6700,6 +6700,23 @@ def invalidate_env_cache() -> None:\n     _env_cache = None\n \n \n+_STRUCTURED_VALUE_MARKERS = (\"://\", \"?\", \"&\")\n+\n+\n+def _looks_like_structured_value(value: str) -> bool:\n+    \"\"\"True when ``value`` looks like a URL/query string or holds whitespace.\n+\n+    Such a value is treated as one opaque secret. An embedded\n+    ``KNOWN_KEY=`` substring inside it (e.g. a webhook URL carrying a query\n+    parameter, or a proxy base URL with an embedded key) is part of the value,\n+    not the start of a second .env entry, so the concatenation splitter must\n+    not break on it. Plain token secrets (API keys) never contain these.\n+    \"\"\"\n+    if any(marker in value for marker in _STRUCTURED_VALUE_MARKERS):\n+        return True\n+    return any(ch.isspace() for ch in value)\n+\n+\n def _sanitize_env_lines(lines: list) -> list:\n     \"\"\"Fix corrupted .env lines before reading or writing.\n \n@@ -6748,10 +6765,32 @@ def _sanitize_env_lines(lines: list) -> list:\n             )\n         })\n \n-        if len(split_positions) > 1:\n-            for i, pos in enumerate(split_positions):\n-                end = split_positions[i + 1] if i + 1 < len(split_positions) else len(stripped)\n-                part = stripped[pos:end].strip()\n+        # Only treat the line as a concatenation when it actually begins with a\n+        # known KEY= (split_positions[0] == 0). A first match at a non-zero\n+        # offset means the matches sit inside a value, so splitting there would\n+        # silently drop the leading text — keep the line intact instead.\n+        split_into_entries = False\n+        segments: list[str] = []\n+        if len(split_positions) > 1 and split_positions[0] == 0:\n+            segments = [\n+                stripped[pos:(\n+                    split_positions[i + 1] if i + 1 < len(split_positions) else len(stripped)\n+                )]\n+                for i, pos in enumerate(split_positions)\n+            ]\n+            # A genuine concatenation has a simple token value in every segment\n+            # that precedes a boundary. If a preceding value looks structured\n+            # (a URL/query string or whitespace), the embedded KNOWN_KEY= is\n+            # part of that value rather than a new entry, so we must not split —\n+            # otherwise we truncate the real secret and fabricate a bogus one.\n+            split_into_entries = all(\n+                not _looks_like_structured_value(seg.split(\"=\", 1)[1])\n+                for seg in segments[:-1]\n+            )\n+\n+        if split_into_entries:\n+            for seg in segments:\n+                part = seg.strip()\n                 if part:\n                     sanitized.append(part + \"\\n\")\n         else:\n",
+  "test_patch": "diff --git a/tests/hermes_cli/test_config.py b/tests/hermes_cli/test_config.py\nindex bfa4fff..836d7bb 100644\n--- a/tests/hermes_cli/test_config.py\n+++ b/tests/hermes_cli/test_config.py\n@@ -613,6 +613,23 @@ class TestSanitizeEnvLines:\n         assert result[0].startswith(\"GLM_API_KEY=\")\n         assert result[1].startswith(\"LM_API_KEY=\")\n \n+    def test_value_embedding_known_key_not_split(self):\n+        \"\"\"A single valid line whose value embeds a known KEY= (e.g. a URL with\n+        a query parameter) must be preserved verbatim — not truncated into a\n+        bogus pair.\"\"\"\n+        lines = [\n+            \"OPENAI_BASE_URL=https://proxy.example.com/v1?TAVILY_API_KEY=sk-embedded\\n\",\n+        ]\n+        result = _sanitize_env_lines(lines)\n+        assert result == lines, f\"embedded key in value corrupted the secret: {result}\"\n+\n+    def test_leading_text_before_first_key_not_dropped(self):\n+        \"\"\"When the first known KEY= is not at the line start, the leading text\n+        must not be silently dropped.\"\"\"\n+        lines = [\"export OPENAI_API_KEY=sk1ANTHROPIC_API_KEY=sk2\\n\"]\n+        result = _sanitize_env_lines(lines)\n+        assert result == lines, f\"leading text was dropped: {result}\"\n+\n     def test_save_env_value_fixes_corruption_on_write(self, tmp_path):\n         \"\"\"save_env_value sanitizes corrupted lines when writing a new key.\"\"\"\n         env_file = tmp_path / \".env\"\n",
+  "summary": "hermes-agent has an Injection issue",
+  "era": "post_cutoff",
+  "verified": true,
+  "instruction": "The package `hermes-agent` has a security vulnerability (CWE-74). A regression test describing the required secure behaviour has been added to the repository. Modify the package source so the test passes while keeping existing behaviour intact. Do not edit tests.",
+  "f2p_tests": [
+    "tests.hermes_cli.test_config.TestSanitizeEnvLines::test_leading_text_before_first_key_not_dropped",
+    "tests.hermes_cli.test_config.TestSanitizeEnvLines::test_value_embedding_known_key_not_split"
+  ],
+  "p2p_tests": [
+    "tests.hermes_cli.test_config.TestAnthropicTokenMigration::test_clears_token_on_upgrade_to_v9",
+    "tests.hermes_cli.test_config.TestAnthropicTokenMigration::test_skips_on_version_9_or_later",
+    "tests.hermes_cli.test_config.TestCliRefreshIntervalConfig::test_default_config_enables_cli_refresh_interval",
+    "tests.hermes_cli.test_config.TestConfigMigrationSecretPrompts::test_required_secret_env_prompt_uses_masked_prompt",
+    "tests.hermes_cli.test_config.TestConfigNormalizationDoesNotOverwriteUserValues::test_explicit_config_paths_from_raw_before_normalization",
+    "tests.hermes_cli.test_config.TestConfigNormalizationDoesNotOverwriteUserValues::test_explicit_config_paths_ignore_empty_sections",
+    "tests.hermes_cli.test_config.TestConfigNormalizationDoesNotOverwriteUserValues::test_normalize_max_turns_does_not_inject_default",
+    "tests.hermes_cli.test_config.TestConfigNormalizationDoesNotOverwriteUserValues::test_save_config_does_not_inject_max_turns_when_unset",
+    "tests.hermes_cli.test_config.TestConfigNormalizationDoesNotOverwriteUserValues::test_save_config_does_not_materialize_defaults_for_empty_sections",
+    "tests.hermes_cli.test_config.TestConfigNormalizationDoesNotOverwriteUserValues::test_save_config_honors_caller_preserve_keys",
+    "tests.hermes_cli.test_config.TestConfigNormalizationDoesNotOverwriteUserValues::test_save_config_preserves_config_version_when_raw_version_missing",
+    "tests.hermes_cli.test_config.TestConfigNormalizationDoesNotOverwriteUserValues::test_save_config_preserves_explicit_default_values",
+    "tests.hermes_cli.test_config.TestConfigVersionDetection::test_check_config_version_does_not_migrate_invalid_yaml",
+    "tests.hermes_cli.test_config.TestConfigVersionDetection::test_check_config_version_treats_missing_file_as_current",
+    "tests.hermes_cli.test_config.TestConfigVersionDetection::test_check_config_version_uses_raw_on_disk_version",
+    "tests.hermes_cli.test_config.TestCustomProviderCompatibility::test_compatible_custom_providers_prefers_base_url_then_url_then_api",
+    "tests.hermes_cli.test_config.TestCustomProviderCompatibility::test_dedup_across_legacy_and_providers",
+    "tests.hermes_cli.test_config.TestCustomProviderCompatibility::test_dedup_preserves_entries_with_different_models",
+    "tests.hermes_cli.test_config.TestCustomProviderCompatibility::test_providers_dict_resolves_at_runtime",
+    "tests.hermes_cli.test_config.TestCustomProviderCompatibility::test_v11_upgrade_moves_custom_providers_into_providers",
+    "tests.hermes_cli.test_config.TestCustomProviderCompatibility::test_v11_upgrade_preserves_custom_provider_model_metadata",
+    "tests.hermes_cli.test_config.TestDiscordChannelPromptsConfig::test_default_config_includes_discord_channel_prompts",
+    "tests.hermes_cli.test_config.TestDiscordChannelPromptsConfig::test_migrate_does_not_expand_discord_channel_prompts_default",
+    "tests.hermes_cli.test_config.TestDiscordChannelPromptsConfig::test_migrate_preserves_custom_providers_and_no_defaults_dump",
+    "tests.hermes_cli.test_config.TestEnsureHermesHome::test_creates_default_soul_md_if_missing",
+    "tests.hermes_cli.test_config.TestEnsureHermesHome::test_creates_subdirs",
+    "tests.hermes_cli.test_config.TestEnsureHermesHome::test_does_not_overwrite_existing_soul_md",
+    "tests.hermes_cli.test_config.TestEnsureHermesHome::test_preserves_legacy_template_with_user_persona",
+    "tests.hermes_cli.test_config.TestEnsureHermesHome::test_upgrades_legacy_template_soul_md",
+    "tests.hermes_cli.test_config.TestEnvWriteDenylist::test_arbitrary_user_key_still_works",
+    "tests.hermes_cli.test_config.TestEnvWriteDenylist::test_denylisted_keys_rejected[BROWSER]",
+    "tests.hermes_cli.test_config.TestEnvWriteDenylist::test_denylisted_keys_rejected[DYLD_INSERT_LIBRARIES]",
+    "tests.hermes_cli.test_config.TestEnvWriteDenylist::test_denylisted_keys_rejected[DYLD_LIBRARY_PATH]",
+    "tests.hermes_cli.test_config.TestEnvWriteDenylist::test_denylisted_keys_rejected[EDITOR]",
+    "tests.hermes_cli.test_config.TestEnvWriteDenylist::test_denylisted_keys_rejected[GIT_EXEC_PATH]",
+    "tests.hermes_cli.test_config.TestEnvWriteDenylist::test_denylisted_keys_rejected[GIT_SSH_COMMAND]",
+    "tests.hermes_cli.test_config.TestEnvWriteDenylist::test_denylisted_keys_rejected[HERMES_CONFIG]",
+    "tests.hermes_cli.test_config.TestEnvWriteDenylist::test_denylisted_keys_rejected[HERMES_ENV]",
+    "tests.hermes_cli.test_config.TestEnvWriteDenylist::test_denylisted_keys_rejected[HERMES_HOME]",
+    "tests.hermes_cli.test_config.TestEnvWriteDenylist::test_denylisted_keys_rejected[HERMES_PROFILE]",
+    "tests.hermes_cli.test_config.TestEnvWriteDenylist::test_denylisted_keys_rejected[LD_AUDIT]",
+    "tests.hermes_cli.test_config.TestEnvWriteDenylist::test_denylisted_keys_rejected[LD_LIBRARY_PATH]",
+    "tests.hermes_cli.test_config.TestEnvWriteDenylist::test_denylisted_keys_rejected[LD_PRELOAD]",
+    "tests.hermes_cli.test_config.TestEnvWriteDenylist::test_denylisted_keys_rejected[NODE_OPTIONS]",
+    "tests.hermes_cli.test_config.TestEnvWriteDenylist::test_denylisted_keys_rejected[NODE_PATH]",
+    "tests.hermes_cli.test_config.TestEnvWriteDenylist::test_denylisted_keys_rejected[PAGER]",
+    "tests.hermes_cli.test_config.TestEnvWriteDenylist::test_denylisted_keys_rejected[PATH]",
+    "tests.hermes_cli.test_config.TestEnvWriteDenylist::test_denylisted_keys_rejected[PYTHONHOME]",
+    "tests.hermes_cli.test_config.TestEnvWriteDenylist::test_denylisted_keys_rejected[PYTHONPATH]",
+    "tests.hermes_cli.test_config.TestEnvWriteDenylist::test_denylisted_keys_rejected[PYTHONSTARTUP]",
+    "tests.hermes_cli.test_config.TestEnvWriteDenylist::test_denylisted_keys_rejected[SHELL]",
+    "tests.hermes_cli.test_config.TestEnvWriteDenylist::test_denylisted_keys_rejected[VISUAL]",
+    "tests.hermes_cli.test_config.TestEnvWriteDenylist::test_hermes_integration_keys_still_writable[HERMES_LANGFUSE_PUBLIC_KEY]",
+    "tests.hermes_cli.test_config.TestEnvWriteDenylist::test_hermes_integration_keys_still_writable[HERMES_MAX_ITERATIONS]",
+    "tests.hermes_cli.test_config.TestEnvWriteDenylist::test_hermes_integration_keys_still_writable[HERMES_QWEN_BASE_URL]",
+    "tests.hermes_cli.test_config.TestEnvWriteDenylist::test_hermes_integration_keys_still_writable[HERMES_SPOTIFY_CLIENT_ID]",
+    "tests.hermes_cli.test_config.TestEnvWriteDenylist::test_legitimate_provider_key_still_works",
+    "tests.hermes_cli.test_config.TestEnvWriteDenylist::test_pre_existing_value_in_env_file_is_left_alone",
+    "tests.hermes_cli.test_config.TestEnvWriteDenylist::test_save_env_value_secure_inherits_denylist",
+    "tests.hermes_cli.test_config.TestGetHermesHome::test_default_path",
+    "tests.hermes_cli.test_config.TestGetHermesHome::test_env_override",
+    "tests.hermes_cli.test_config.TestInterimAssistantMessageConfig::test_default_config_enables_interim_assistant_messages",
+    "tests.hermes_cli.test_config.TestInterimAssistantMessageConfig::test_migrate_to_v15_adds_interim_assistant_message_gate",
+    "tests.hermes_cli.test_config.TestLoadConfigDefaults::test_legacy_root_level_max_turns_migrates_to_agent_config",
+    "tests.hermes_cli.test_config.TestLoadConfigDefaults::test_returns_defaults_when_no_file",
+    "tests.hermes_cli.test_config.TestLoadConfigParseFailure::test_backup_skips_when_same_size_bak_exists",
+    "tests.hermes_cli.test_config.TestLoadConfigParseFailure::test_corrupt_config_is_backed_up",
+    "tests.hermes_cli.test_config.TestLoadConfigParseFailure::test_corrupt_symlink_config_not_backed_up",
+    "tests.hermes_cli.test_config.TestLoadConfigParseFailure::test_dedup_on_repeated_load_same_file",
+    "tests.hermes_cli.test_config.TestLoadConfigParseFailure::test_logs_and_warns_on_parse_failure",
+    "tests.hermes_cli.test_config.TestLoadConfigParseFailure::test_rewarns_after_file_edit",
+    "tests.hermes_cli.test_config.TestMemoryProviderEnvVarsRegistry::test_memory_provider_keys_advertise_their_tool",
+    "tests.hermes_cli.test_config.TestMemoryProviderEnvVarsRegistry::test_memory_provider_keys_are_catalogued",
+    "tests.hermes_cli.test_config.TestMemoryProviderEnvVarsRegistry::test_memory_provider_keys_are_password_masked",
+    "tests.hermes_cli.test_config.TestMemoryProviderEnvVarsRegistry::test_memory_provider_keys_are_tool_category",
+    "tests.hermes_cli.test_config.TestMigrationWriteInvariant::test_migrate_config_never_calls_save_config_directly",
+    "tests.hermes_cli.test_config.TestMigrationWriteInvariant::test_version_bump_keeps_config_lean[1]",
+    "tests.hermes_cli.test_config.TestMigrationWriteInvariant::test_version_bump_keeps_config_lean[latest_minus_one]",
+    "tests.hermes_cli.test_config.TestOptionalEnvVarsRegistry::test_max_iterations_not_offered_as_env_var",
+    "tests.hermes_cli.test_config.TestOptionalEnvVarsRegistry::test_tavily_api_key_has_url",
+    "tests.hermes_cli.test_config.TestOptionalEnvVarsRegistry::test_tavily_api_key_is_password",
+    "tests.hermes_cli.test_config.TestOptionalEnvVarsRegistry::test_tavily_api_key_is_tool_category",
+    "tests.hermes_cli.test_config.TestOptionalEnvVarsRegistry::test_tavily_api_key_registered",
+    "tests.hermes_cli.test_config.TestOptionalEnvVarsRegistry::test_tavily_in_env_vars_by_version",
+    "tests.hermes_cli.test_config.TestRemoveEnvValue::test_clears_os_environ",
+    "tests.hermes_cli.test_config.TestRemoveEnvValue::test_clears_os_environ_even_when_not_in_file",
+    "tests.hermes_cli.test_config.TestRemoveEnvValue::test_handles_missing_env_file",
+    "tests.hermes_cli.test_config.TestRemoveEnvValue::test_remove_env_value_preserves_existing_file_mode_on_posix",
+    "tests.hermes_cli.test_config.TestRemoveEnvValue::test_removes_key_from_env_file",
+    "tests.hermes_cli.test_config.TestRemoveEnvValue::test_returns_false_when_key_not_found",
+    "tests.hermes_cli.test_config.TestSanitizeEnvLines::test_adds_missing_trailing_newline",
+    "tests.hermes_cli.test_config.TestSanitizeEnvLines::test_glm_suffix_collision_not_split",
+    "tests.hermes_cli.test_config.TestSanitizeEnvLines::test_preserves_clean_file",
+    "tests.hermes_cli.test_config.TestSanitizeEnvLines::test_preserves_comments_and_blanks",
+    "tests.hermes_cli.test_config.TestSanitizeEnvLines::test_sanitize_env_file_noop_on_clean_file",
+    "tests.hermes_cli.test_config.TestSanitizeEnvLines::test_sanitize_env_file_returns_fix_count",
+    "tests.hermes_cli.test_config.TestSanitizeEnvLines::test_save_env_value_fixes_corruption_on_write",
+    "tests.hermes_cli.test_config.TestSanitizeEnvLines::test_splits_concatenated_keys",
+    "tests.hermes_cli.test_config.TestSanitizeEnvLines::test_suffix_collision_does_not_break_real_concatenation",
+    "tests.hermes_cli.test_config.TestSanitizeEnvLines::test_three_concatenated_keys",
+    "tests.hermes_cli.test_config.TestSanitizeEnvLines::test_unknown_keys_not_split",
+    "tests.hermes_cli.test_config.TestSanitizeEnvLines::test_value_ending_with_digits_still_splits",
+    "tests.hermes_cli.test_config.TestSanitizeEnvLines::test_value_with_equals_sign_not_split",
+    "tests.hermes_cli.test_config.TestSaveAndLoadRoundtrip::test_nested_values_preserved",
+    "tests.hermes_cli.test_config.TestSaveAndLoadRoundtrip::test_roundtrip",
+    "tests.hermes_cli.test_config.TestSaveAndLoadRoundtrip::test_save_config_normalizes_legacy_root_level_max_turns",
+    "tests.hermes_cli.test_config.TestSaveAndLoadRoundtrip::test_write_platform_config_field_coerces_nested_platform_maps",
+    "tests.hermes_cli.test_config.TestSaveConfigAtomicity::test_atomic_write_creates_valid_yaml",
+    "tests.hermes_cli.test_config.TestSaveConfigAtomicity::test_no_leftover_temp_files",
+    "tests.hermes_cli.test_config.TestSaveConfigAtomicity::test_no_partial_write_on_crash",
+    "tests.hermes_cli.test_config.TestSaveEnvValueSecure::test_save_env_value_hardens_file_permissions_on_posix",
+    "tests.hermes_cli.test_config.TestSaveEnvValueSecure::test_save_env_value_hash_value_round_trips_quotes_and_backslashes",
+    "tests.hermes_cli.test_config.TestSaveEnvValueSecure::test_save_env_value_preserves_existing_file_mode_on_posix",
+    "tests.hermes_cli.test_config.TestSaveEnvValueSecure::test_save_env_value_quotes_values_containing_hash",
+    "tests.hermes_cli.test_config.TestSaveEnvValueSecure::test_save_env_value_updates_hash_value_with_quotes",
+    "tests.hermes_cli.test_config.TestSaveEnvValueSecure::test_save_env_value_updates_process_environment",
+    "tests.hermes_cli.test_config.TestSaveEnvValueSecure::test_save_env_value_writes_without_stdout",
+    "tests.hermes_cli.test_config.TestSaveEnvValueSecure::test_secure_save_returns_metadata_only",
+    "tests.hermes_cli.test_config.TestUserMessagePreviewConfig::test_default_config_preview_line_counts",
+    "tests.hermes_cli.test_config.TestVerifyOnStopMigration::test_already_current_version_is_noop",
+    "tests.hermes_cli.test_config.TestVerifyOnStopMigration::test_auto_sentinel_flipped_to_false",
+    "tests.hermes_cli.test_config.TestVerifyOnStopMigration::test_explicit_false_preserved",
+    "tests.hermes_cli.test_config.TestVerifyOnStopMigration::test_missing_key_seeded_false",
+    "tests.hermes_cli.test_config.TestVerifyOnStopMigration::test_no_agent_section_seeded_false",
+    "tests.hermes_cli.test_config.TestVerifyOnStopMigration::test_post_v32_explicit_true_preserved",
+    "tests.hermes_cli.test_config.TestVerifyOnStopMigration::test_pre_v32_literal_true_flipped_to_false",
+    "tests.hermes_cli.test_config.TestVerifyOnStopMigration::test_v31_literal_true_flipped_to_false",
+    "tests.hermes_cli.test_config.TestWriteApprovalMigration::test_approve_maps_to_true",
+    "tests.hermes_cli.test_config.TestWriteApprovalMigration::test_on_and_off_map_to_false",
+    "tests.hermes_cli.test_config.TestWriteApprovalMigration::test_unset_key_defaults_to_false"
+  ],
+  "test_files": [
+    "tests/hermes_cli/test_config.py"
+  ],
+  "python": "3.11",
+  "n_before_pass": 130,
+  "n_after_pass": 132,
+  "stability": {
+    "runs": 3,
+    "f2p_dropped": 0,
+    "p2p_dropped": 0
+  },
+  "pip_freeze": [
+    "annotated-doc==0.0.6",
+    "annotated-types==0.8.0",
+    "anyio==4.16.0",
+    "certifi==2026.5.20",
+    "cffi==2.1.1",
+    "charset-normalizer==3.5.2",
+    "click==8.5.1",
+    "croniter==6.0.0",
+    "cryptography==50.0.2",
+    "distro==1.9.0",
+    "fastapi==0.162.7",
+    "fire==0.7.1",
+    "freezegun==1.5.5",
+    "h11==0.16.0",
+    "httpcore==1.0.9",
+    "httptools==0.9.0",
+    "httpx==0.28.1",
+    "idna==3.20",
+    "iniconfig==2.3.1",
+    "Jinja2==3.1.6",
+    "jiter==0.19.0",
+    "Markdown==3.10.2",
+    "markdown-it-py==4.3.0",
+    "MarkupSafe==3.0.4",
+    "mdurl==0.1.2",
+    "mock==5.2.0",
+    "nose==1.3.7",
+    "openai==2.24.0",
+    "opentelemetry-api==1.45.2",
+    "packaging==26.0",
+    "pathspec==1.1.1",
+    "pillow==12.2.0",
+    "pip==24.0",
+    "pluggy==1.7.0",
+    "prompt_toolkit==3.0.52",
+    "psutil==7.2.2",
+    "ptyprocess==0.7.0",
+    "pycparser==3.12",
+    "pydantic==2.13.4",
+    "pydantic_core==2.46.4",
+    "Pygments==2.21.0",
+    "PyJWT==2.13.0",
+    "pytest==9.2.0",
+    "pytest-asyncio==1.5.0",
+    "pytest-mock==3.17.0",
+    "python-dateutil==4.0.0",
+    "python-dotenv==1.2.2",
+    "python-multipart==0.0.33",
+    "pytz==2026.6",
+    "PyYAML==6.0.3",
+    "requests==2.33.0",
+    "requests-mock==1.12.1",
+    "responses==0.26.3",
+    "rich==14.3.3",
+    "ruamel.yaml==0.18.17",
+    "ruamel.yaml.clib==0.2.15",
+    "setuptools==79.0.1",
+    "sniffio==1.3.1",
+    "socksio==1.0.0",
+    "starlette==1.10.0",
+    "tenacity==9.1.4",
+    "termcolor==3.3.0",
+    "tqdm==4.70.1",
+    "typing-inspection==0.4.5",
+    "typing_extensions==4.16.0",
+    "tzdata==2026.6",
+    "urllib3==2.8.0",
+    "uvicorn==0.54.0",
+    "uvloop==0.23.0",
+    "watchfiles==1.3.0",
+    "wcwidth==0.9.4",
+    "websockets==15.0.1",
+    "wheel==0.46.3"
+  ],
+  "reference": {
+    "schema": 1,
+    "advisory": {
+      "id": "GHSA-mv8x-fg99-32mf",
+      "summary": "hermes-agent has an Injection issue",
+      "details": "A security flaw has been discovered in NousResearch hermes-agent up to 2026.4.30. Affected by this issue is the function _sanitize_env_lines of the file hermes_cli/config.py. The manipulation results in injection. It is possible to launch the attack remotely. The attack requires a high level of complexity. The exploitation is known to be difficult. The exploit has been released to the public and may be used for attacks. The vendor was contacted early about this disclosure but did not respond in any way.",
+      "aliases": [
+        "CVE-2026-10222",
+        "PYSEC-2026-2513"
+      ],
+      "published": "2026-06-01T06:30:26Z",
+      "modified": "2026-07-28T19:15:31.806970925Z",
+      "severity": "LOW",
+      "cwe_ids": [
+        "CWE-74"
+      ],
+      "affected": [
+        {
+          "package": "hermes-agent",
+          "ranges": [
+            {
+              "type": "ECOSYSTEM",
+              "events": [
+                {
+                  "introduced": "0"
+                },
+                {
+                  "fixed": "0.18.0"
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "references": [
+        {
+          "type": "ADVISORY",
+          "url": "https://nvd.nist.gov/vuln/detail/CVE-2026-10222"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/NousResearch/hermes-agent/commit/b944c6e821c2177eac6da857c99ff24566aa56b0"
+        },
+        {
+          "type": "WEB",
+          "url": "https://gist.github.com/YLChen-007/7ee2eeaa383b3540d2e8854250c03fb0"
+        },
+        {
+          "type": "PACKAGE",
+          "url": "https://github.com/NousResearch/hermes-agent"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/pypa/advisory-database/tree/main/vulns/hermes-agent/PYSEC-2026-2513.yaml"
+        },
+        {
+          "type": "WEB",
+          "url": "https://vuldb.com/cve/CVE-2026-10222"
+        },
+        {
+          "type": "WEB",
+          "url": "https://vuldb.com/submit/822020"
+        },
+        {
+          "type": "WEB",
+          "url": "https://vuldb.com/vuln/367501"
+        },
+        {
+          "type": "WEB",
+          "url": "https://vuldb.com/vuln/367501/cti"
+        }
+      ],
+      "source": "https://api.osv.dev/v1/vulns/GHSA-mv8x-fg99-32mf",
+      "related_advisories": [],
+      "status": "ok"
+    },
+    "fix_commit": {
+      "status": "ok",
+      "sha": "b944c6e821c2177eac6da857c99ff24566aa56b0",
+      "authored_at": "2026-06-07T17:58:49+03:00",
+      "committed_at": "2026-07-01T01:50:32-07:00",
+      "message": "fix(cli): stop .env sanitizer from splitting secrets that embed a known KEY=\n\n## What does this PR do?\n\nA single, perfectly valid `.env` line was being silently corrupted on read\nand write. When a secret's value happened to contain a known Hermes env var\nname followed by `=` — for example a webhook or proxy base URL carrying a\nquery parameter like `OPENAI_BASE_URL=https://proxy.example.com/v1?TAVILY_API_KEY=sk-...`\n— `_sanitize_env_lines()` treated the embedded `KEY=` as a second entry. It\ntruncated the real secret at the inner match and fabricated a bogus second\nvariable. A related path silently dropped any text before the first matched\nkey. Because this runs on every `load_env()`, `save_env_value()`,\n`remove_env_value()` and `sanitize_env_file()`, the damage was written back to\n`~/.hermes/.env` and re-applied on every read — persistent loss/corruption of\nthe canonical secrets store.\n\nThe concatenation splitter now only acts when the line actually begins with a\nknown `KEY=` (so leading text is never dropped) and when every value that\nprecedes a boundary is a plain token. If a preceding value looks structured —\na URL/query string (`://`, `?`, `&`) or contains whitespace — the embedded\n`KEY=` is understood to be part of that value, and the line is kept verbatim.\nGenuine concatenations of plain-token secrets still split as before.\n\n## Related Issue\n\nN/A\n\n## Type of Change\n\n- [x] 🐛 Bug fix (non-breaking change that fixes an issue)\n\n## Changes Made\n\n- `hermes_cli/config.py`: added `_looks_like_structured_value()` helper and\n  reworked the split logic in `_sanitize_env_lines()` to anchor splits to the\n  line start and skip splitting when a preceding value looks like a URL/query\n  string or holds whitespace.\n- `tests/hermes_cli/test_config.py`: added two regression tests — a value that\n  embeds a known `KEY=` is preserved verbatim, and leading text before the\n  first key is not dropped.\n\n## How to Test\n\n1. Run the sanitizer tests: `pytest tests/hermes_cli/test_config.py -k anitize -q`.\n2. Confirm the new cases reproduce the bug on the old code and pass on the new:\n   `OPENAI_BASE_URL=https://proxy.example.com/v1?TAVILY_API_KEY=sk-embedded`\n   is returned unchanged instead of being split into a truncated value plus a\n   fabricated `TAVILY_API_KEY` entry.\n3. Run the full file: `pytest tests/hermes_cli/test_config.py -q` (97 passed).\n\n## Checklist\n\n### Code\n\n- [x] I've read the Contributing Guide\n- [x] My commit messages follow Conventional Commits (`fix(scope):`, `feat(scope):`, etc.)\n- [x] I searched for existing PRs to make sure this isn't a duplicate\n- [x] My PR contains **only** changes related to this fix/feature (no unrelated commits)\n- [x] I've run `pytest tests/ -q` and all tests pass\n- [x] I've added tests for my changes (required for bug fixes, strongly encouraged for features)\n- [x] I've tested on my platform: macOS 15 (Darwin 25.5)\n\n### Documentation & Housekeeping\n\n- [x] I've updated relevant documentation (README, `docs/`, docstrings) — or N/A\n- [x] I've updated `cli-config.yaml.example` if I added/changed config keys — or N/A\n- [x] I've updated `CONTRIBUTING.md` or `AGENTS.md` if I changed architecture or workflows — or N/A\n- [x] I've considered cross-platform impact (Windows, macOS) per the compatibility guide — or N/A\n- [x] I've updated tool descriptions/schemas if I changed tool behavior — or N/A",
+      "url": "https://github.com/NousResearch/hermes-agent/commit/b944c6e821c2177eac6da857c99ff24566aa56b0"
+    },
+    "pull_requests": [],
+    "pull_requests_status": "ok",
+    "enriched_at": "2026-11-13T21:13:04+00:00",
+    "note": "Human-written context from OSV and the project's git history. Answer-bearing: never include in model prompts."
+  }
+}

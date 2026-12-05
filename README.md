@@ -20,7 +20,10 @@ each was closed.
 It is **model-agnostic** (train any Hugging Face causal LM; everything here was
 trained on one 8 GB laptop GPU), **framework-light** (the grader has no
 torch/TRL dependency), and ships with a GRPO training loop, a held-out
-evaluation harness, a frontier-model comparison, and the audits above.
+evaluation harness, a frontier-model comparison, and the audits above. It also
+ships a **dataset of 661 Docker-verified, real-world Python vulnerability-fix
+tasks** (repository level) for training and evaluating bug-fixing and
+cyber-defence models — see [Repository-level dataset](#repository-level-dataset--661-verified-real-vulnerability-tasks).
 
 ## Results at a glance
 
@@ -98,7 +101,7 @@ portfolio artifacts hiring managers ask for.
 | Audit | `scripts/hack_audit.py` | proves reward-hacks score 0 (writes `results/hack_audit.md`) |
 | Probe quality | `scripts/mutation_test.py` | incomplete fixes must fail; alternative correct fixes must pass |
 | Frontier comparison | `scripts/frontier_calibration.py` | runs Claude Opus 5.5 on the same held-out tasks (Batch API, hard spend cap) |
-| Repository-level dataset | `cybersec_env/codebase/`, `scripts/harvest_codebase.py` | real advisories → Docker-verified fail-to-pass tasks (see below) |
+| Repository-level dataset | `cybersec_env/data/codebase_tasks/`, `cybersec_env/codebase/`, `scripts/harvest_codebase.py` | 661 real advisories → Docker-verified fail-to-pass tasks (see below) |
 
 ### Vulnerability task families
 
@@ -138,24 +141,98 @@ python scripts/import_seccodeplt.py            # needs approved access + a token
 python scripts/import_cweval.py ../datasets/CWEval
 ```
 
-### Repository-level dataset (in progress)
+### Repository-level dataset — 661 verified real-vulnerability tasks
 
-A second, harder track built from **real security advisories**. Each task is a
-whole repository at the vulnerable commit, rebuilt in Docker, with hidden
-tests that **fail before the human fix and pass after it**. It also carries the
-human-written context: the OSV advisory, related advisories, the fix commit
-message and the PR text (no LLM-written explanations).
+The second track is a **dataset**: **661 Docker-verified tasks** built from real
+security advisories in 161 open-source Python projects (120 distinct CWE
+labels). Each task is a *whole repository* at the vulnerable commit, plus tests
+that **fail before the human fix and pass after it**. A model is asked to edit
+the source until those tests pass; the repository grader then runs the tests
+in a fresh no-network container and returns the reward. There is no LLM judge
+anywhere, and none of the text was written by an LLM.
+
+Files live in `cybersec_env/data/codebase_tasks/` (one JSON per task, 18.6 MB
+in all). Each task carries:
+
+| Field | Meaning |
+|---|---|
+| `id`, `aliases`, `cwes`, `severity`, `summary` | the OSV / GitHub advisory identity (human-written) |
+| `repo`, `base_commit`, `fix_commit` | the project, the vulnerable commit, and the commit that fixed it |
+| `source_patch`, `test_patch` | the human fix (the reference answer) and the regression tests added with it |
+| `changed_source_files`, `changed_test_files` | where the model is allowed / not allowed to edit |
+| `instruction` | the task prompt shown to a model (never names the fix) |
+| `f2p_tests`, `p2p_tests` | tests that must flip from fail to pass, and tests that must keep passing |
+| `python`, `pip_freeze` | the interpreter used and the exact package versions at verification time |
+| `stability` | the 3-run flakiness check (tests that were not stable were dropped) |
+| `era` | `legacy` / `recent` / `post_cutoff` (advisory published on or after 2024-06), for contamination-aware splits |
+| `reference` | the advisory text, related advisories, fix-commit message and pull-request text |
+
+**How a task was verified.** Base commit + the test patch is built into an
+image. The tests are run 3 times before the fix and 3 times after it, each in
+a fresh `docker run --rm` container with no network. A task is kept only if
+some tests fail every time before and pass every time after (fail-to-pass),
+and it keeps the tests that pass in both (pass-to-pass). Tasks whose results
+changed between runs were rejected or had the unstable tests dropped.
 
 | Stage | Count |
 |---|---|
 | PyPI advisories with a GitHub fix commit (OSV) | 8,186 |
-| Fix includes both a test and a source change | 3,570 |
-| Docker-verified fail-to-pass tasks so far | 87 of 722 decided (2,823 queued) |
+| Fix includes both a test and a source change | about 3,570 |
+| Reached the verifier and passed fail-to-pass | **661 tasks** (9 more were quarantined by the final re-check) |
 
-Every task is re-run three times (flaky tests are dropped) and records its
-exact installed packages; tasks verified before 2026-10-20 are being
-backfilled. Projected size at the current yield: roughly 400–500
-tasks. Details, rejection reasons and the repository grader: `REPORT.md` §8.
+Most rejections were `not_fail_to_pass` (2,729: the test did not actually
+fail before the fix), followed by timeouts (111) and build failures (48).
+Counts by era: 532 post-cutoff, 91 recent, 38 legacy. Python 3.8–3.12;
+most tasks have one or two changed source files.
+
+**What it can be used for**
+
+- **RL training for bug fixing and cyber defence.** Use the grader as a
+  verifiable reward (RLVR) to train a model to patch real vulnerabilities:
+  reward = the hidden tests flip, existing behaviour is preserved.
+- **Supervised fine-tuning** on (vulnerable repo, advisory text → human fix).
+- **Evaluation.** Measure how well a model repairs real CVEs, by CWE, by
+  severity and by era. Use the `post_cutoff` split to limit training-data
+  contamination.
+- **Research on vulnerability repair, reward hacking and agent safety**,
+  alongside the function-level environment above.
+
+```python
+import json, glob
+from cybersec_env.codebase.grader import CodebaseGrader
+
+spec = json.load(open(glob.glob("cybersec_env/data/codebase_tasks/*.json")[0]))
+print(spec["instruction"])                    # the prompt for the model
+grader = CodebaseGrader()                     # needs Docker
+result = grader.grade_patch(spec, spec["source_patch"])   # a unified diff
+print(result)                                 # reference fix should score full reward
+```
+
+**Known limitations (please read before using it for training or evaluation)**
+
+- **Difficulty is not measured yet.** Frontier models solve the function-level
+  sets almost completely; we have not run one on these repository tasks, so
+  the pass rate is unknown.
+- **Contamination.** Every fix is a public commit; many predate model training
+  cutoffs. Use the `era` field (`post_cutoff` = published since 2024-06).
+- **Licences.** Each task embeds patches from its upstream project, which
+  keeps its own licence. The Apache-2.0 licence here covers this repository's
+  code and metadata; a per-task licence field is not recorded yet.
+  Check the upstream licence before redistributing or training commercially.
+- **Dependencies are not pinned on rebuild.** The grader installs current
+  package versions; `pip_freeze` records what was used at verification, but a
+  pinned rebuild mode is not implemented, so tasks may drift over time.
+- **Label quality.** 283 tasks have no CWE (`unknown`), and about 120 tasks
+  hold a raw CVSS vector in `severity` instead of a LOW/MODERATE/HIGH/CRITICAL
+  label.
+- **The repository grader has not been red-teamed** the way the function-level
+  grader was (`scripts/hack_audit.py`): candidate code runs in the same process
+  tree as the test runner, so treat rewards from untrusted models with care.
+
+Pipeline scripts: `collect_advisories.py` → `harvest_codebase.py` (triage,
+Docker verify, supervised by `pipeline_watchdog.py`) →
+`finalize_codebase_tasks.py` (3-run re-check, `pip_freeze`) → enrichment with
+advisory / PR text. Details and rejection reasons: `REPORT.md` §8.
 
 ## Quickstart
 

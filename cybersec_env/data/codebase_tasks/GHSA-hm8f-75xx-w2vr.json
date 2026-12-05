@@ -1,0 +1,178 @@
+{
+  "id": "GHSA-hm8f-75xx-w2vr",
+  "aliases": [
+    "CVE-2026-24408",
+    "PYSEC-2026-1924"
+  ],
+  "cwes": [
+    "CWE-352"
+  ],
+  "severity": "LOW",
+  "package": "sigstore",
+  "repo": {
+    "owner": "sigstore",
+    "name": "sigstore-python",
+    "url": "https://github.com/sigstore/sigstore-python"
+  },
+  "base_commit": "ae9caa77cb3d7ba0d593a88e3d17ee41722f765f",
+  "fix_commit": "5e77497fe8f0b202bdd118949074ec2f20da69aa",
+  "python_requires": ">=3.10",
+  "changed_source_files": [
+    "sigstore/_internal/oidc/oauth.py",
+    "sigstore/oidc.py"
+  ],
+  "changed_test_files": [
+    "test/unit/internal/oidc/test_issuer.py"
+  ],
+  "source_patch": "diff --git a/sigstore/_internal/oidc/oauth.py b/sigstore/_internal/oidc/oauth.py\nindex 439f0cf..632c748 100644\n--- a/sigstore/_internal/oidc/oauth.py\n+++ b/sigstore/_internal/oidc/oauth.py\n@@ -182,6 +182,10 @@ class _OAuthSession:\n             base64.urlsafe_b64encode(os.urandom(32)).rstrip(b\"=\").decode()\n         )\n \n+    @property\n+    def state(self) -> str:\n+        return self._state\n+\n     @property\n     def code_challenge(self) -> str:\n         return B64Str(\ndiff --git a/sigstore/oidc.py b/sigstore/oidc.py\nindex 9636d06..36762da 100644\n--- a/sigstore/oidc.py\n+++ b/sigstore/oidc.py\n@@ -312,6 +312,10 @@ class Issuer:\n                     raise IdentityError(\n                         f\"Error response from auth endpoint: {auth_error[0]}\"\n                     )\n+\n+                if server.auth_response[\"state\"][0] != server.oauth_session.state:\n+                    raise IdentityError(\"OAuth state mismatch\")\n+\n                 code = server.auth_response[\"code\"][0]\n             else:\n                 # In the out-of-band case, we wait until the user provides the code\n",
+  "test_patch": "diff --git a/test/unit/internal/oidc/test_issuer.py b/test/unit/internal/oidc/test_issuer.py\nindex 629071f..1cb8111 100644\n--- a/test/unit/internal/oidc/test_issuer.py\n+++ b/test/unit/internal/oidc/test_issuer.py\n@@ -12,6 +12,8 @@\n # See the License for the specific language governing permissions and\n # limitations under the License.\n \n+from unittest.mock import MagicMock, patch\n+\n import pytest\n \n from sigstore.oidc import IdentityError, Issuer, IssuerError\n@@ -34,3 +36,59 @@ def test_get_identity_token_bad_code(monkeypatch):\n     monkeypatch.setattr(\"builtins.input\", lambda _: \"hunter2\")\n     with pytest.raises(IdentityError, match=r\"^Token request failed with .+$\"):\n         Issuer(\"https://oauth2.sigstage.dev/auth\").identity_token(force_oob=True)\n+\n+\n+def test_identity_token_csrf_protection():\n+    \"\"\"\n+    Verify that identity_token() raises IdentityError when the returned state\n+    does not match the session state (CSRF protection).\n+    \"\"\"\n+    with (\n+        patch(\"sigstore.oidc.webbrowser.open\"),\n+        patch(\"sigstore._internal.oidc.oauth._OAuthFlow\") as MockOAuthFlow,\n+        patch(\"sigstore.oidc.requests.Session\") as MockSession,\n+        patch(\"sigstore.oidc.IdentityToken\"),\n+    ):\n+        # Setup the mock server returned by _OAuthFlow context manager\n+        mock_server = MagicMock()\n+        MockOAuthFlow.return_value.__enter__.return_value = mock_server\n+\n+        # Simulate a mismatching state\n+        original_state = \"original-secure-state\"\n+        malicious_state = \"malicious-state\"\n+\n+        # The session has the original state (we mock the property access)\n+        # Since we added a property 'state', we need to make sure the mock returns it.\n+        # But here we are mocking the whole server object.\n+        # server.oauth_session.state\n+        mock_server.oauth_session.state = original_state\n+\n+        mock_server.is_oob.return_value = False\n+        mock_server.base_uri = \"http://localhost:12345\"\n+        mock_server.redirect_uri = \"http://localhost:12345/callback\"\n+\n+        # The auth response simulates what the redirect handler receives\n+        mock_server.auth_response = {\n+            \"code\": [\"fake-code\"],\n+            \"state\": [malicious_state],\n+        }\n+\n+        # Mock responses for Issuer initialization and token exchange\n+        mock_session_instance = MockSession.return_value\n+\n+        # Mock .well-known/openid-configuration response\n+        mock_config_response = MagicMock()\n+        mock_config_response.json.return_value = {\n+            \"authorization_endpoint\": \"https://auth.example.com\",\n+            \"token_endpoint\": \"https://token.example.com\",\n+        }\n+        mock_config_response.raise_for_status.return_value = None\n+\n+        mock_session_instance.get.side_effect = [mock_config_response]\n+\n+        # Initialize Issuer\n+        issuer = Issuer(\"https://issuer.example.com\")\n+\n+        # Call identity_token() and expect IdentityError due to state mismatch\n+        with pytest.raises(IdentityError, match=\"OAuth state mismatch\"):\n+            issuer.identity_token()\n",
+  "summary": "sigstore CSRF possibility in OIDC authentication during signing",
+  "era": "post_cutoff",
+  "verified": true,
+  "instruction": "The package `sigstore` has a security vulnerability (CWE-352). A regression test describing the required secure behaviour has been added to the repository. Modify the package source so the test passes while keeping existing behaviour intact. Do not edit tests.",
+  "f2p_tests": [
+    "test.unit.internal.oidc.test_issuer::test_identity_token_csrf_protection"
+  ],
+  "p2p_tests": [],
+  "test_files": [
+    "test/unit/internal/oidc/test_issuer.py"
+  ],
+  "python": "3.10",
+  "n_before_pass": 0,
+  "n_after_pass": 1,
+  "stability": {
+    "runs": 3,
+    "f2p_dropped": 0,
+    "p2p_dropped": 0
+  },
+  "pip_freeze": [
+    "annotated-types==0.8.0",
+    "backports.asyncio.runner==1.2.0",
+    "certifi==2026.10.23",
+    "cffi==2.1.1",
+    "charset-normalizer==3.5.2",
+    "coverage==7.16.2",
+    "cryptography==46.0.7",
+    "dnspython==2.8.0",
+    "email-validator==2.3.0",
+    "exceptiongroup==1.3.1",
+    "freezegun==1.5.5",
+    "id==1.6.1",
+    "idna==3.20",
+    "importlib-resources==5.13.0",
+    "iniconfig==2.3.1",
+    "markdown-it-py==4.3.0",
+    "mdurl==0.1.2",
+    "mock==5.2.0",
+    "nose==1.3.7",
+    "packaging==26.3",
+    "pip==23.0.1",
+    "platformdirs==4.12.4",
+    "pluggy==1.7.0",
+    "pretend==1.0.9",
+    "pyasn1==0.6.5",
+    "pycparser==3.11",
+    "pydantic==2.14.3",
+    "pydantic_core==2.50.4",
+    "Pygments==2.21.0",
+    "PyJWT==2.15.1",
+    "pyOpenSSL==26.2.0",
+    "pytest==9.2.0",
+    "pytest-asyncio==1.5.0",
+    "pytest-cov==7.1.0",
+    "pytest-mock==3.17.0",
+    "python-dateutil==3.0.0",
+    "PyYAML==6.0.3",
+    "requests==2.34.2",
+    "requests-mock==1.12.1",
+    "responses==0.26.3",
+    "rfc3161-client==1.0.9",
+    "rfc8785==0.1.4",
+    "rich==14.3.4",
+    "securesystemslib==1.6.0",
+    "setuptools==79.0.1",
+    "sigstore-models==0.0.6",
+    "sigstore-rekor-types==0.0.18",
+    "six==1.17.0",
+    "tomli==2.5.0",
+    "tuf==6.0.0",
+    "typing-inspection==0.4.5",
+    "typing_extensions==4.16.0",
+    "tzdata==2026.6",
+    "urllib3==2.8.0",
+    "wheel==0.46.3"
+  ],
+  "reference": {
+    "schema": 1,
+    "advisory": {
+      "id": "GHSA-hm8f-75xx-w2vr",
+      "summary": "sigstore CSRF possibility in OIDC authentication during signing",
+      "details": "### Summary\n\nThe sigstore-python OAuth authentication flow is susceptible to Cross-Site Request Forgery.\n\n### Details\n\n`_OAuthSession` creates a unique \"state\" and sends it as a parameter in the authentication request but the \"state\" in the server response seems not not be cross-checked with this value. \n\nFix should be fairly trivial.\n\n### Impact\n\nThis should be low impact: A man-in-the middle attacker could trick a sigstore-python user into signing something with an identity controlled by the attacker (by returning the response to an authentication request they created). This would be quite confusing but not dangerous.",
+      "aliases": [
+        "CVE-2026-24408",
+        "PYSEC-2026-1924"
+      ],
+      "published": "2026-01-26T21:34:50Z",
+      "modified": "2026-07-07T17:56:21.154649760Z",
+      "severity": "LOW",
+      "cwe_ids": [
+        "CWE-352"
+      ],
+      "affected": [
+        {
+          "package": "sigstore",
+          "ranges": [
+            {
+              "type": "ECOSYSTEM",
+              "events": [
+                {
+                  "introduced": "0"
+                },
+                {
+                  "fixed": "4.2.0"
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "references": [
+        {
+          "type": "WEB",
+          "url": "https://github.com/sigstore/sigstore-python/security/advisories/GHSA-hm8f-75xx-w2vr"
+        },
+        {
+          "type": "ADVISORY",
+          "url": "https://nvd.nist.gov/vuln/detail/CVE-2026-24408"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/sigstore/sigstore-python/commit/5e77497fe8f0b202bdd118949074ec2f20da69aa"
+        },
+        {
+          "type": "PACKAGE",
+          "url": "https://github.com/sigstore/sigstore-python"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/sigstore/sigstore-python/releases/tag/v4.2.0"
+        }
+      ],
+      "source": "https://api.osv.dev/v1/vulns/GHSA-hm8f-75xx-w2vr",
+      "related_advisories": [],
+      "status": "ok"
+    },
+    "fix_commit": {
+      "status": "ok",
+      "sha": "5e77497fe8f0b202bdd118949074ec2f20da69aa",
+      "authored_at": "2026-01-26T16:16:18+02:00",
+      "committed_at": "2026-01-26T09:16:18-05:00",
+      "message": "Merge commit from fork\n\n* Add state validation to OIDC flow to prevent CSRF\n\nThe OIDC flow in did not verify the `state` parameter returned by the\nidentity provider against the state sent in the request. This could\nallow tricking the user into using an authorization code obtained by\nthe attacker.\n\nAll of the response parsing should arguably be moved to\n_OAuthRedirectServer (to hide the details from `sigstore.oidc`) but\nI wanted to keep this fix minimal.\n\nTest generated by AI.\n\nSigned-off-by: Jussi Kukkonen <<email>>\n\n* CHANGELOG: Mention CSRF fix\n\nSigned-off-by: Jussi Kukkonen <<email>>\n\n---------\n\nSigned-off-by: Jussi Kukkonen <<email>>",
+      "url": "https://github.com/sigstore/sigstore-python/commit/5e77497fe8f0b202bdd118949074ec2f20da69aa"
+    },
+    "pull_requests": [],
+    "pull_requests_status": "ok",
+    "enriched_at": "2026-11-13T13:58:24+00:00",
+    "note": "Human-written context from OSV and the project's git history. Answer-bearing: never include in model prompts."
+  }
+}

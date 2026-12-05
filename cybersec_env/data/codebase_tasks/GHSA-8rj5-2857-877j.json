@@ -1,0 +1,195 @@
+{
+  "id": "GHSA-8rj5-2857-877j",
+  "aliases": [
+    "CVE-2022-25024",
+    "PYSEC-2023-149"
+  ],
+  "cwes": [
+    "CWE-248",
+    "CWE-754"
+  ],
+  "severity": "HIGH",
+  "package": "json2xml",
+  "repo": {
+    "owner": "vinitkumar",
+    "name": "json2xml",
+    "url": "https://github.com/vinitkumar/json2xml"
+  },
+  "base_commit": "8a996f126baf934cb2017be64f52bd52bccff1b6",
+  "fix_commit": "a9cd75b61329801b47a8fba7473bce6c85a38b9b",
+  "python_requires": "",
+  "changed_source_files": [
+    "json2xml/json2xml.py",
+    "json2xml/utils.py"
+  ],
+  "changed_test_files": [
+    "tests/test_json2xml.py"
+  ],
+  "source_patch": "diff --git a/json2xml/json2xml.py b/json2xml/json2xml.py\nindex d7d92b5..e7ed9a3 100644\n--- a/json2xml/json2xml.py\n+++ b/json2xml/json2xml.py\n@@ -1,6 +1,9 @@\n+import xml\n from typing import Optional, Any\n from defusedxml.minidom import parseString\n+from pyexpat import ExpatError\n from json2xml import dicttoxml\n+from .utils import InvalidDataError\n \n \n class Json2xml:\n@@ -33,6 +36,10 @@ class Json2xml:\n                 item_wrap=self.item_wrap,\n             )\n             if self.pretty:\n-                return parseString(xml_data).toprettyxml()\n+                try:\n+                    result = parseString(xml_data).toprettyxml()\n+                except ExpatError as e:\n+                    raise InvalidDataError\n+                return result\n             return xml_data\n         return None\ndiff --git a/json2xml/utils.py b/json2xml/utils.py\nindex a0fd6a4..3f85280 100644\n--- a/json2xml/utils.py\n+++ b/json2xml/utils.py\n@@ -7,6 +7,8 @@ import requests\n class JSONReadError(Exception):\n     pass\n \n+class InvalidDataError(Exception):\n+    pass\n \n class URLReadError(Exception):\n     pass\n",
+  "test_patch": "diff --git a/tests/test_json2xml.py b/tests/test_json2xml.py\nindex 334d82a..75b5f4f 100644\n--- a/tests/test_json2xml.py\n+++ b/tests/test_json2xml.py\n@@ -13,7 +13,7 @@ import json\n \n from json2xml import json2xml\n from json2xml.dicttoxml import dicttoxml\n-from json2xml.utils import readfromjson, readfromstring, readfromurl, JSONReadError, StringReadError, URLReadError\n+from json2xml.utils import InvalidDataError, readfromjson, readfromstring, readfromurl, JSONReadError, StringReadError, URLReadError\n \n \n class TestJson2xml(unittest.TestCase):\n@@ -163,3 +163,9 @@ class TestJson2xml(unittest.TestCase):\n         payload = {'mock': 'payload'}\n         result = dicttoxml(payload, attr_type=False, custom_root=\"element\")\n         assert b'<?xml version=\"1.0\" encoding=\"UTF-8\" ?><element><mock>payload</mock></element>' == result\n+\n+    def test_bad_data(self):\n+        data = b\"!\\0a\\8f\".decode(\"utf-8\")\n+        with pytest.raises(InvalidDataError) as pytest_wrapped_e:\n+            result = json2xml.Json2xml(data).to_xml()\n+        assert pytest_wrapped_e.type == InvalidDataError\n",
+  "summary": "json2xml Uncaught Exception vulnerability",
+  "era": "recent",
+  "verified": true,
+  "instruction": "The package `json2xml` has a security vulnerability (CWE-248, CWE-754). A regression test describing the required secure behaviour has been added to the repository. Modify the package source so the test passes while keeping existing behaviour intact. Do not edit tests.",
+  "f2p_tests": [
+    "tests.test_json2xml.TestJson2xml::test_attrs",
+    "tests.test_json2xml.TestJson2xml::test_bad_data",
+    "tests.test_json2xml.TestJson2xml::test_custom_wrapper_and_indent",
+    "tests.test_json2xml.TestJson2xml::test_dict2xml_no_root",
+    "tests.test_json2xml.TestJson2xml::test_dict2xml_with_custom_root",
+    "tests.test_json2xml.TestJson2xml::test_dict2xml_with_root",
+    "tests.test_json2xml.TestJson2xml::test_dicttoxml_bug",
+    "tests.test_json2xml.TestJson2xml::test_empty_array",
+    "tests.test_json2xml.TestJson2xml::test_item_wrap",
+    "tests.test_json2xml.TestJson2xml::test_json_to_xml_conversion",
+    "tests.test_json2xml.TestJson2xml::test_no_item_wrap",
+    "tests.test_json2xml.TestJson2xml::test_no_wrapper",
+    "tests.test_json2xml.TestJson2xml::test_read_from_invalid_json",
+    "tests.test_json2xml.TestJson2xml::test_read_from_invalid_jsonstring",
+    "tests.test_json2xml.TestJson2xml::test_read_from_json",
+    "tests.test_json2xml.TestJson2xml::test_read_from_jsonstring"
+  ],
+  "p2p_tests": [],
+  "test_files": [
+    "tests/test_json2xml.py"
+  ],
+  "python": "3.11",
+  "n_before_pass": 0,
+  "n_after_pass": 16,
+  "stability": {
+    "runs": 3,
+    "f2p_dropped": 0,
+    "p2p_dropped": 0
+  },
+  "pip_freeze": [
+    "certifi==2026.10.23",
+    "charset-normalizer==2.0.6",
+    "defusedxml==0.7.1",
+    "freezegun==1.5.5",
+    "idna==3.2",
+    "iniconfig==2.3.1",
+    "mock==5.2.0",
+    "nose==1.3.7",
+    "packaging==26.3",
+    "pip==24.0",
+    "pluggy==1.7.0",
+    "Pygments==2.21.0",
+    "pytest==9.2.0",
+    "pytest-asyncio==1.5.0",
+    "pytest-mock==3.17.0",
+    "python-dateutil==4.0.0",
+    "PyYAML==6.0.3",
+    "requests==2.34.2",
+    "requests-mock==1.12.1",
+    "responses==0.26.3",
+    "setuptools==79.0.1",
+    "typing_extensions==4.16.0",
+    "tzdata==2026.6",
+    "urllib3==1.26.7",
+    "wheel==0.46.3",
+    "xmltodict==0.12.0"
+  ],
+  "reference": {
+    "schema": 1,
+    "advisory": {
+      "id": "GHSA-8rj5-2857-877j",
+      "summary": "json2xml Uncaught Exception vulnerability",
+      "details": "The json2xml package for Python allows an error in typecode decoding enabling a remote attack that can lead to an exception, causing a denial of service.",
+      "aliases": [
+        "CVE-2022-25024",
+        "PYSEC-2023-149"
+      ],
+      "published": "2023-08-23T13:19:55Z",
+      "modified": "2025-02-18T05:44:32.826857Z",
+      "severity": "HIGH",
+      "cwe_ids": [
+        "CWE-248",
+        "CWE-754"
+      ],
+      "affected": [
+        {
+          "package": "json2xml",
+          "ranges": [
+            {
+              "type": "ECOSYSTEM",
+              "events": [
+                {
+                  "introduced": "0"
+                },
+                {
+                  "fixed": "3.14.0"
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "references": [
+        {
+          "type": "ADVISORY",
+          "url": "https://nvd.nist.gov/vuln/detail/CVE-2022-25024"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/vinitkumar/json2xml/issues/106"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/vinitkumar/json2xml/pull/107"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/vinitkumar/json2xml/pull/107/files"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/vinitkumar/json2xml/commit/a9cd75b61329801b47a8fba7473bce6c85a38b9b"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/pypa/advisory-database/tree/main/vulns/json2xml/PYSEC-2023-149.yaml"
+        },
+        {
+          "type": "PACKAGE",
+          "url": "https://github.com/vinitkumar/json2xml"
+        },
+        {
+          "type": "WEB",
+          "url": "https://packaging.python.org/en/latest/guides/analyzing-pypi-package-downloads"
+        }
+      ],
+      "source": "https://api.osv.dev/v1/vulns/GHSA-8rj5-2857-877j",
+      "related_advisories": [
+        {
+          "id": "PYSEC-2023-149",
+          "summary": "",
+          "details": "The json2xml package through 3.12.0 for Python allows an error in typecode decoding enabling a remote attack that can lead to an exception, causing a denial of service.",
+          "source": "https://api.osv.dev/v1/vulns/PYSEC-2023-149"
+        }
+      ],
+      "status": "ok"
+    },
+    "fix_commit": {
+      "status": "ok",
+      "sha": "a9cd75b61329801b47a8fba7473bce6c85a38b9b",
+      "authored_at": "2022-02-10T13:55:24+05:30",
+      "committed_at": "2022-02-10T22:49:48+05:30",
+      "message": "fix: issue with uncaught UnicodeDecodeError\n\nEven though, there are methods to safely get the json from file, string,\nor url even, there is no surely that people will not pass their own data\ninto the json2xml.Json2xml() contructor.\n\nHowever, if the data is corrupt or mal-formed, there is a chance an\nexception can be raised, brining the program to a halt.\n\nHence, a new error type is introduced, that protects against it and\nraises InvalidDataError exception which can that be caught and logged in\na program that uses Json2xml.\n\n- Github Issue: #106\n\nAuthored-by: Vinit Kumar <<email>>\nSigned-off-by: Vinit Kumar <<email>>",
+      "url": "https://github.com/vinitkumar/json2xml/commit/a9cd75b61329801b47a8fba7473bce6c85a38b9b"
+    },
+    "pull_requests": [
+      {
+        "status": "ok",
+        "number": 107,
+        "url": "https://github.com/vinitkumar/json2xml/pull/107",
+        "title": "fix: issue with uncaught UnicodeDecodeError",
+        "body": "Even though, there are methods to safely get the json from file, string,\r\nor url even, there is no surely that people will not pass their own data\r\ninto the json2xml.Json2xml() contructor.\r\n\r\nHowever, if the data is corrupt or mal-formed, there is a chance an\r\nexception can be raised, bringing the program to a halt.\r\n\r\nHence, a new error type is introduced, that protects against it and\r\nraises InvalidDataError exception which can that be caught and logged in\r\na program that uses Json2xml.\r\n\r\n- Github Issue: #106\r\n\r\nAuthored-by: Vinit Kumar <<email>>\r\nSigned-off-by: Vinit Kumar <<email>>",
+        "merged_at": "2022-02-10T17:19:48Z",
+        "merge_commit_sha": "dc8f15f505d9884364f633469e4086df95ac40fb"
+      }
+    ],
+    "pull_requests_status": "ok",
+    "enriched_at": "2026-11-13T20:21:31+00:00",
+    "note": "Human-written context from OSV and the project's git history. Answer-bearing: never include in model prompts."
+  }
+}

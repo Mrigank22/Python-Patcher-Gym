@@ -1,0 +1,221 @@
+{
+  "id": "GHSA-jm78-9fvv-mhgr",
+  "aliases": [
+    "CVE-2026-76221",
+    "PYSEC-2026-3783"
+  ],
+  "cwes": [
+    "CWE-74",
+    "CWE-88"
+  ],
+  "severity": "HIGH",
+  "package": "gitpython",
+  "repo": {
+    "owner": "gitpython-developers",
+    "name": "GitPython",
+    "url": "https://github.com/gitpython-developers/GitPython"
+  },
+  "base_commit": "f4277fa65158681bd3948d5f47805578db905fab",
+  "fix_commit": "a495ccd3b547ccd60b2187215823b72a9c0188bf",
+  "python_requires": ">=3.7",
+  "changed_source_files": [
+    "git/config.py"
+  ],
+  "changed_test_files": [
+    "test/test_config.py"
+  ],
+  "source_patch": "diff --git a/git/config.py b/git/config.py\nindex 8b26be7..c300de4 100644\n--- a/git/config.py\n+++ b/git/config.py\n@@ -75,6 +75,9 @@ See: https://git-scm.com/docs/git-config#_conditional_includes\n UNSAFE_CONFIG_CHARS_RE = re.compile(r\"[\\r\\n\\x00]\")\n \"\"\"Characters that cannot be safely written in config names or values.\"\"\"\n \n+VALID_CONFIG_OPTION_NAME_RE = re.compile(r\"^[A-Za-z0-9_.-]+$\")\n+\"\"\"Pattern for option names that can be written without changing config syntax.\"\"\"\n+\n \n class MetaParserBuilder(abc.ABCMeta):  # noqa: B024\n     \"\"\"Utility class wrapping base-class methods into decorators that assure read-only\n@@ -900,6 +903,8 @@ class GitConfigParser(cp.RawConfigParser, metaclass=MetaParserBuilder):\n     def _assure_config_name_safe(self, name: \"cp._SectionName\", label: str) -> None:\n         if isinstance(name, str) and UNSAFE_CONFIG_CHARS_RE.search(name):\n             raise ValueError(\"Git config %s names must not contain CR, LF, or NUL\" % label)\n+        if label == \"option\" and isinstance(name, str) and not VALID_CONFIG_OPTION_NAME_RE.fullmatch(name):\n+            raise ValueError(\"Git config option names may contain only letters, digits, '-', '_', or '.'\")\n         if label == \"section\" and isinstance(name, str):\n             in_quotes = False\n             escaped = False\n",
+  "test_patch": "diff --git a/test/test_config.py b/test/test_config.py\nindex f531629..fd0d347 100644\n--- a/test/test_config.py\n+++ b/test/test_config.py\n@@ -194,6 +194,43 @@ class TestBase(TestCase):\n             self.assertEqual(git_config.get_value(\"user\", \"name\"), \"safe\")\n             self.assertFalse(git_config.has_section(\"core\"))\n \n+    @with_rw_directory\n+    def test_writer_rejects_invalid_option_names(self, rw_dir):\n+        config_path = osp.join(rw_dir, \"config\")\n+        bad_options = (\n+            \"name=value\",\n+            \"name#comment\",\n+            \"name;comment\",\n+            \"name with space\",\n+            \"name\\twith-tab\",\n+            \"name[section\",\n+            \"name]section\",\n+            \"name:colon\",\n+            'name\"quote',\n+            \"name\\\\escape\",\n+        )\n+\n+        with GitConfigParser(config_path, read_only=False) as git_config:\n+            git_config.add_section(\"user\")\n+            for bad_option in bad_options:\n+                with pytest.raises(ValueError, match=\"option name\"):\n+                    git_config.set(\"user\", bad_option, \"unsafe\")\n+                with pytest.raises(ValueError, match=\"option name\"):\n+                    git_config.set_value(\"user\", bad_option, \"unsafe\")\n+                with pytest.raises(ValueError, match=\"option name\"):\n+                    git_config.add_value(\"user\", bad_option, \"unsafe\")\n+\n+            git_config.set_value(\"user\", \"safe-option1\", \"safe\")\n+            git_config.set_value(\"user\", \"safe_option2\", \"safe\")\n+            git_config.set_value(\"user\", \"3safe_option\", \"safe\")\n+            git_config.set_value(\"user\", \"safe.option3\", \"safe\")\n+\n+        with GitConfigParser(config_path, read_only=True) as git_config:\n+            self.assertEqual(git_config.get_value(\"user\", \"safe-option1\"), \"safe\")\n+            self.assertEqual(git_config.get_value(\"user\", \"safe_option2\"), \"safe\")\n+            self.assertEqual(git_config.get_value(\"user\", \"3safe_option\"), \"safe\")\n+            self.assertEqual(git_config.get_value(\"user\", \"safe.option3\"), \"safe\")\n+\n     @with_rw_directory\n     def test_writer_rejects_unquoted_section_terminators(self, rw_dir):\n         config_path = osp.join(rw_dir, \"config\")\n",
+  "summary": "GitPython: git-config OPTION-name injection via =/#/whitespace bypasses name validator, enabling forged core.sshCommand/hooksPath (RCE)",
+  "era": "post_cutoff",
+  "verified": true,
+  "instruction": "The package `gitpython` has a security vulnerability (CWE-74, CWE-88). A regression test describing the required secure behaviour has been added to the repository. Modify the package source so the test passes while keeping existing behaviour intact. Do not edit tests.",
+  "f2p_tests": [
+    "test.test_config.TestBase::test_writer_rejects_invalid_option_names"
+  ],
+  "p2p_tests": [
+    "test.test_config.TestBase::test_add_to_multiple",
+    "test.test_config.TestBase::test_base",
+    "test.test_config.TestBase::test_complex_aliases",
+    "test.test_config.TestBase::test_conditional_includes_do_not_treat_backslashes_as_separators",
+    "test.test_config.TestBase::test_conditional_includes_from_branch_name",
+    "test.test_config.TestBase::test_conditional_includes_from_branch_name_error",
+    "test.test_config.TestBase::test_conditional_includes_from_git_dir",
+    "test.test_config.TestBase::test_conditional_includes_remote_url",
+    "test.test_config.TestBase::test_config_include",
+    "test.test_config.TestBase::test_config_relative_path_include",
+    "test.test_config.TestBase::test_config_value_with_trailing_new_line",
+    "test.test_config.TestBase::test_config_with_empty_quotes",
+    "test.test_config.TestBase::test_config_with_extra_whitespace",
+    "test.test_config.TestBase::test_config_with_quotes",
+    "test.test_config.TestBase::test_config_with_quotes_containing_escapes",
+    "test.test_config.TestBase::test_config_with_quotes_with_literal_whitespace",
+    "test.test_config.TestBase::test_config_with_quotes_with_whitespace_outside_value",
+    "test.test_config.TestBase::test_empty_config_value",
+    "test.test_config.TestBase::test_get_values_works_without_requiring_any_other_calls_first",
+    "test.test_config.TestBase::test_lock_reentry",
+    "test.test_config.TestBase::test_multi_line_config",
+    "test.test_config.TestBase::test_multiple_include_paths_with_same_key",
+    "test.test_config.TestBase::test_multiple_to_single",
+    "test.test_config.TestBase::test_multiple_values",
+    "test.test_config.TestBase::test_multiple_values_rename",
+    "test.test_config.TestBase::test_read_write",
+    "test.test_config.TestBase::test_rename",
+    "test.test_config.TestBase::test_set_and_add_value_reject_unsafe_value_characters",
+    "test.test_config.TestBase::test_set_value_rejects_config_injection",
+    "test.test_config.TestBase::test_set_value_rejects_unsafe_section_and_option_names",
+    "test.test_config.TestBase::test_setlast",
+    "test.test_config.TestBase::test_single_to_multiple",
+    "test.test_config.TestBase::test_writer_rejects_unquoted_section_terminators"
+  ],
+  "test_files": [
+    "test/test_config.py"
+  ],
+  "python": "3.11",
+  "n_before_pass": 33,
+  "n_after_pass": 34,
+  "stability": {
+    "runs": 3,
+    "f2p_dropped": 0,
+    "p2p_dropped": 0
+  },
+  "pip_freeze": [
+    "basedpyright==1.39.9",
+    "certifi==2026.10.23",
+    "cfgv==3.5.0",
+    "charset-normalizer==3.5.2",
+    "coverage==7.17.3",
+    "ddt==1.7.2",
+    "distlib==0.4.4",
+    "filelock==4.2.10",
+    "freezegun==1.5.5",
+    "gitdb==4.0.12",
+    "identify==2.6.20",
+    "idna==3.20",
+    "iniconfig==2.3.1",
+    "mock==5.2.0",
+    "mypy==1.18.2",
+    "mypy_extensions==1.2.0",
+    "nodeenv==1.12.0",
+    "nodejs-wheel-binaries==24.19.0",
+    "nose==1.3.7",
+    "packaging==26.3",
+    "pathspec==1.1.1",
+    "pip==24.0",
+    "platformdirs==4.14.5",
+    "pluggy==1.7.0",
+    "pre_commit==4.7.0",
+    "Pygments==2.21.0",
+    "pytest==9.2.0",
+    "pytest-asyncio==1.5.0",
+    "pytest-cov==7.1.0",
+    "pytest-instafail==0.5.0",
+    "pytest-mock==3.17.0",
+    "pytest-sugar==1.1.1",
+    "python-dateutil==4.0.0",
+    "python-discovery==1.9.5",
+    "PyYAML==6.0.3",
+    "requests==2.34.2",
+    "requests-mock==1.12.1",
+    "responses==0.26.3",
+    "setuptools==79.0.1",
+    "smmap==5.0.3",
+    "termcolor==3.3.0",
+    "typing_extensions==4.16.0",
+    "tzdata==2026.6",
+    "urllib3==2.8.0",
+    "virtualenv==21.15.6",
+    "wheel==0.46.3"
+  ],
+  "reference": {
+    "schema": 1,
+    "advisory": {
+      "id": "GHSA-jm78-9fvv-mhgr",
+      "summary": "GitPython: git-config OPTION-name injection via =/#/whitespace bypasses name validator, enabling forged core.sshCommand/hooksPath (RCE)",
+      "details": "## Summary\nGitPython's config-name validator only neutralizes CR/LF/NUL for the `\"option\"` label; it does not reject `=`, `#`, `;`, `[`, `]`, or whitespace in an **option name**. `write_section` writes the option name verbatim into the config file, so an option name such as `sshCommand = touch <cmd> #` is written as `\\tsshCommand = touch <cmd> # = <value>`, which git parses as `core.sshCommand = touch <cmd>` (the trailing `#` comments out the intended value). This forges arbitrary config directives (`core.sshCommand`, `core.hooksPath`, `alias.*`) → RCE on the next git operation. This is a distinct field (option name, not section name) and distinct character class (`=`/`#`/space, not newline/bracket) from GHSA-3rp5-jjmw-4wv2 (section-name bracket injection) and GHSA-mv93-w799-cj2w / GHSA-v87r-6q3f-2j67 (newline injection).\n\n## Root Cause\n`_assure_config_name_safe(name, label)` (`git/config.py:897`) applies the bracket/quote state machine ONLY when `label == \"section\"`; for the `\"option\"` label it falls through with just the `UNSAFE_CONFIG_CHARS_RE = [\\r\\n\\x00]` regex. `write_section` then writes the option name verbatim into `\"\\t%s = %s\\n\"` (config.py:702).\n\n## Impact\nArbitrary git-config directive injection → remote code execution via `core.sshCommand` (fires on any ssh git operation, no staged file needed) or `core.hooksPath` (with a staged hook). Requires the embedding application to forward a caller-influenced OPTION NAME into the config writer (name-control model, the same name-control model accepted by the related published advisories GHSA-3rp5-jjmw-4wv2 and GHSA-mv93-w799-cj2w). Default configuration.\n\n## Proof of Concept\n```python\nwith repo.config_writer() as cw:\n    cw.set_value(\"core\", \"sshCommand = touch /tmp/RCE #\", \"x\")\n# git config --get core.sshCommand  ->  touch /tmp/RCE\n```\n\n## Attack Chain\n1. Entry: app calls config writer with attacker-controlled OPTION name: `set_value(\"core\", \"sshCommand = touch /tmp/RCE #\", \"x\")`.\n2. Check: `_assure_config_name_safe(option, \"option\")` @ config.py. Guard: regex matches only `[\\r\\n\\x00]`; bracket/quote state machine is gated on `label==\"section\"`. Bypass proof: `=`,`#`,space pass → no `ValueError`.\n3. Sink: `write_section` writes `\"\\tsshCommand = touch /tmp/RCE # = x\\n\"` (config.py:702).\n4. Impact: git parses `core.sshCommand=touch /tmp/RCE` → arbitrary code execution on next git op.\n\n## Bypass Evidence\nIndependently reproduced (gate harness): `set_value('core','sshCommand = touch <RCE> #','x')` → no `ValueError`; file line `sshCommand = touch <RCE> # = x`; `git config --get core.sshCommand` → `touch <RCE>` (rc=0). Also verified `core.hooksPath` via both `GitConfigParser` and `repo.config_writer()`. Fix-commit read: bracket/quote checks are inside `if label == \"section\"`; the `\"option\"` label is not covered.\n\n## Affected Versions\n`GitPython <= 3.1.57` (validator present verbatim on the latest release tag).\n\n## Suggested Fix\nApply the section-name safety checks (reject `=`, `#`, `;`, `[`, `]`, whitespace) to the `\"option\"` label as well, or validate the fully-rendered config line after substitution.\n\n---\nReported by **zx (Jace)** — GitHub: @manus-use",
+      "aliases": [
+        "CVE-2026-76221",
+        "PYSEC-2026-3783"
+      ],
+      "published": "2026-08-07T15:46:35Z",
+      "modified": "2026-09-10T03:51:14.296736368Z",
+      "severity": "HIGH",
+      "cwe_ids": [
+        "CWE-74",
+        "CWE-88"
+      ],
+      "affected": [
+        {
+          "package": "gitpython",
+          "ranges": [
+            {
+              "type": "ECOSYSTEM",
+              "events": [
+                {
+                  "introduced": "0"
+                },
+                {
+                  "fixed": "3.1.58"
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "references": [
+        {
+          "type": "WEB",
+          "url": "https://github.com/gitpython-developers/GitPython/security/advisories/GHSA-jm78-9fvv-mhgr"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/gitpython-developers/GitPython/pull/2204"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/gitpython-developers/GitPython/commit/a495ccd3b547ccd60b2187215823b72a9c0188bf"
+        },
+        {
+          "type": "PACKAGE",
+          "url": "https://github.com/gitpython-developers/GitPython"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/gitpython-developers/GitPython/releases/tag/3.1.58"
+        }
+      ],
+      "source": "https://api.osv.dev/v1/vulns/GHSA-jm78-9fvv-mhgr",
+      "related_advisories": [
+        {
+          "id": "PYSEC-2026-3783",
+          "summary": "",
+          "details": "GitPython before 3.1.58 contains a config-name injection vulnerability in the option-name validator that allows attackers to forge arbitrary git-config directives by injecting equals signs, hash symbols, and whitespace into option names. Attackers can inject malicious option names like 'sshCommand = touch /tmp/RCE #' to execute arbitrary commands via core.sshCommand or core.hooksPath on the next git operation.",
+          "source": "https://api.osv.dev/v1/vulns/PYSEC-2026-3783"
+        }
+      ],
+      "status": "ok"
+    },
+    "fix_commit": {
+      "status": "ok",
+      "sha": "a495ccd3b547ccd60b2187215823b72a9c0188bf",
+      "authored_at": "2026-08-02T08:57:12Z",
+      "committed_at": "2026-08-04T15:16:24+02:00",
+      "message": "Reject syntax-bearing git config option names\n\n<!-- agent -->\nGHSA-jm78-9fvv-mhgr reports that config option names containing Git\nsyntax can be serialized as unintended directives. A regression test showed\nthat set, set_value, and add_value accepted delimiter, comment, bracket, and\nwhitespace characters in option names.\n\nRestrict written option names to GitPython's established safe character set of\nletters, digits, hyphens, underscores, and dots. This blocks characters that\ncan change config syntax while preserving option names historically supported\nby the writer and SectionConstraint.\n\nA broader audit confirmed that every public option-creating config API and\nSectionConstraint delegate reaches this validator; no separate config writer\nsink was found. The behavior was checked against Git cf5497b14, and the full\nconfig test module plus dotted-option regression pass.\n\nAssisted-by: GPT 5.6\nCo-authored-by: GPT 5.6 <<email>>",
+      "url": "https://github.com/gitpython-developers/GitPython/commit/a495ccd3b547ccd60b2187215823b72a9c0188bf"
+    },
+    "pull_requests": [
+      {
+        "status": "ok",
+        "number": 2204,
+        "url": "https://github.com/gitpython-developers/GitPython/pull/2204",
+        "title": "Harden config and Git option validation",
+        "body": "## Tasks\n\nThis section is for Byron only. Models continuing this PR must not add, remove, check, uncheck, rename, or reorder checkboxes here.\n\n- [x] refackiew\n\n----\n\nEverything below this line was generated by Codex GPT-5.\n\nCreated by Codex on behalf of Byron. Byron will review before this is ready to merge.\n\n## Security advisories\n\n- https://github.com/gitpython-developers/GitPython/security/advisories/GHSA-jm78-9fvv-mhgr — **High**. GitPython (pip), affected range `<= 3.1.57`. Rejects syntax-bearing config option names before serialization. Patched versions and CVE are not yet assigned.\n- https://github.com/gitpython-developers/GitPython/security/advisories/GHSA-wvpp-8hx9-p66j — **High**. GitPython (pip), affected range `<= 3.1.57`. Ensures unsafe-option validation sees joined short-option tokens. Patched versions and CVE are not yet assigned.\n- https://github.com/gitpython-developers/GitPython/security/advisories/GHSA-4gmw-gg2m-w46p — **High**. GitPython (pip), affected range `<= 3.1.57`. Guards `read-tree` output redirection across `IndexFile` entry points. Patched versions and CVE are not yet assigned.\n- https://github.com/gitpython-developers/GitPython/security/advisories/GHSA-9rj7-rf2p-w77r — **High**. GitPython (pip), affected range `<= 3.1.57`. Guards repository-template installation and repository-directory redirection during `Repo.init`. Patched versions and CVE are not yet assigned.\n- https://github.com/gitpython-developers/GitPython/security/advisories/GHSA-hh9p-6wh2-4mfc — **Medium**. GitPython (pip), affected range `<= 3.1.57`. Prevents high-level pathspec commands from reading caller-selected files through forwarded options. Patched versions and CVE are not yet assigned.\n\nExploit payloads and unnecessary reproduction detail are intentionally omitted from this public summary.\n\n## Behavior\n\nConfig writers reject option-name characters that can alter config syntax while retaining GitPython's established safe character set. Unsafe Git option checks now inspect the exact joined short-option form emitted when splitting is disabled. `IndexFile.from_tree`, `reset`, and `merge_tree` reject caller-controlled `--index-output` forms unless explicitly opted out. `Repo.init` rejects unsafe template and separate-Git-directory options before creating or changing filesystem paths. `IndexFile.remove`, `Head.checkout`, and `HEAD.reset` reject caller-controlled pathspec-file input, including abbreviated and option-shaped positional forms. Trusted callers retain an explicit `allow_unsafe_options=True` escape hatch.\n\n## Implementation\n\nThe config mutation APIs share a syntax-safe option-name validator. `_option_candidates` constructs joined candidates for unsplit one-character kwargs, covering every existing guarded caller. Both `read-tree` sinks use a shared unsafe-option list, with `IndexFile.reset` delegating to the guarded `from_tree` path. `Repo.init` applies a dedicated unsafe-option list through the same normalized checker. The pathspec-file fix defines one shared denylist and applies it before `rm`, `checkout`, or `reset`; reset validates both kwargs and its pre-separator commit argument.\n\nEach change includes a regression test and a broader class audit. The audits covered all config option-creating APIs, all unsafe-option guard call sites, all `read-tree` invocations, every repository-template consumer exposed by GitPython's high-level APIs, and all native Git commands supporting pathspec-file input. Native Git supports the latter in `add`, `checkout`/`restore`, `commit`, `reset`, `rm`, and `stash`; only `rm`, `checkout`, and `reset` have GitPython high-level arbitrary-option forwarding, and all three are guarded. GitPython implements high-level add/commit without such forwarding and has no high-level restore/stash wrapper; `git mv` does not accept this option. The intentionally raw `Git` interface remains caller-controlled by design.\n\nFor repository templates, Native Git's built-in consumers are `init` and `clone`; clone, clone-from, and submodule clone paths converge on the guarded clone helper. `git svn init` is exposed only through the raw `Git` interface. The `commit --template` option is a commit-message input and is not the same hook-installation class.\n\n## Git baseline\n\nBehavior was checked against the local Git reference checkout at commit `cf5497b14c5a24f10c13f7e0ee85cb95af13ea6a` (`v2.55.0.windows.3-16-gcf5497b14c`). Its config parser, clustered short-option loop, `read-tree --index-output` parsing, repository-template definitions, and pathspec-file implementations informed the GitPython-specific changes.\n\n## Validation\n\n- Expanded affected-module suite: 214 passed, 3 skipped, 2 local `master`-fixture tests deselected, 5 expected xfailed\n- Focused pathspec rejection, positional-bypass, opt-in, and candidate-transformation regressions: 6 passed\n- Ruff lint: passed\n- Ruff format check: passed\n- basedpyright on all touched production modules: 0 errors; one environment-only missing-source warning for `typing_extensions`\n- `git diff --check`: passed",
+        "merged_at": "2026-08-04T13:59:39Z",
+        "merge_commit_sha": "9a8f6fef579912bc8b10ab513c33ca6ea1f687ef"
+      }
+    ],
+    "pull_requests_status": "ok",
+    "enriched_at": "2026-11-13T22:46:38+00:00",
+    "note": "Human-written context from OSV and the project's git history. Answer-bearing: never include in model prompts."
+  }
+}

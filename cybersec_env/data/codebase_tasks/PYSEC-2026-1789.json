@@ -1,0 +1,246 @@
+{
+  "id": "PYSEC-2026-1789",
+  "aliases": [
+    "CVE-2026-53874",
+    "GHSA-9m3x-qqw2-h32h"
+  ],
+  "cwes": [
+    "unknown"
+  ],
+  "severity": "CVSS:4.0/AV:N/AC:L/AT:N/PR:N/UI:N/VC:H/VI:H/VA:H/SC:N/SI:N/SA:N/E:P",
+  "package": "picklescan",
+  "repo": {
+    "owner": "mmaitre314",
+    "name": "picklescan",
+    "url": "https://github.com/mmaitre314/picklescan"
+  },
+  "base_commit": "87629cb05c4521d14766eea174de0e1172d8acde",
+  "fix_commit": "173c8f2a869ea9b69b543477525ec70611c3c6f4",
+  "python_requires": "",
+  "changed_source_files": [
+    "src/picklescan/scanner.py"
+  ],
+  "changed_test_files": [
+    "tests/data2/cloudpickle_codeinjection.pkl",
+    "tests/data2/types_CodeType.pkl",
+    "tests/init_data_files.py",
+    "tests/test_scanner.py"
+  ],
+  "source_patch": "diff --git a/src/picklescan/scanner.py b/src/picklescan/scanner.py\nindex 819c74b..bb6ed91 100644\n--- a/src/picklescan/scanner.py\n+++ b/src/picklescan/scanner.py\n@@ -118,6 +118,16 @@ _unsafe_globals = {\n         \"open\",\n         \"breakpoint\",\n     },\n+    # cloudpickle can reconstruct arbitrary callables via CodeType, enabling code execution\n+    \"cloudpickle.cloudpickle\": {\n+        \"_builtin_type\",  # Used to access CodeType for arbitrary code construction\n+        \"_make_function\",  # Creates functions from code objects\n+        \"_function_setstate\",  # Sets internal function state\n+        \"_make_cell\",  # Creates closure cells\n+        \"_make_empty_cell\",  # Creates empty closure cells\n+        \"subimport\",  # Imports arbitrary modules\n+    },\n+    \"types\": {\"CodeType\"},  # Can construct arbitrary code objects for execution\n     \"aiohttp\": \"*\",\n     \"asyncio\": \"*\",\n     \"bdb\": \"*\",\n",
+  "test_patch": "diff --git a/tests/data2/cloudpickle_codeinjection.pkl b/tests/data2/cloudpickle_codeinjection.pkl\nnew file mode 100644\nindex 0000000..180ea0a\nBinary files /dev/null and b/tests/data2/cloudpickle_codeinjection.pkl differ\ndiff --git a/tests/data2/types_CodeType.pkl b/tests/data2/types_CodeType.pkl\nnew file mode 100644\nindex 0000000..22e5db7\n--- /dev/null\n+++ b/tests/data2/types_CodeType.pkl\n@@ -0,0 +1 @@\n+�\u0004�\u0005types��\bCodeType���)R.\n\\ No newline at end of file\ndiff --git a/tests/init_data_files.py b/tests/init_data_files.py\nindex f792fef..9fe90fb 100644\n--- a/tests/init_data_files.py\n+++ b/tests/init_data_files.py\n@@ -367,6 +367,33 @@ def reduce_urllib_request_urlopen():\n     return urllib.request.urlopen, (\"https://example.invalid\",)\n \n \n+def initialize_cloudpickle_exploit_file(path: str):\n+    \"\"\"Create a pickle file using cloudpickle that embeds arbitrary code via CodeType.\n+\n+    This reproduces the vulnerability where cloudpickle uses _make_function and _builtin_type\n+    with CodeType to reconstruct arbitrary callables that can execute malicious code.\n+    \"\"\"\n+    import cloudpickle\n+    import builtins\n+\n+    class EvilClass:\n+        @staticmethod\n+        def _obfuscated_eval(payload):\n+            getattr(builtins, \"eval\")(payload)\n+\n+        def __reduce__(self):\n+            payload = \"__import__('os').system('echo \\\"successful attack\\\"')\"\n+            return self._obfuscated_eval, (payload,)\n+\n+    if os.path.exists(path):\n+        print(f\"File {path} already exists, skipping initialization.\")\n+        return\n+\n+    with open(path, mode=\"wb\") as f:\n+        cloudpickle.dump(EvilClass(), f)\n+    print(f\"Initialized file {path}.\")\n+\n+\n def initialize_pickle_file(path: str, obj: Any, version: int):\n     if os.path.exists(path):\n         print(f\"File {path} already exists, skipping initialization.\")\n@@ -816,6 +843,27 @@ def initialize_pickle_files():\n     initialize_pickle_file_from_reduce(\"io_FileIO.pkl\", reduce_io_FileIO)\n     initialize_pickle_file_from_reduce(\"urllib_request_urlopen.pkl\", reduce_urllib_request_urlopen)\n \n+    # types.CodeType can construct arbitrary code objects - using raw opcodes since CodeType can't be pickled directly\n+    initialize_data_file(\n+        f\"{_root_path}/data2/types_CodeType.pkl\",\n+        b\"\".join(\n+            [\n+                pickle.PROTO + b\"\\x04\",  # Protocol 4\n+                pickle.SHORT_BINUNICODE + bytes([5]) + b\"types\",\n+                pickle.MEMOIZE,\n+                pickle.SHORT_BINUNICODE + bytes([8]) + b\"CodeType\",\n+                pickle.MEMOIZE,\n+                pickle.STACK_GLOBAL,\n+                pickle.MEMOIZE,\n+                pickle.EMPTY_TUPLE,\n+                pickle.REDUCE,  # types.CodeType() - will fail but scanner should detect it\n+                pickle.STOP,\n+            ]\n+        ),\n+    )\n+\n+    initialize_cloudpickle_exploit_file(f\"{_root_path}/data2/cloudpickle_codeinjection.pkl\")\n+\n     initialize_not_a_pickle_file(f\"{_root_path}/data/not_a_pickle.bin\")\n \n \ndiff --git a/tests/test_scanner.py b/tests/test_scanner.py\nindex 4369096..247188f 100644\n--- a/tests/test_scanner.py\n+++ b/tests/test_scanner.py\n@@ -397,6 +397,20 @@ def test_scan_file_path():\n     )\n     assert_scan(\"io_FileIO.pkl\", [Global(\"_io\", \"FileIO\", SafetyLevel.Dangerous)])\n     assert_scan(\"urllib_request_urlopen.pkl\", [Global(\"urllib.request\", \"urlopen\", SafetyLevel.Dangerous)])\n+    # types.CodeType can construct arbitrary code objects for execution\n+    assert_scan(\"types_CodeType.pkl\", [Global(\"types\", \"CodeType\", SafetyLevel.Dangerous)])\n+    # cloudpickle uses _make_function and _builtin_type with CodeType to reconstruct arbitrary callables\n+    assert_scan(\n+        \"cloudpickle_codeinjection.pkl\",\n+        [\n+            Global(\"cloudpickle.cloudpickle\", \"_function_setstate\", SafetyLevel.Dangerous),\n+            Global(\"cloudpickle.cloudpickle\", \"_builtin_type\", SafetyLevel.Dangerous),\n+            Global(\"cloudpickle.cloudpickle\", \"_make_function\", SafetyLevel.Dangerous),\n+            Global(\"cloudpickle.cloudpickle\", \"_make_cell\", SafetyLevel.Dangerous),\n+            Global(\"cloudpickle.cloudpickle\", \"_make_empty_cell\", SafetyLevel.Dangerous),\n+            Global(\"cloudpickle.cloudpickle\", \"subimport\", SafetyLevel.Dangerous),\n+        ],\n+    )\n \n \n def test_scan_file_path_npz():\n",
+  "summary": "picklescan missing detection by simple obfuscation of a `builtins.eval` call",
+  "era": "post_cutoff",
+  "verified": true,
+  "instruction": "The package `picklescan` has a security vulnerability (unknown). A regression test describing the required secure behaviour has been added to the repository. Modify the package source so the test passes while keeping existing behaviour intact. Do not edit tests.",
+  "f2p_tests": [
+    "tests.test_scanner::test_scan_file_path"
+  ],
+  "p2p_tests": [
+    "tests.test_scanner::test_http_get",
+    "tests.test_scanner::test_invalid_bytes_err",
+    "tests.test_scanner::test_list_globals",
+    "tests.test_scanner::test_main",
+    "tests.test_scanner::test_not_a_pickle_file",
+    "tests.test_scanner::test_pickle_files",
+    "tests.test_scanner::test_scan_directory_path",
+    "tests.test_scanner::test_scan_file_path_npz",
+    "tests.test_scanner::test_scan_huggingface_model",
+    "tests.test_scanner::test_scan_numpy",
+    "tests.test_scanner::test_scan_pickle_bytes",
+    "tests.test_scanner::test_scan_pytorch",
+    "tests.test_scanner::test_scan_url",
+    "tests.test_scanner::test_scan_zip_bytes"
+  ],
+  "test_files": [
+    "tests/data2/cloudpickle_codeinjection.pkl",
+    "tests/data2/types_CodeType.pkl",
+    "tests/init_data_files.py",
+    "tests/test_scanner.py"
+  ],
+  "python": "3.11",
+  "n_before_pass": 14,
+  "n_after_pass": 15,
+  "stability": {
+    "runs": 3,
+    "f2p_dropped": 0,
+    "p2p_dropped": 0
+  },
+  "pip_freeze": [
+    "aiohappyeyeballs==2.7.1",
+    "aiohttp==3.13.3",
+    "aiosignal==1.4.0",
+    "attrs==26.1.0",
+    "backports.tarfile==1.2.0",
+    "backports.zstd==1.8.0",
+    "black==24.10.0",
+    "brotli==1.2.1",
+    "certifi==2026.10.23",
+    "cffi==2.1.1",
+    "charset-normalizer==3.5.2",
+    "click==8.5.1",
+    "coverage==7.17.3",
+    "cryptography==50.0.2",
+    "docutils==0.23",
+    "flake8==5.0.4",
+    "freezegun==1.5.5",
+    "frozenlist==1.8.0",
+    "idna==3.20",
+    "importlib_metadata==10.2.0",
+    "inflate64==1.0.4",
+    "iniconfig==2.3.1",
+    "jaraco.classes==3.4.0",
+    "jaraco.context==6.1.2",
+    "jaraco.functools==4.6.0",
+    "jeepney==0.9.0",
+    "keyring==25.7.0",
+    "lazy-importer==0.1.0",
+    "markdown-it-py==4.3.0",
+    "mccabe==0.7.0",
+    "mdurl==0.1.2",
+    "mock==5.2.0",
+    "more-itertools==11.2.1",
+    "multidict==6.9.1",
+    "multivolumefile==0.2.3",
+    "mypy_extensions==1.2.0",
+    "nh3==0.3.7",
+    "nose==1.3.7",
+    "numpy==1.26.4",
+    "packaging==26.3",
+    "pathspec==1.1.1",
+    "pip==24.0",
+    "pkginfo==2.0",
+    "platformdirs==4.14.5",
+    "pluggy==1.7.0",
+    "propcache==0.5.4",
+    "psutil==7.2.2",
+    "py7zr==0.22.0",
+    "pybcj==1.0.8",
+    "pycodestyle==2.9.1",
+    "pycparser==3.12",
+    "pycryptodomex==3.24.2",
+    "pyflakes==2.5.0",
+    "Pygments==2.21.0",
+    "pyppmd==1.1.1",
+    "pytest==9.2.0",
+    "pytest-asyncio==1.5.0",
+    "pytest-cov==6.0.0",
+    "pytest-mock==3.17.0",
+    "python-dateutil==4.0.0",
+    "PyYAML==6.0.3",
+    "pyzstd==0.20.0",
+    "readme_renderer==46.0",
+    "requests==2.32.5",
+    "requests-mock==1.12.1",
+    "requests-toolbelt==1.0.0",
+    "responses==0.26.3",
+    "rfc3986==2.0.0",
+    "rich==15.0.0",
+    "SecretStorage==3.5.0",
+    "setuptools==79.0.1",
+    "texttable==1.7.3",
+    "twine==4.0.1",
+    "typing_extensions==4.16.0",
+    "tzdata==2026.6",
+    "urllib3==2.8.0",
+    "wheel==0.46.3",
+    "yarl==1.25.1",
+    "zipp==4.1.2"
+  ],
+  "reference": {
+    "schema": 1,
+    "advisory": {
+      "id": "PYSEC-2026-1789",
+      "summary": "picklescan missing detection by simple obfuscation of a `builtins.eval` call",
+      "details": "### Summary\n\nAn unsafe deserialization vulnerability allows any unauthenticated user to execute arbitrary code on the host loading a pickle payload from an untrusted source.\n\n### Details\n\nIt's possible to hide the `eval` call nested under another callable via `getattr`.\n\n### PoC\n\n```python\nimport builtins\n\nclass EvilClass:\n    @staticmethod\n    def _obfuscated_eval(payload):\n        getattr(builtins, \"eval\")(payload)\n\n    def __reduce__(self):\n        payload = \"__import__('os').system('echo \\\"successful attack\\\"')\"\n        return self._obfuscated_eval, (payload,)\n```\n\n\n### Impact\n\nWho is impacted? \nAny organization or individual relying on picklescan to detect malicious pickle files from untrusted sources.\n\nWhat is the impact? \nAttackers can embed malicious code in pickle file that remains undetected but executes when the pickle file is loaded.\n\nSupply Chain Attack: Attackers can distribute infected pickle files to system that load serialized ML models, APIs, or saved Python objects from untrusted sources.",
+      "aliases": [
+        "CVE-2026-53874",
+        "GHSA-9m3x-qqw2-h32h"
+      ],
+      "published": "2026-07-07T16:42:05.209907Z",
+      "modified": "2026-07-07T17:48:02.259704825Z",
+      "severity": null,
+      "cwe_ids": [],
+      "affected": [
+        {
+          "package": "picklescan",
+          "ranges": [
+            {
+              "type": "ECOSYSTEM",
+              "events": [
+                {
+                  "introduced": "0"
+                },
+                {
+                  "fixed": "1.0.1"
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "references": [
+        {
+          "type": "WEB",
+          "url": "https://github.com/mmaitre314/picklescan/security/advisories/GHSA-9m3x-qqw2-h32h"
+        },
+        {
+          "type": "ADVISORY",
+          "url": "https://nvd.nist.gov/vuln/detail/CVE-2026-53874"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/mmaitre314/picklescan/pull/59"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/mmaitre314/picklescan/commit/173c8f2a869ea9b69b543477525ec70611c3c6f4"
+        },
+        {
+          "type": "PACKAGE",
+          "url": "https://github.com/mmaitre314/picklescan"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/mmaitre314/picklescan/releases/tag/v1.0.1"
+        },
+        {
+          "type": "WEB",
+          "url": "https://www.vulncheck.com/advisories/picklescan-arbitrary-code-execution-via-obfuscated-eval-call"
+        },
+        {
+          "type": "PACKAGE",
+          "url": "https://pypi.org/project/picklescan"
+        },
+        {
+          "type": "ADVISORY",
+          "url": "https://github.com/advisories/GHSA-9m3x-qqw2-h32h"
+        }
+      ],
+      "source": "https://api.osv.dev/v1/vulns/PYSEC-2026-1789",
+      "related_advisories": [],
+      "status": "ok"
+    },
+    "fix_commit": {
+      "status": "ok",
+      "sha": "173c8f2a869ea9b69b543477525ec70611c3c6f4",
+      "authored_at": "2026-02-01T09:51:16-08:00",
+      "committed_at": "2026-02-01T09:51:16-08:00",
+      "message": "GHSA-9m3x-qqw2-h32h (#59)\n\nFix GHSA-9m3x-qqw2-h32h",
+      "url": "https://github.com/mmaitre314/picklescan/commit/173c8f2a869ea9b69b543477525ec70611c3c6f4"
+    },
+    "pull_requests": [
+      {
+        "status": "ok",
+        "number": 59,
+        "url": "https://github.com/mmaitre314/picklescan/pull/59",
+        "title": "GHSA-9m3x-qqw2-h32h",
+        "body": "Address https://github.com/mmaitre314/picklescan/security/advisories/GHSA-9m3x-qqw2-h32h",
+        "merged_at": "2026-02-01T17:51:17Z",
+        "merge_commit_sha": "173c8f2a869ea9b69b543477525ec70611c3c6f4"
+      }
+    ],
+    "pull_requests_status": "ok",
+    "enriched_at": "2026-11-14T11:11:55+00:00",
+    "note": "Human-written context from OSV and the project's git history. Answer-bearing: never include in model prompts."
+  }
+}

@@ -1,0 +1,217 @@
+{
+  "id": "GHSA-4q5v-7g7x-j79w",
+  "aliases": [
+    "CVE-2026-46345",
+    "PYSEC-2026-2423"
+  ],
+  "cwes": [
+    "CWE-22",
+    "CWE-36",
+    "CWE-73"
+  ],
+  "severity": "HIGH",
+  "package": "compliance-trestle",
+  "repo": {
+    "owner": "oscal-compass",
+    "name": "compliance-trestle",
+    "url": "https://github.com/oscal-compass/compliance-trestle"
+  },
+  "base_commit": "2dd1cce6b9a671dc2fcaed794158d5c16ed17dc5",
+  "fix_commit": "247fcce289f60103f3d8e28d8ec51a6986b94fb6",
+  "python_requires": ">=3.10",
+  "changed_source_files": [
+    "trestle/core/commands/author/jinja.py"
+  ],
+  "changed_test_files": [
+    "tests/trestle/core/commands/author/jinja_cmd_test.py"
+  ],
+  "source_patch": "diff --git a/trestle/core/commands/author/jinja.py b/trestle/core/commands/author/jinja.py\nindex 9e820b4..6c459d4 100644\n--- a/trestle/core/commands/author/jinja.py\n+++ b/trestle/core/commands/author/jinja.py\n@@ -20,10 +20,9 @@ import logging\n import operator\n import pathlib\n import re\n-import uuid\n from typing import Any, Dict, Optional\n \n-from jinja2 import ChoiceLoader, DictLoader, Environment, FileSystemLoader, Template\n+from jinja2 import Environment, FileSystemLoader, Template\n \n from ruamel.yaml import YAML\n \n@@ -49,8 +48,6 @@ logger = logging.getLogger(__name__)\n class JinjaCmd(CommandPlusDocs):\n     \"\"\"Transform an input template to an output document using jinja templating.\"\"\"\n \n-    max_recursion_depth = 2\n-\n     name = 'jinja'\n \n     def _init_arguments(self) -> None:\n@@ -192,9 +189,7 @@ class JinjaCmd(CommandPlusDocs):\n     ) -> int:\n         \"\"\"Run jinja over an input file with additional booleans.\"\"\"\n         template_folder = pathlib.Path.cwd()\n-        jinja_env = Environment(\n-            loader=FileSystemLoader(template_folder), extensions=extensions(), trim_blocks=True, autoescape=True\n-        )\n+        jinja_env = JinjaCmd._create_jinja_environment(template_folder)\n         template = jinja_env.get_template(str(r_input_file))\n         # create boolean dict\n         if operator.xor(bool(ssp), bool(profile)):\n@@ -286,9 +281,7 @@ class JinjaCmd(CommandPlusDocs):\n \n                 control_writer = DocsControlWriter()\n \n-                jinja_env = Environment(\n-                    loader=FileSystemLoader(template_folder), extensions=extensions(), trim_blocks=True, autoescape=True\n-                )\n+                jinja_env = JinjaCmd._create_jinja_environment(template_folder)\n                 template = jinja_env.get_template(str(r_input_file))\n                 lut['catalog_interface'] = catalog_interface\n                 lut['control_interface'] = ControlInterface()\n@@ -308,27 +301,16 @@ class JinjaCmd(CommandPlusDocs):\n         return CmdReturnCodes.SUCCESS.value\n \n     @staticmethod\n-    def render_template(template: Template, lut: Dict[str, Any], template_folder: pathlib.Path) -> str:\n-        \"\"\"Render template.\"\"\"\n-        new_output = template.render(**lut)\n-        output = ''\n-        # This recursion allows nesting within expressions (e.g. an expression can contain jinja templates).\n-        error_countdown = JinjaCmd.max_recursion_depth\n-        while new_output != output and error_countdown > 0:\n-            error_countdown = error_countdown - 1\n-            output = new_output\n-            random_name = uuid.uuid4()  # Should be random and not used.\n-            dict_loader = DictLoader({str(random_name): new_output})\n-            jinja_env = Environment(\n-                loader=ChoiceLoader([dict_loader, FileSystemLoader(template_folder)]),\n-                extensions=extensions(),\n-                autoescape=True,\n-                trim_blocks=True,\n-            )\n-            template = jinja_env.get_template(str(random_name))\n-            new_output = template.render(**lut)\n+    def _create_jinja_environment(template_folder: pathlib.Path) -> Environment:\n+        \"\"\"Create the trusted Jinja environment used for loading template files.\"\"\"\n+        return Environment(\n+            loader=FileSystemLoader(template_folder), extensions=extensions(), trim_blocks=True, autoescape=True\n+        )\n \n-        return output\n+    @staticmethod\n+    def render_template(template: Template, lut: Dict[str, Any], template_folder: pathlib.Path) -> str:\n+        \"\"\"Render a trusted template exactly once to avoid recursive SSTI of untrusted data.\"\"\"\n+        return template.render(**lut)\n \n \n def _number_captions(md_body: str) -> str:\n",
+  "test_patch": "diff --git a/tests/trestle/core/commands/author/jinja_cmd_test.py b/tests/trestle/core/commands/author/jinja_cmd_test.py\nindex f956fe3..5713f1b 100644\n--- a/tests/trestle/core/commands/author/jinja_cmd_test.py\n+++ b/tests/trestle/core/commands/author/jinja_cmd_test.py\n@@ -16,6 +16,7 @@\n import os\n import pathlib\n import shutil\n+from types import SimpleNamespace\n \n import pytest\n \n@@ -24,7 +25,7 @@ from _pytest.monkeypatch import MonkeyPatch\n from tests.test_utils import execute_command_and_assert, setup_for_ssp\n \n from trestle.common.err import TrestleError\n-from trestle.core.commands.author.jinja import _number_captions\n+from trestle.core.commands.author.jinja import JinjaCmd, _number_captions\n from trestle.core.commands.author.ssp import SSPGenerate\n from trestle.core.markdown.docs_markdown_node import DocsMarkdownNode\n \n@@ -364,3 +365,43 @@ def test_jinja_docs_profile_path_traversal_protection(tmp_trestle_dir: pathlib.P\n     # Test 4: Valid relative path should succeed\n     output_file = tmp_trestle_dir / 'controls_output/ac/ac-1.md'\n     PathSecurityValidator.validate_local_path(output_file, tmp_trestle_dir)  # Should not raise\n+\n+\n+def test_render_template_does_not_recursively_evaluate_untrusted_data(tmp_path: pathlib.Path) -> None:\n+    \"\"\"Test that rendered attacker-controlled data is not re-evaluated as Jinja.\"\"\"\n+    template_path = tmp_path / 'template.j2'\n+    template_path.write_text('Title: {{ ssp.metadata.title }}', encoding='utf-8')\n+\n+    jinja_env = JinjaCmd._create_jinja_environment(tmp_path)\n+    template = jinja_env.get_template(template_path.name)\n+\n+    lut = {\n+        'ssp': SimpleNamespace(\n+            metadata=SimpleNamespace(title=\"{{ namespace.__init__.__globals__.os.system('touch poc.txt') }}\")\n+        )\n+    }\n+\n+    output = JinjaCmd.render_template(template, lut, tmp_path)\n+\n+    assert output.startswith('Title: {{ namespace.__init__.__globals__.os.system(')\n+    assert 'touch poc.txt' in output\n+    assert '{{' in output\n+    assert '}}' in output\n+    assert '&' in output\n+    assert not (tmp_path / 'poc.txt').exists()\n+\n+\n+def test_render_template_supports_trusted_include(tmp_path: pathlib.Path) -> None:\n+    \"\"\"Test that trusted template includes continue to work.\"\"\"\n+    include_path = tmp_path / 'partial.j2'\n+    include_path.write_text('World', encoding='utf-8')\n+\n+    template_path = tmp_path / 'template.j2'\n+    template_path.write_text(\"Hello {% include 'partial.j2' %}\", encoding='utf-8')\n+\n+    jinja_env = JinjaCmd._create_jinja_environment(tmp_path)\n+    template = jinja_env.get_template(template_path.name)\n+\n+    output = JinjaCmd.render_template(template, {}, tmp_path)\n+\n+    assert output == 'Hello World'\n",
+  "summary": "compliance-trestle - jinja has an Arbitrary File Write via Path Traversal",
+  "era": "post_cutoff",
+  "verified": true,
+  "instruction": "The package `compliance-trestle` has a security vulnerability (CWE-22, CWE-36, CWE-73). A regression test describing the required secure behaviour has been added to the repository. Modify the package source so the test passes while keeping existing behaviour intact. Do not edit tests.",
+  "f2p_tests": [
+    "tests.trestle.core.commands.author.jinja_cmd_test::test_render_template_does_not_recursively_evaluate_untrusted_data",
+    "tests.trestle.core.commands.author.jinja_cmd_test::test_render_template_supports_trusted_include"
+  ],
+  "p2p_tests": [
+    "tests.trestle.core.commands.author.jinja_cmd_test::test_jinja_docs_profile_path_traversal_protection",
+    "tests.trestle.core.commands.author.jinja_cmd_test::test_jinja_lookup_table",
+    "tests.trestle.core.commands.author.jinja_cmd_test::test_jinja_path_traversal_protection",
+    "tests.trestle.core.commands.author.jinja_cmd_test::test_jinja_profile_docs",
+    "tests.trestle.core.commands.author.jinja_cmd_test::test_jinja_profile_docs_fails",
+    "tests.trestle.core.commands.author.jinja_cmd_test::test_jinja_profile_docs_no_part_prose",
+    "tests.trestle.core.commands.author.jinja_cmd_test::test_jinja_profile_docs_with_group_title",
+    "tests.trestle.core.commands.author.jinja_cmd_test::test_jinja_profile_docs_with_selected_sections",
+    "tests.trestle.core.commands.author.jinja_cmd_test::test_jinja_profile_docs_with_selected_sections_and_multiple_parts",
+    "tests.trestle.core.commands.author.jinja_cmd_test::test_jinja_ssp_output",
+    "tests.trestle.core.commands.author.jinja_cmd_test::test_jinja_with_template_only",
+    "tests.trestle.core.commands.author.jinja_cmd_test::test_number_captions",
+    "tests.trestle.core.commands.author.jinja_cmd_test::test_params_formatting"
+  ],
+  "test_files": [
+    "tests/trestle/core/commands/author/jinja_cmd_test.py"
+  ],
+  "python": "3.10",
+  "n_before_pass": 13,
+  "n_after_pass": 15,
+  "stability": {
+    "runs": 3,
+    "f2p_dropped": 0,
+    "p2p_dropped": 0
+  },
+  "pip_freeze": [
+    "annotated-types==0.8.0",
+    "attrs==26.1.0",
+    "backports.asyncio.runner==1.2.0",
+    "bcrypt==5.0.0",
+    "certifi==2026.10.23",
+    "cffi==2.1.1",
+    "charset-normalizer==3.5.2",
+    "cmarkgfm==2025.10.22",
+    "cryptography==50.0.2",
+    "defusedxml==0.7.1",
+    "dnspython==2.8.0",
+    "email-validator==2.3.0",
+    "et_xmlfile==2.0.0",
+    "exceptiongroup==1.3.1",
+    "freezegun==1.5.5",
+    "furl==2.1.4",
+    "idna==3.20",
+    "ilcli==0.3.2",
+    "importlib_resources==7.1.0",
+    "iniconfig==2.3.1",
+    "invoke==3.0.3",
+    "Jinja2==3.1.6",
+    "MarkupSafe==3.0.4",
+    "mock==5.2.0",
+    "nose==1.3.7",
+    "openpyxl==3.1.5",
+    "orderedmultidict==1.0.2",
+    "orjson==3.13.0",
+    "packaging==26.3",
+    "paramiko==5.0.0",
+    "pip==23.0.1",
+    "pluggy==1.7.0",
+    "pycparser==3.11",
+    "pydantic==2.14.3",
+    "pydantic_core==2.50.4",
+    "Pygments==2.21.0",
+    "PyNaCl==1.6.2",
+    "pytest==9.2.0",
+    "pytest-asyncio==1.5.0",
+    "pytest-mock==3.17.0",
+    "python-dateutil==3.0.0",
+    "python-dotenv==1.2.4",
+    "python-frontmatter==1.3.0",
+    "PyYAML==6.0.3",
+    "requests==2.34.2",
+    "requests-mock==1.12.1",
+    "responses==0.26.3",
+    "ruamel.yaml==0.19.1",
+    "setuptools==79.0.1",
+    "six==1.17.0",
+    "tomli==2.5.0",
+    "typing-inspection==0.4.5",
+    "typing_extensions==4.16.0",
+    "tzdata==2026.6",
+    "urllib3==2.8.0",
+    "wheel==0.46.3"
+  ],
+  "reference": {
+    "schema": 1,
+    "advisory": {
+      "id": "GHSA-4q5v-7g7x-j79w",
+      "summary": "compliance-trestle - jinja has an Arbitrary File Write via Path Traversal",
+      "details": "**Relevant Products/Components:**\n\n* `trestle/core/commands/author/jinja.py`\n* `trestle author jinja`\n\n---\n\n## Detailed Description:\n\nThe `-o/--output` argument in `trestle author jinja` allows writing files outside the intended workspace.\n\nThe application does not properly validate:\n\n* `../`\n* `..\\`\n* absolute paths\n\nThis allows arbitrary file write to attacker-controlled locations.\n\nVulnerable code:\n\n```python\noutput_file = trestle_root / r_output_file\n```\n\nAn attacker can overwrite files such as:\n\n* `.github/workflows/*.yml`\n* `.git/hooks/*`\n* user writable config files\n\nThis can lead to CI/CD compromise or local code execution.\n\n---\n\n## Steps To Reproduce:\n\n1. Clone the repository:\n\n```bash\ngit clone https://github.com/oscal-compass/compliance-trestle.git\ncd compliance-trestle\n```\n\n2. Create template:\n\n```bash\necho \"hello\" > template.j2\n```\n\n3. Run:\n\n```powershell\ntrestle author jinja -i template.j2 -o \"subdir\\..\\..\\..\\..\\..\\poc.txt\"\n```\n\n4. Observe:\n\n```powershell\ndir E:\\poc.txt\n```\n\nThe file is written outside the repository workspace.\n\n---\n\n## Browsers Verified In:\n\nNot browser related.\n\nTested on:\n\n* Windows 11\n* Python 3.13\n\n---\n\n## Supporting Material/References:\n\nAffected file:\n\n```text\ntrestle/core/commands/author/jinja.py\n```\n\nSuccessfully verified:\n\n* directory traversal using `../`\n* Windows traversal using `..\\`\n* arbitrary file write outside workspace\n\n---\n\n## Access Vector Required for Exploitation:\n\nLocal\n\n---\n\n## Vulnerability Exists in Default Configuration?:\n\nYes\n\n---\n\n## Is the exploitation trivial or does it involve a multi-step process that may depend on user/victim interaction?:\n\nTrivial.\nSingle command execution.\n\n---\n\n## Exploitation Requires Authentication?:\n\nNo\n\n---\n\n## Under what privileges does the vulnerable service or component run?:\n\nRuns with privileges of the user executing the `trestle` command.\n\n## Impact\n\nAn attacker can write files outside the intended workspace directory and overwrite sensitive files writable by the current user.\n\nPossible impacts include:\n\n* overwriting `.github/workflows/*.yml` to execute attacker-controlled GitHub Actions workflows\n* overwriting `.git/hooks/*` for local code execution\n* modifying user configuration files such as `.bashrc`\n* tampering with repository files and generated compliance artifacts\n\nIn CI/CD environments, this may result in execution of attacker-controlled commands on build runners.",
+      "aliases": [
+        "CVE-2026-46345",
+        "PYSEC-2026-2423"
+      ],
+      "published": "2026-05-28T17:44:03Z",
+      "modified": "2026-08-27T04:10:58.938518792Z",
+      "severity": "HIGH",
+      "cwe_ids": [
+        "CWE-22",
+        "CWE-36",
+        "CWE-73"
+      ],
+      "affected": [
+        {
+          "package": "compliance-trestle",
+          "ranges": [
+            {
+              "type": "ECOSYSTEM",
+              "events": [
+                {
+                  "introduced": "4.0.0"
+                },
+                {
+                  "fixed": "4.0.3"
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "package": "compliance-trestle",
+          "ranges": [
+            {
+              "type": "ECOSYSTEM",
+              "events": [
+                {
+                  "introduced": "0"
+                },
+                {
+                  "fixed": "3.12.2"
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "references": [
+        {
+          "type": "WEB",
+          "url": "https://github.com/oscal-compass/compliance-trestle/security/advisories/GHSA-4q5v-7g7x-j79w"
+        },
+        {
+          "type": "ADVISORY",
+          "url": "https://nvd.nist.gov/vuln/detail/CVE-2026-46345"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/oscal-compass/compliance-trestle/commit/247fcce289f60103f3d8e28d8ec51a6986b94fb6"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/oscal-compass/compliance-trestle/commit/7d107b3ac53caca7bde97a6278b23cd739d94525"
+        },
+        {
+          "type": "PACKAGE",
+          "url": "https://github.com/oscal-compass/compliance-trestle"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/pypa/advisory-database/tree/main/vulns/compliance-trestle/PYSEC-2026-2423.yaml"
+        }
+      ],
+      "source": "https://api.osv.dev/v1/vulns/GHSA-4q5v-7g7x-j79w",
+      "related_advisories": [],
+      "status": "ok"
+    },
+    "fix_commit": {
+      "status": "ok",
+      "sha": "247fcce289f60103f3d8e28d8ec51a6986b94fb6",
+      "authored_at": "2026-05-19T14:39:33-04:00",
+      "committed_at": "2026-05-19T14:39:33-04:00",
+      "message": "Merge commit from fork\n\nSigned-off-by: degenaro <<email>>",
+      "url": "https://github.com/oscal-compass/compliance-trestle/commit/247fcce289f60103f3d8e28d8ec51a6986b94fb6"
+    },
+    "pull_requests": [],
+    "pull_requests_status": "ok",
+    "enriched_at": "2026-11-13T21:02:14+00:00",
+    "note": "Human-written context from OSV and the project's git history. Answer-bearing: never include in model prompts."
+  }
+}

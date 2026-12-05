@@ -1,0 +1,319 @@
+{
+  "id": "GHSA-x2rj-828p-hx9m",
+  "aliases": [
+    "CVE-2026-61539",
+    "PYSEC-2026-3946"
+  ],
+  "cwes": [
+    "CWE-95"
+  ],
+  "severity": "CRITICAL",
+  "package": "xinference",
+  "repo": {
+    "owner": "xorbitsai",
+    "name": "inference",
+    "url": "https://github.com/xorbitsai/inference"
+  },
+  "base_commit": "4cefcaa1e63d7e29d26bcd4be96cb267da113871",
+  "fix_commit": "1b3d220f342ce68d34cec4586d9409d457dadc42",
+  "python_requires": "",
+  "changed_source_files": [
+    "xinference/model/llm/tool_parsers/llama3_tool_parser.py",
+    "xinference/model/llm/utils.py"
+  ],
+  "changed_test_files": [
+    "xinference/model/llm/tests/test_utils.py",
+    "xinference/model/llm/tool_parsers/tests/test_llama3_tool_parser.py"
+  ],
+  "source_patch": "diff --git a/xinference/model/llm/tool_parsers/llama3_tool_parser.py b/xinference/model/llm/tool_parsers/llama3_tool_parser.py\nindex de87ad7..bba9aa2 100644\n--- a/xinference/model/llm/tool_parsers/llama3_tool_parser.py\n+++ b/xinference/model/llm/tool_parsers/llama3_tool_parser.py\n@@ -1,3 +1,5 @@\n+import ast\n+import json\n import logging\n from typing import Any, Dict, List, Optional, Tuple\n \n@@ -29,8 +31,8 @@ class Llama3ToolParser(ToolParser):\n         \"\"\"\n         Extract tool calls from complete model output.\n \n-        Parses the model output using eval() to extract tool call information.\n-        This method expects the output to be a valid Python dictionary format.\n+        Parses the model output using safe parsing to extract tool call information.\n+        This method expects the output to be a valid JSON or Python literal dictionary format.\n \n         Args:\n             model_output (str): The complete output string from the model.\n@@ -43,9 +45,20 @@ class Llama3ToolParser(ToolParser):\n             - parameters (dict or None): Function parameters\n         \"\"\"\n         try:\n-            data = eval(model_output, {}, {})\n+            # Try JSON first (most common LLM output format)\n+            data = json.loads(model_output)\n+        except (json.JSONDecodeError, TypeError):\n+            try:\n+                # Fall back to ast.literal_eval for Python literal formats\n+                # (e.g., True/False/None instead of true/false/null).\n+                # Unlike eval(), ast.literal_eval() only allows literal\n+                # structures and cannot execute arbitrary code.\n+                data = ast.literal_eval(model_output)\n+            except (ValueError, SyntaxError):\n+                return [(model_output, None, None)]\n+        try:\n             return [(None, data[\"name\"], data[\"parameters\"])]\n-        except Exception:\n+        except (KeyError, TypeError):\n             return [(model_output, None, None)]\n \n     def extract_tool_calls_streaming(\ndiff --git a/xinference/model/llm/utils.py b/xinference/model/llm/utils.py\nindex e0190ce..7274529 100644\n--- a/xinference/model/llm/utils.py\n+++ b/xinference/model/llm/utils.py\n@@ -12,6 +12,7 @@\n # See the License for the specific language governing permissions and\n # limitations under the License.\n \n+import ast\n import base64\n import functools\n import json\n@@ -750,9 +751,20 @@ class ChatModelMixin:\n     def _eval_llama3_chat_arguments(cls, c) -> List[Tuple]:\n         text = c[\"choices\"][0][\"text\"]\n         try:\n-            data = eval(text, {}, {})\n+            # Try JSON first (most common LLM output format)\n+            data = json.loads(text)\n+        except (json.JSONDecodeError, TypeError):\n+            try:\n+                # Fall back to ast.literal_eval for Python literal formats\n+                # (e.g., True/False/None instead of true/false/null).\n+                # Unlike eval(), ast.literal_eval() only allows literal\n+                # structures and cannot execute arbitrary code.\n+                data = ast.literal_eval(text)\n+            except (ValueError, SyntaxError):\n+                return [(text, None, None)]\n+        try:\n             return [(None, data[\"name\"], data[\"parameters\"])]\n-        except Exception:\n+        except (KeyError, TypeError):\n             return [(text, None, None)]\n \n     @classmethod\n",
+  "test_patch": "diff --git a/xinference/model/llm/tests/test_utils.py b/xinference/model/llm/tests/test_utils.py\nindex 7d1775c..66e29a5 100644\n--- a/xinference/model/llm/tests/test_utils.py\n+++ b/xinference/model/llm/tests/test_utils.py\n@@ -1693,3 +1693,56 @@ def test_post_process_completion_with_parser():\n     assert (\n         result_filtered == expected_filtered\n     ), f\"Mismatch: expected {expected_filtered}, got {result_filtered}\"\n+\n+\n+# ── Security tests for _eval_llama3_chat_arguments ────────────────────\n+\n+\n+class TestEvalLlama3ChatArgumentsSecurity:\n+    \"\"\"Verify _eval_llama3_chat_arguments uses safe parsing (no eval() RCE).\"\"\"\n+\n+    @staticmethod\n+    def _make_choice(text: str) -> dict:\n+        return {\"choices\": [{\"text\": text}]}\n+\n+    def test_valid_json_tool_call(self):\n+        c = self._make_choice(\n+            '{\"name\": \"get_weather\", \"parameters\": {\"location\": \"Tokyo\"}}'\n+        )\n+        result = ChatModelMixin._eval_llama3_chat_arguments(c)\n+        assert result == [(None, \"get_weather\", {\"location\": \"Tokyo\"})]\n+\n+    def test_python_literal_tool_call(self):\n+        c = self._make_choice(\"{'name': 'toggle', 'parameters': {'enabled': True}}\")\n+        result = ChatModelMixin._eval_llama3_chat_arguments(c)\n+        assert result == [(None, \"toggle\", {\"enabled\": True})]\n+\n+    def test_reject_os_import_rce(self):\n+        malicious = \"__import__('os').system('echo PWNED')\"\n+        c = self._make_choice(malicious)\n+        result = ChatModelMixin._eval_llama3_chat_arguments(c)\n+        assert result == [(malicious, None, None)]\n+\n+    def test_reject_class_exploit(self):\n+        malicious = \"().__class__.__bases__[0].__subclasses__()\"\n+        c = self._make_choice(malicious)\n+        result = ChatModelMixin._eval_llama3_chat_arguments(c)\n+        assert result == [(malicious, None, None)]\n+\n+    def test_reject_exec(self):\n+        malicious = \"exec('import os')\"\n+        c = self._make_choice(malicious)\n+        result = ChatModelMixin._eval_llama3_chat_arguments(c)\n+        assert result == [(malicious, None, None)]\n+\n+    def test_malformed_json(self):\n+        bad_json = '{\"name\": \"func\", \"parameters\": {'\n+        c = self._make_choice(bad_json)\n+        result = ChatModelMixin._eval_llama3_chat_arguments(c)\n+        assert result == [(bad_json, None, None)]\n+\n+    def test_missing_keys(self):\n+        text = '{\"function\": \"test\", \"args\": {}}'\n+        c = self._make_choice(text)\n+        result = ChatModelMixin._eval_llama3_chat_arguments(c)\n+        assert result == [(text, None, None)]\ndiff --git a/xinference/model/llm/tool_parsers/tests/test_llama3_tool_parser.py b/xinference/model/llm/tool_parsers/tests/test_llama3_tool_parser.py\nindex e69de29..752f6ff 100644\n--- a/xinference/model/llm/tool_parsers/tests/test_llama3_tool_parser.py\n+++ b/xinference/model/llm/tool_parsers/tests/test_llama3_tool_parser.py\n@@ -0,0 +1,171 @@\n+import pytest\n+\n+from ..llama3_tool_parser import Llama3ToolParser\n+\n+\n+class TestLlama3ToolParserSafeParsing:\n+    \"\"\"Tests for Llama3 tool parser with safe eval replacement.\"\"\"\n+\n+    def setup_method(self):\n+        self.parser = Llama3ToolParser()\n+\n+    # ── Normal parsing (JSON format) ──────────────────────────────────\n+\n+    def test_parse_valid_json_tool_call(self):\n+        \"\"\"Standard JSON tool call should parse correctly.\"\"\"\n+        model_output = '{\"name\": \"get_weather\", \"parameters\": {\"location\": \"Beijing\"}}'\n+        result = self.parser.extract_tool_calls(model_output)\n+        assert result == [(None, \"get_weather\", {\"location\": \"Beijing\"})]\n+\n+    def test_parse_json_with_nested_parameters(self):\n+        \"\"\"JSON with nested dict parameters should parse correctly.\"\"\"\n+        model_output = (\n+            '{\"name\": \"search\", \"parameters\": '\n+            '{\"query\": \"test\", \"options\": {\"limit\": 10, \"offset\": 0}}}'\n+        )\n+        result = self.parser.extract_tool_calls(model_output)\n+        assert result == [\n+            (None, \"search\", {\"query\": \"test\", \"options\": {\"limit\": 10, \"offset\": 0}})\n+        ]\n+\n+    def test_parse_json_with_list_parameter(self):\n+        \"\"\"JSON with list parameter should parse correctly.\"\"\"\n+        model_output = (\n+            '{\"name\": \"multi_search\", \"parameters\": {\"queries\": [\"a\", \"b\", \"c\"]}}'\n+        )\n+        result = self.parser.extract_tool_calls(model_output)\n+        assert result == [(None, \"multi_search\", {\"queries\": [\"a\", \"b\", \"c\"]})]\n+\n+    def test_parse_json_with_null_value(self):\n+        \"\"\"JSON with null values should parse correctly.\"\"\"\n+        model_output = '{\"name\": \"test_func\", \"parameters\": {\"value\": null}}'\n+        result = self.parser.extract_tool_calls(model_output)\n+        assert result == [(None, \"test_func\", {\"value\": None})]\n+\n+    def test_parse_json_with_boolean_values(self):\n+        \"\"\"JSON with boolean values should parse correctly.\"\"\"\n+        model_output = (\n+            '{\"name\": \"toggle\", \"parameters\": {\"enabled\": true, \"verbose\": false}}'\n+        )\n+        result = self.parser.extract_tool_calls(model_output)\n+        assert result == [(None, \"toggle\", {\"enabled\": True, \"verbose\": False})]\n+\n+    def test_parse_json_with_numeric_values(self):\n+        \"\"\"JSON with integer and float parameters should parse correctly.\"\"\"\n+        model_output = '{\"name\": \"calculate\", \"parameters\": {\"x\": 42, \"y\": 3.14}}'\n+        result = self.parser.extract_tool_calls(model_output)\n+        assert result == [(None, \"calculate\", {\"x\": 42, \"y\": 3.14})]\n+\n+    def test_parse_json_empty_parameters(self):\n+        \"\"\"JSON with empty parameters dict should parse correctly.\"\"\"\n+        model_output = '{\"name\": \"no_args_func\", \"parameters\": {}}'\n+        result = self.parser.extract_tool_calls(model_output)\n+        assert result == [(None, \"no_args_func\", {})]\n+\n+    # ── Normal parsing (Python literal format) ────────────────────────\n+\n+    def test_parse_python_literal_with_true_false_none(self):\n+        \"\"\"Python dict with True/False/None should parse via ast.literal_eval.\"\"\"\n+        model_output = \"{'name': 'check', 'parameters': {'flag': True, 'value': None}}\"\n+        result = self.parser.extract_tool_calls(model_output)\n+        assert result == [(None, \"check\", {\"flag\": True, \"value\": None})]\n+\n+    def test_parse_python_literal_with_single_quotes(self):\n+        \"\"\"Python dict with single quotes should parse correctly.\"\"\"\n+        model_output = \"{'name': 'get_weather', 'parameters': {'location': 'Shanghai'}}\"\n+        result = self.parser.extract_tool_calls(model_output)\n+        assert result == [(None, \"get_weather\", {\"location\": \"Shanghai\"})]\n+\n+    # ── Security: RCE prevention ──────────────────────────────────────\n+\n+    def test_reject_os_system_call(self):\n+        \"\"\"Malicious os.system() call must not execute.\"\"\"\n+        malicious = \"__import__('os').system('echo PWNED')\"\n+        result = self.parser.extract_tool_calls(malicious)\n+        assert result == [(malicious, None, None)]\n+\n+    def test_reject_subprocess_call(self):\n+        \"\"\"Malicious subprocess call must not execute.\"\"\"\n+        malicious = \"__import__('subprocess').check_output(['id'])\"\n+        result = self.parser.extract_tool_calls(malicious)\n+        assert result == [(malicious, None, None)]\n+\n+    def test_reject_builtins_exploit_via_class(self):\n+        \"\"\"Class-based builtins exploit must not execute (CVE PoC from issue).\"\"\"\n+        malicious = \"().__class__.__bases__[0].__subclasses__()\"\n+        result = self.parser.extract_tool_calls(malicious)\n+        assert result == [(malicious, None, None)]\n+\n+    def test_reject_eval_within_eval(self):\n+        \"\"\"Nested eval must not execute.\"\"\"\n+        malicious = 'eval(\\'__import__(\"os\").system(\"id\")\\')'\n+        result = self.parser.extract_tool_calls(malicious)\n+        assert result == [(malicious, None, None)]\n+\n+    def test_reject_exec_call(self):\n+        \"\"\"exec() call must not execute.\"\"\"\n+        malicious = \"exec('import os; os.system(\\\"whoami\\\")')\"\n+        result = self.parser.extract_tool_calls(malicious)\n+        assert result == [(malicious, None, None)]\n+\n+    def test_reject_lambda(self):\n+        \"\"\"Lambda expressions must not execute.\"\"\"\n+        malicious = \"(lambda: __import__('os').system('id'))()\"\n+        result = self.parser.extract_tool_calls(malicious)\n+        assert result == [(malicious, None, None)]\n+\n+    def test_reject_compile_exec(self):\n+        \"\"\"compile() + exec() chain must not execute.\"\"\"\n+        malicious = \"exec(compile('import os; os.system(\\\"id\\\")', '<string>', 'exec'))\"\n+        result = self.parser.extract_tool_calls(malicious)\n+        assert result == [(malicious, None, None)]\n+\n+    # ── Edge cases: malformed input ───────────────────────────────────\n+\n+    def test_empty_string(self):\n+        \"\"\"Empty string should return as content.\"\"\"\n+        result = self.parser.extract_tool_calls(\"\")\n+        assert result == [(\"\", None, None)]\n+\n+    def test_plain_text(self):\n+        \"\"\"Plain text should return as content.\"\"\"\n+        result = self.parser.extract_tool_calls(\"Hello, I cannot help with that.\")\n+        assert result == [(\"Hello, I cannot help with that.\", None, None)]\n+\n+    def test_incomplete_json(self):\n+        \"\"\"Truncated JSON should return as content.\"\"\"\n+        result = self.parser.extract_tool_calls('{\"name\": \"func\", \"parameters\": {')\n+        assert result == [('{\"name\": \"func\", \"parameters\": {', None, None)]\n+\n+    def test_missing_name_key(self):\n+        \"\"\"Dict missing 'name' key should return as content.\"\"\"\n+        model_output = '{\"function\": \"test\", \"parameters\": {}}'\n+        result = self.parser.extract_tool_calls(model_output)\n+        assert result == [(model_output, None, None)]\n+\n+    def test_missing_parameters_key(self):\n+        \"\"\"Dict missing 'parameters' key should return as content.\"\"\"\n+        model_output = '{\"name\": \"test\", \"args\": {}}'\n+        result = self.parser.extract_tool_calls(model_output)\n+        assert result == [(model_output, None, None)]\n+\n+    def test_non_dict_json(self):\n+        \"\"\"JSON array (not dict) should return as content.\"\"\"\n+        model_output = '[{\"name\": \"test\"}]'\n+        result = self.parser.extract_tool_calls(model_output)\n+        assert result == [(model_output, None, None)]\n+\n+    def test_json_string_value(self):\n+        \"\"\"A plain JSON string should return as content.\"\"\"\n+        model_output = '\"just a string\"'\n+        result = self.parser.extract_tool_calls(model_output)\n+        assert result == [(model_output, None, None)]\n+\n+\n+class TestLlama3ToolParserStreaming:\n+    \"\"\"Verify streaming raises NotImplementedError as expected.\"\"\"\n+\n+    def test_streaming_not_supported(self):\n+        parser = Llama3ToolParser()\n+        with pytest.raises(NotImplementedError):\n+            parser.extract_tool_calls_streaming([\"prev\"], \"current\", \"delta\")\n",
+  "summary": "Xinference vulnerable to remote code execution via unsafe `eval()` in Llama3 tool-call parsing",
+  "era": "post_cutoff",
+  "verified": true,
+  "instruction": "The package `xinference` has a security vulnerability (CWE-95). A regression test describing the required secure behaviour has been added to the repository. Modify the package source so the test passes while keeping existing behaviour intact. Do not edit tests.",
+  "f2p_tests": [
+    "xinference.model.llm.tool_parsers.tests.test_llama3_tool_parser.TestLlama3ToolParserSafeParsing::test_parse_json_with_boolean_values",
+    "xinference.model.llm.tool_parsers.tests.test_llama3_tool_parser.TestLlama3ToolParserSafeParsing::test_parse_json_with_null_value"
+  ],
+  "p2p_tests": [
+    "xinference.model.llm.tests.test_utils.TestEvalLlama3ChatArgumentsSecurity::test_malformed_json",
+    "xinference.model.llm.tests.test_utils.TestEvalLlama3ChatArgumentsSecurity::test_missing_keys",
+    "xinference.model.llm.tests.test_utils.TestEvalLlama3ChatArgumentsSecurity::test_python_literal_tool_call",
+    "xinference.model.llm.tests.test_utils.TestEvalLlama3ChatArgumentsSecurity::test_reject_class_exploit",
+    "xinference.model.llm.tests.test_utils.TestEvalLlama3ChatArgumentsSecurity::test_reject_exec",
+    "xinference.model.llm.tests.test_utils.TestEvalLlama3ChatArgumentsSecurity::test_reject_os_import_rce",
+    "xinference.model.llm.tests.test_utils.TestEvalLlama3ChatArgumentsSecurity::test_valid_json_tool_call",
+    "xinference.model.llm.tests.test_utils::test_is_valid_model_name",
+    "xinference.model.llm.tests.test_utils::test_post_process_completion_chunk_with_parser",
+    "xinference.model.llm.tests.test_utils::test_post_process_completion_chunk_with_thinking",
+    "xinference.model.llm.tests.test_utils::test_post_process_completion_chunk_without_thinking",
+    "xinference.model.llm.tests.test_utils::test_post_process_completion_with_parser",
+    "xinference.model.llm.tests.test_utils::test_post_process_completion_with_thinking",
+    "xinference.model.llm.tests.test_utils::test_post_process_completion_without_thinking",
+    "xinference.model.llm.tool_parsers.tests.test_llama3_tool_parser.TestLlama3ToolParserSafeParsing::test_empty_string",
+    "xinference.model.llm.tool_parsers.tests.test_llama3_tool_parser.TestLlama3ToolParserSafeParsing::test_incomplete_json",
+    "xinference.model.llm.tool_parsers.tests.test_llama3_tool_parser.TestLlama3ToolParserSafeParsing::test_json_string_value",
+    "xinference.model.llm.tool_parsers.tests.test_llama3_tool_parser.TestLlama3ToolParserSafeParsing::test_missing_name_key",
+    "xinference.model.llm.tool_parsers.tests.test_llama3_tool_parser.TestLlama3ToolParserSafeParsing::test_missing_parameters_key",
+    "xinference.model.llm.tool_parsers.tests.test_llama3_tool_parser.TestLlama3ToolParserSafeParsing::test_non_dict_json",
+    "xinference.model.llm.tool_parsers.tests.test_llama3_tool_parser.TestLlama3ToolParserSafeParsing::test_parse_json_empty_parameters",
+    "xinference.model.llm.tool_parsers.tests.test_llama3_tool_parser.TestLlama3ToolParserSafeParsing::test_parse_json_with_list_parameter",
+    "xinference.model.llm.tool_parsers.tests.test_llama3_tool_parser.TestLlama3ToolParserSafeParsing::test_parse_json_with_nested_parameters",
+    "xinference.model.llm.tool_parsers.tests.test_llama3_tool_parser.TestLlama3ToolParserSafeParsing::test_parse_json_with_numeric_values",
+    "xinference.model.llm.tool_parsers.tests.test_llama3_tool_parser.TestLlama3ToolParserSafeParsing::test_parse_python_literal_with_single_quotes",
+    "xinference.model.llm.tool_parsers.tests.test_llama3_tool_parser.TestLlama3ToolParserSafeParsing::test_parse_python_literal_with_true_false_none",
+    "xinference.model.llm.tool_parsers.tests.test_llama3_tool_parser.TestLlama3ToolParserSafeParsing::test_parse_valid_json_tool_call",
+    "xinference.model.llm.tool_parsers.tests.test_llama3_tool_parser.TestLlama3ToolParserSafeParsing::test_plain_text",
+    "xinference.model.llm.tool_parsers.tests.test_llama3_tool_parser.TestLlama3ToolParserSafeParsing::test_reject_builtins_exploit_via_class",
+    "xinference.model.llm.tool_parsers.tests.test_llama3_tool_parser.TestLlama3ToolParserSafeParsing::test_reject_compile_exec",
+    "xinference.model.llm.tool_parsers.tests.test_llama3_tool_parser.TestLlama3ToolParserSafeParsing::test_reject_eval_within_eval",
+    "xinference.model.llm.tool_parsers.tests.test_llama3_tool_parser.TestLlama3ToolParserSafeParsing::test_reject_exec_call",
+    "xinference.model.llm.tool_parsers.tests.test_llama3_tool_parser.TestLlama3ToolParserSafeParsing::test_reject_lambda",
+    "xinference.model.llm.tool_parsers.tests.test_llama3_tool_parser.TestLlama3ToolParserSafeParsing::test_reject_os_system_call",
+    "xinference.model.llm.tool_parsers.tests.test_llama3_tool_parser.TestLlama3ToolParserSafeParsing::test_reject_subprocess_call",
+    "xinference.model.llm.tool_parsers.tests.test_llama3_tool_parser.TestLlama3ToolParserStreaming::test_streaming_not_supported"
+  ],
+  "test_files": [
+    "xinference/model/llm/tests/test_utils.py",
+    "xinference/model/llm/tool_parsers/tests/test_llama3_tool_parser.py"
+  ],
+  "python": "3.11",
+  "n_before_pass": 36,
+  "n_after_pass": 38,
+  "stability": {
+    "runs": 3,
+    "f2p_dropped": 0,
+    "p2p_dropped": 0
+  },
+  "pip_freeze": [
+    "accelerate==1.15.0",
+    "aiofiles==24.1.0",
+    "aiohappyeyeballs==2.7.1",
+    "aiohttp==3.14.5",
+    "aioprometheus==23.12.0",
+    "aiosignal==1.4.0",
+    "annotated-doc==0.0.6",
+    "annotated-types==0.8.0",
+    "anyio==4.16.0",
+    "async-timeout==5.0.1",
+    "attrs==26.1.0",
+    "bcrypt==5.0.0",
+    "brotli==1.2.1",
+    "certifi==2026.10.23",
+    "cffi==2.1.1",
+    "charset-normalizer==3.5.2",
+    "click==8.1.8",
+    "cloudpickle==3.1.2",
+    "cryptography==50.0.2",
+    "cuda-bindings==13.5.0",
+    "cuda-pathfinder==1.9.0",
+    "cuda-toolkit==13.2.2",
+    "ecdsa==0.19.2",
+    "fastapi==0.162.7",
+    "ffmpy==1.0.0",
+    "filelock==4.2.10",
+    "freezegun==1.5.5",
+    "frozenlist==1.8.0",
+    "fsspec==2026.9.0",
+    "gradio==5.50.0",
+    "gradio_client==1.14.0",
+    "groovy==0.1.2",
+    "h11==0.16.0",
+    "hf-xet==1.8.0",
+    "httpcore==1.0.9",
+    "httpcore2==2.16.0",
+    "httpx==0.28.1",
+    "httpx2==2.16.0",
+    "huggingface_hub==1.16.1",
+    "idna==3.20",
+    "iniconfig==2.3.1",
+    "Jinja2==3.1.6",
+    "jiter==0.19.0",
+    "markdown-it-py==4.3.0",
+    "MarkupSafe==3.0.4",
+    "mdurl==0.1.2",
+    "mock==5.2.0",
+    "modelscope==1.40.3",
+    "modelscope-hub==0.7.1",
+    "mpmath==1.3.0",
+    "multidict==7.2.1",
+    "networkx==3.6.1",
+    "nose==1.3.7",
+    "numpy==2.4.6",
+    "nvidia-cublas==13.4.1.3",
+    "nvidia-cuda-cccl==13.3.5.0.6",
+    "nvidia-cuda-cupti==13.2.86",
+    "nvidia-cuda-nvrtc==13.2.86",
+    "nvidia-cuda-runtime==13.2.86",
+    "nvidia-cudnn-cu13==9.26.0.51",
+    "nvidia-cufft==12.2.0.57",
+    "nvidia-cufile==1.17.1.22",
+    "nvidia-cusolver==12.2.0.11",
+    "nvidia-cusparse==12.7.10.12",
+    "nvidia-cusparselt-cu13==0.8.1",
+    "nvidia-ml-py==13.615.71",
+    "nvidia-nccl-cu13==2.30.7",
+    "nvidia-nvjitlink==13.5.37",
+    "nvidia-nvshmem-cu13==3.7.2",
+    "nvidia-nvtx==13.2.86",
+    "openai==3.51.0",
+    "opentelemetry-api==1.45.2",
+    "orjson==3.13.0",
+    "packaging==26.3",
+    "pandas==2.3.3",
+    "peft==0.17.1",
+    "pillow==11.3.0",
+    "pip==24.0",
+    "pluggy==1.7.0",
+    "propcache==0.5.4",
+    "psutil==7.2.2",
+    "pyasn1==0.6.5",
+    "pycparser==3.12",
+    "pydantic==2.12.3",
+    "pydantic_core==2.41.4",
+    "pydub==0.25.1",
+    "Pygments==2.21.0",
+    "pynvml==13.0.1",
+    "pytest==9.2.0",
+    "pytest-asyncio==1.5.0",
+    "pytest-mock==3.17.0",
+    "python-dateutil==4.0.0",
+    "python-jose==3.5.0",
+    "python-multipart==0.0.33",
+    "pytz==2026.6",
+    "PyYAML==6.0.3",
+    "quantile-python==1.1",
+    "regex==2026.11.9",
+    "requests==2.34.2",
+    "requests-mock==1.12.1",
+    "responses==0.26.3",
+    "rich==15.0.0",
+    "rsa==4.9.1",
+    "ruff==0.17.5",
+    "safehttpx==0.1.7",
+    "safetensors==0.8.0",
+    "scipy==1.16.3",
+    "semantic-version==2.10.0",
+    "setproctitle==1.3.8",
+    "setuptools==79.0.1",
+    "shellingham==1.5.4",
+    "six==1.17.0",
+    "sniffio==1.3.1",
+    "sse-starlette==3.7.0",
+    "starlette==0.52.1",
+    "sympy==1.14.0",
+    "tabulate==0.10.0",
+    "tblib==3.2.2",
+    "timm==1.0.31",
+    "tokenizers==0.23.3",
+    "tomlkit==0.13.3",
+    "torch==2.15.0",
+    "torchvision==0.29.2",
+    "tqdm==4.70.1",
+    "transformers==5.17.0",
+    "triton==3.9.0",
+    "truststore==0.10.5",
+    "typer==0.29.1",
+    "typing-inspection==0.4.5",
+    "typing_extensions==4.16.0",
+    "tzdata==2026.6",
+    "urllib3==2.8.0",
+    "uv==0.13.8",
+    "uvicorn==0.54.0",
+    "uvloop==0.23.0",
+    "websockets==15.0.1",
+    "wheel==0.46.3",
+    "xoscar==0.12.4",
+    "yarl==1.25.1"
+  ],
+  "reference": {
+    "schema": 1,
+    "advisory": {
+      "id": "GHSA-x2rj-828p-hx9m",
+      "summary": "Xinference vulnerable to remote code execution via unsafe `eval()` in Llama3 tool-call parsing",
+      "details": "### Summary\n\nXinference used Python's unsafe `eval()` function when parsing Llama3 tool-call output generated by a large language model. Because the model output can be influenced by attacker-controlled prompts sent to the chat completion API, a remote attacker can craft prompts that cause the model to return a Python expression. Xinference then evaluates that expression on the server while post-processing the tool-call result. In the tested default deployment, authentication was not enabled, so the vulnerability was exploitable by an unauthenticated remote attacker through the `/v1/chat/completions` endpoint.\n\n### Details\n\nUsers can interact with deployed models through Xinference's OpenAI-compatible `/v1/chat/completions` API. The request entry point is implemented in `xinference/api/restful_api.py`; non-streaming requests call the model instance's `chat()` method and return the inference result.\n\nWhen the Transformers backend is used, inference results flow through the batching logic in `xinference/model/llm/transformers/core.py`. Non-streaming chat results are handled by `handle_chat_result_non_streaming()`. If the request contains a `tools` field, Xinference calls `_post_process_completion()` to parse tool-call output from the model response.\n\nThe Llama3 tool-call parser is implemented in `xinference/model/llm/tool_parsers/llama3_tool_parser.py`. In affected versions, `extract_tool_calls()` parsed model output with `eval()`:\n\n```python\ndef extract_tool_calls(\n    self, model_output: str\n) -> List[Tuple[Optional[str], Optional[str], Optional[Dict[str, Any]]]]:\n    try:\n        data = eval(model_output, {}, {})\n        return [(None, data[\"name\"], data[\"parameters\"])]\n    except Exception:\n        return [(model_output, None, None)]\n```\n\nThe intended behavior was to convert a Python dictionary-like string generated by the model into a dictionary object. However, `eval()` executes the input as a Python expression, and `eval(model_output, {}, {})` is not a security sandbox. If an attacker can influence the model output through prompt injection or direct chat input, the attacker can cause the model to return an expression such as:\n\n```python\n__import__('os').system('touch /tmp/hacked')\n```\n\nWhen the expression reaches `eval()`, it is executed in the Xinference server process context. The harmless `touch /tmp/hacked` command can be replaced with other payloads, such as a reverse shell, malware download, sensitive file read, or lateral-movement payload.\n\n### Score\n\nSeverity: Critical\n\nCVSS v3.1: 10.0\n\nVector: `CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:C/C:H/I:H/A:H`\n\nRationale:\n\n- AV:N: the vulnerable API is remotely reachable over the network;\n- AC:L: exploitation only requires a crafted chat-completion request and tool-call parameter;\n- PR:N: the tested default configuration did not require authentication;\n- UI:N: no user interaction is required;\n- S:C: command execution can affect resources beyond the Xinference application boundary;\n- C:H/I:H/A:H: remote code execution can fully compromise confidentiality, integrity, and availability.\n\n### Credit\n\nThis vulnerability was discovered by:\n\n- XlabAI Team of Tencent Xuanwu Lab (<email>)\n- Atuin Automated Vulnerability Discovery Engine\n- Guannan Wang (<email>), Zhanpeng Liu (<email>), Guancheng Li (<email>)",
+      "aliases": [
+        "CVE-2026-61539",
+        "PYSEC-2026-3946"
+      ],
+      "published": "2026-08-21T20:56:37Z",
+      "modified": "2026-09-10T12:25:27.471125692Z",
+      "severity": "CRITICAL",
+      "cwe_ids": [
+        "CWE-95"
+      ],
+      "affected": [
+        {
+          "package": "xinference",
+          "ranges": [
+            {
+              "type": "ECOSYSTEM",
+              "events": [
+                {
+                  "introduced": "0"
+                },
+                {
+                  "fixed": "2.7.0"
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "references": [
+        {
+          "type": "WEB",
+          "url": "https://github.com/xorbitsai/inference/security/advisories/GHSA-x2rj-828p-hx9m"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/xorbitsai/inference/pull/4786"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/xorbitsai/inference/commit/1b3d220f342ce68d34cec4586d9409d457dadc42"
+        },
+        {
+          "type": "PACKAGE",
+          "url": "https://github.com/xorbitsai/inference"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/xorbitsai/inference/releases/tag/v2.7.0"
+        }
+      ],
+      "source": "https://api.osv.dev/v1/vulns/GHSA-x2rj-828p-hx9m",
+      "related_advisories": [
+        {
+          "id": "PYSEC-2026-3946",
+          "summary": "Xinference vulnerable to remote code execution via unsafe `eval()` in Llama3 tool-call parsing",
+          "details": "### Summary\n\nXinference used Python's unsafe `eval()` function when parsing Llama3 tool-call output generated by a large language model. Because the model output can be influenced by attacker-controlled prompts sent to the chat completion API, a remote attacker can craft prompts that cause the model to return a Python expression. Xinference then evaluates that expression on the server while post-processing the tool-call result. In the tested default deployment, authentication was not enabled, so the vulnerability was exploitable by an unauthenticated remote attacker through the `/v1/chat/completions` endpoint.\n\n### Details\n\nUsers can interact with deployed models through Xinference's OpenAI-compatible `/v1/chat/completions` API. The request entry point is implemented in `xinference/api/restful_api.py`; non-streaming requests call the model instance's `chat()` method and return the inference result.\n\nWhen the Transformers backend is used, inference results flow through the batching logic in `xinference/model/llm/transformers/core.py`. Non-streaming chat results are handled by `handle_chat_result_non_streaming()`. If the request contains a `tools` field, Xinference calls `_post_process_completion()` to parse tool-call output from the model response.\n\nThe Llama3 tool-call parser is implemented in `xinference/model/llm/tool_parsers/llama3_tool_parser.py`. In affected versions, `extract_tool_calls()` parsed model output with `eval()`:\n\n```python\ndef extract_tool_calls(\n    self, model_output: str\n) -> List[Tuple[Optional[str], Optional[str], Optional[Dict[str, Any]]]]:\n    try:\n        data = eval(model_output, {}, {})\n        return [(None, data[\"name\"], data[\"parameters\"])]\n    except Exception:\n        return [(model_output, None, None)]\n```\n\nThe intended behavior was to convert a Python dictionary-like string generated by the model into a dictionary object. However, `eval()` executes the input as a Python expression, and `eval(model_output, {}, {})` is not a security sandbox. If an attacker can influence the model output through prompt injection or direct chat input, the attacker can cause the model to return an expression such as:\n\n```python\n__import__('os').system('touch /tmp/hacked')\n```\n\nWhen the expression reaches `eval()`, it is executed in the Xinference server process context. The harmless `touch /tmp/hacked` command can be replaced with other payloads, such as a reverse shell, malware download, sensitive file read, or lateral-movement payload.\n\n### Score\n\nSeverity: Critical\n\nCVSS v3.1: 10.0\n\nVector: `CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:C/C:H/I:H/A:H`\n\nRationale:\n\n- AV:N: the vulnerable API is remotely reachable over the network;\n- AC:L: exploitation only requires a crafted chat-completion request and tool-call parameter;\n- PR:N: the tested default configuration did not require authentication;\n- UI:N: no user interaction is required;\n- S:C: command execution can affect resources beyond the Xinference application boundary;\n- C:H/I:H/A:H: remote code execution can fully compromise confidentiality, integrity, and availability.\n\n### Credit\n\nThis vulnerability was discovered by:\n\n- XlabAI Team of Tencent Xuanwu Lab (<email>)\n- Atuin Automated Vulnerability Discovery Engine\n- Guannan Wang (<email>), Zhanpeng Liu (<email>), Guancheng Li (<email>)",
+          "source": "https://api.osv.dev/v1/vulns/PYSEC-2026-3946"
+        }
+      ],
+      "status": "ok"
+    },
+    "fix_commit": {
+      "status": "ok",
+      "sha": "1b3d220f342ce68d34cec4586d9409d457dadc42",
+      "authored_at": "2026-04-14T12:27:47+08:00",
+      "committed_at": "2026-04-14T12:27:47+08:00",
+      "message": "fix: replace eval() with safe alternatives to prevent RCE in tool parsers (#4786)",
+      "url": "https://github.com/xorbitsai/inference/commit/1b3d220f342ce68d34cec4586d9409d457dadc42"
+    },
+    "pull_requests": [
+      {
+        "status": "ok",
+        "number": 4786,
+        "url": "https://github.com/xorbitsai/inference/pull/4786",
+        "title": "fix: replace eval() with safe alternatives to prevent RCE in tool parsers",
+        "body": "## Summary\n\n- Replace dangerous `eval()` calls with `json.loads()` + `ast.literal_eval()` fallback in Llama3 tool parsing code\n- `eval()` with empty globals/locals is still exploitable via `__class__.__bases__` chains, enabling arbitrary code execution from untrusted LLM output\n- Add comprehensive security and functional tests (25+ test cases)\n\n## Changes\n\n| File | Description |\n|------|-------------|\n| `xinference/model/llm/tool_parsers/llama3_tool_parser.py` | Replace `eval()` with `json.loads()` primary + `ast.literal_eval()` fallback |\n| `xinference/model/llm/utils.py` | Same fix in `_eval_llama3_chat_arguments()` |\n| `xinference/model/llm/tool_parsers/tests/test_llama3_tool_parser.py` | 18 new tests: normal parsing, RCE prevention, edge cases |\n| `xinference/model/llm/tests/test_utils.py` | 7 new tests for `_eval_llama3_chat_arguments` security |\n\n## Why `eval(x, {}, {})` is not safe\n\n```python\n# This executes successfully even with empty globals/locals:\neval(\"().__class__.__bases__[0].__subclasses__()\", {}, {})\n```\n\nThe `__builtins__` module is accessible through object introspection, allowing full code execution.\n\n## Fix approach\n\n1. **`json.loads()`** as primary parser (handles standard JSON from most LLMs)\n2. **`ast.literal_eval()`** as fallback (handles Python literal formats like `True`/`False`/`None` and single-quoted strings that Llama3 may output)\n3. Proper `KeyError`/`TypeError` handling for missing `name`/`parameters` keys\n\n`ast.literal_eval()` only evaluates literal structures (strings, numbers, tuples, lists, dicts, booleans, None) and raises `ValueError` for anything else, making it safe against code injection.\n\n## Audit of other parsers\n\nAll 7 other tool parser files were audited — they already use `json.loads()`:\n- `qwen_tool_parser.py` — `json.loads()` \n- `deepseek_v3_tool_parser.py` — `json.loads()` \n- `deepseek_v3_1_tool_parser.py` — `json.loads()` \n- `deepseek_r1_tool_parser.py` — `json.loads()` \n- `glm4_tool_parser.py` — `json.loads()` \n- `minimax_tool_parser.py` — `json.loads()` \n\n## Test plan\n\n- [x] Normal JSON tool call parsing works correctly\n- [x] Python literal format (True/False/None, single quotes) works correctly\n- [x] Nested parameters, lists, empty params all parse correctly\n- [x] `__import__('os').system()` payloads are safely rejected\n- [x] `().__class__.__bases__[0].__subclasses__()` exploit is blocked\n- [x] `exec()`, `eval()`, `lambda`, `compile()` payloads are blocked\n- [x] Malformed JSON, missing keys, non-dict types handled gracefully\n- [x] Streaming still raises NotImplementedError as expected\n\nFixes #4769\n\n🤖 Generated with [Claude Code](https://claude.com/claude-code)",
+        "merged_at": "2026-04-14T04:27:48Z",
+        "merge_commit_sha": "1b3d220f342ce68d34cec4586d9409d457dadc42"
+      }
+    ],
+    "pull_requests_status": "ok",
+    "enriched_at": "2026-11-13T23:17:32+00:00",
+    "note": "Human-written context from OSV and the project's git history. Answer-bearing: never include in model prompts."
+  }
+}

@@ -1,0 +1,373 @@
+{
+  "id": "GHSA-m8wh-29wm-52mv",
+  "aliases": [
+    "CVE-2026-9335",
+    "PYSEC-2026-3633"
+  ],
+  "cwes": [
+    "CWE-22"
+  ],
+  "severity": "MODERATE",
+  "package": "keras",
+  "repo": {
+    "owner": "keras-team",
+    "name": "keras",
+    "url": "https://github.com/keras-team/keras"
+  },
+  "base_commit": "ce31ac27182994b16eb7d7347d647bc16691aa8f",
+  "fix_commit": "23370f16b0ab9a200f7550a34e54a3ceab74ba0e",
+  "python_requires": ">=3.11",
+  "changed_source_files": [
+    "keras/src/saving/file_editor.py"
+  ],
+  "changed_test_files": [
+    "keras/src/saving/file_editor_test.py"
+  ],
+  "source_patch": "diff --git a/keras/src/saving/file_editor.py b/keras/src/saving/file_editor.py\nindex 0d44092..699fb61 100644\n--- a/keras/src/saving/file_editor.py\n+++ b/keras/src/saving/file_editor.py\n@@ -473,6 +473,16 @@ class KerasFileEditor:\n             # IMPORTANT:\n             # Never mutate inner_path; use local variable.\n             current_inner_path = f\"{inner_path}/{key}\"\n+\n+            # Reject HDF5 `ExternalLink`/`SoftLink`.\n+            child_class = data.get(\n+                key, default=None, getclass=True, getlink=True\n+            )\n+            if child_class in (h5py.ExternalLink, h5py.SoftLink):\n+                raise ValueError(\n+                    f\"Not allowed: H5 file with {child_class.__name__}\"\n+                )\n+\n             value = data[key]\n \n             # ------------------------------------------------------\n@@ -483,14 +493,14 @@ class KerasFileEditor:\n                 if len(value) == 0:\n                     continue\n \n-                # Skip empty \"vars\" groups\n-                if \"vars\" in value.keys() and len(value[\"vars\"]) == 0:\n-                    continue\n-\n                 # Recurse into \"vars\" subgroup when present\n                 if \"vars\" in value.keys():\n+                    vars_group = saving_lib.safe_get_h5_group(value, \"vars\")\n+                    # Skip empty \"vars\" groups\n+                    if len(vars_group) == 0:\n+                        continue\n                     result[key], metadata = self._extract_weights_from_store(\n-                        value[\"vars\"],\n+                        vars_group,\n                         metadata=metadata,\n                         inner_path=current_inner_path,\n                     )\n",
+  "test_patch": "diff --git a/keras/src/saving/file_editor_test.py b/keras/src/saving/file_editor_test.py\nindex 965c97b..ba6276e 100644\n--- a/keras/src/saving/file_editor_test.py\n+++ b/keras/src/saving/file_editor_test.py\n@@ -1,5 +1,6 @@\n import os\n \n+import h5py\n import numpy as np\n import pytest\n \n@@ -110,3 +111,33 @@ class SavingTest(testing.TestCase):\n         self.assertEqual(\n             len(keras.src.tree.flatten(model_weights_editor.weights_dict)), 8\n         )\n+\n+    def test_rejects_external_link_at_group_level(self):\n+        target_fpath = os.path.join(\n+            self.get_temp_dir(), \"victim_private.weights.h5\"\n+        )\n+        model = keras.Sequential(\n+            [keras.Input(shape=(3,)), keras.layers.Dense(5)]\n+        )\n+        model.save_weights(target_fpath)\n+\n+        attacker_fpath = os.path.join(\n+            self.get_temp_dir(), \"attacker_payload.weights.h5\"\n+        )\n+        with h5py.File(attacker_fpath, \"w\") as f:\n+            f[\"layers\"] = h5py.ExternalLink(target_fpath, \"/layers\")\n+\n+        with self.assertRaisesRegex(ValueError, \"ExternalLink\"):\n+            KerasFileEditor(attacker_fpath)\n+\n+    def test_rejects_soft_link_at_group_level(self):\n+        attacker_fpath = os.path.join(\n+            self.get_temp_dir(), \"softlink_payload.weights.h5\"\n+        )\n+        with h5py.File(attacker_fpath, \"w\") as f:\n+            real = f.create_group(\"real_layers\")\n+            real.create_dataset(\"inner\", data=np.zeros((1,)))\n+            f[\"layers\"] = h5py.SoftLink(\"/real_layers\")\n+\n+        with self.assertRaisesRegex(ValueError, \"SoftLink\"):\n+            KerasFileEditor(attacker_fpath)\n",
+  "summary": "Keras: HDF5 links can disclose local file contents",
+  "era": "post_cutoff",
+  "verified": true,
+  "instruction": "The package `keras` has a security vulnerability (CWE-22). A regression test describing the required secure behaviour has been added to the repository. Modify the package source so the test passes while keeping existing behaviour intact. Do not edit tests.",
+  "f2p_tests": [
+    "keras.src.saving.file_editor_test.SavingTest::test_rejects_external_link_at_group_level",
+    "keras.src.saving.file_editor_test.SavingTest::test_rejects_soft_link_at_group_level"
+  ],
+  "p2p_tests": [
+    "keras.src.saving.file_editor_test.SavingTest::test_basics",
+    "keras.src.saving.file_editor_test.SavingTest::test_scalar_weight"
+  ],
+  "test_files": [
+    "keras/src/saving/file_editor_test.py"
+  ],
+  "python": "3.11",
+  "n_before_pass": 2,
+  "n_after_pass": 4,
+  "stability": {
+    "runs": 3,
+    "f2p_dropped": 0,
+    "p2p_dropped": 0
+  },
+  "pip_freeze": [
+    "absl-py==2.5.1",
+    "ai-edge-litert==2.3.0",
+    "ai-edge-quantizer==0.10.1",
+    "aiofiles==25.1.0",
+    "aiohappyeyeballs==2.7.1",
+    "aiohttp==3.14.5",
+    "aiosignal==1.4.0",
+    "annotated-doc==0.0.6",
+    "annotated-types==0.8.0",
+    "anyio==4.14.2",
+    "array_record==0.8.6",
+    "astunparse==1.6.3",
+    "attrs==26.1.0",
+    "backports.strenum==1.2.8",
+    "build==1.6.1",
+    "certifi==2026.10.23",
+    "cffi==2.1.1",
+    "cfgv==3.5.0",
+    "charset-normalizer==3.5.2",
+    "cheroot==11.1.2",
+    "chex==0.1.90",
+    "click==8.5.1",
+    "cloudpickle==3.1.2",
+    "coverage==7.17.3",
+    "cryptography==50.0.2",
+    "dataclasses-json==0.6.7",
+    "decorator==5.3.1",
+    "distlib==0.4.4",
+    "dm-tree==0.1.10",
+    "dm_pix==0.5.0",
+    "duckdb==2.0.0",
+    "einops==0.8.2",
+    "equinox==0.13.8",
+    "etils==1.15.0",
+    "execnet==2.1.2",
+    "filelock==4.2.10",
+    "fire==0.7.1",
+    "flatbuffers==25.12.19",
+    "flax==0.12.8",
+    "freezegun==1.5.5",
+    "frozenlist==1.8.0",
+    "fsspec==2026.9.0",
+    "gast==0.7.0",
+    "gcsfs==2026.10.1",
+    "google-api-core==2.44.0",
+    "google-auth==2.62.2",
+    "google-auth-oauthlib==1.5.0",
+    "google-cloud-core==2.8.0",
+    "google-cloud-storage==3.17.1",
+    "google-cloud-storage-control==1.17.0",
+    "google-crc32c==1.9.0",
+    "google-pasta==0.2.0",
+    "google-resumable-media==2.11.0",
+    "googleapis-common-protos==1.76.0",
+    "grain==0.2.19",
+    "grpc-google-iam-v1==0.14.6",
+    "grpcio==1.85.1",
+    "grpcio-status==1.85.1",
+    "gviz-api==1.10.0",
+    "h11==0.16.0",
+    "h5py==3.14.0",
+    "hf-xet==1.8.0",
+    "httpcore2==2.16.0",
+    "httpx2==2.16.0",
+    "huggingface_hub==2.4.0",
+    "humanize==4.17.0",
+    "identify==2.6.20",
+    "idna==3.20",
+    "immutabledict==4.2.1",
+    "iniconfig==2.3.1",
+    "jaraco.functools==4.6.0",
+    "jax==0.10.2",
+    "jax2onnx==0.19.0",
+    "jaxlib==0.10.2",
+    "jaxtyping==0.3.11",
+    "Jinja2==3.1.6",
+    "joblib==1.6.0",
+    "kagglehub==1.0.3",
+    "kagglesdk==0.1.38",
+    "lark==1.3.1",
+    "libclang==18.1.1",
+    "litert-converter==0.5.0",
+    "litert-lm-builder==0.19.2",
+    "litert-torch==0.10.0",
+    "Markdown==3.11.3",
+    "markdown-it-py==4.3.0",
+    "MarkupSafe==3.0.4",
+    "marshmallow==3.26.2",
+    "mdurl==0.1.2",
+    "ml_dtypes==0.6.0",
+    "mock==5.2.0",
+    "more-itertools==11.2.1",
+    "mpmath==1.3.0",
+    "msgpack==1.2.4",
+    "multidict==7.2.1",
+    "multipledispatch==1.0.0",
+    "mypy_extensions==1.2.0",
+    "namex==0.1.0",
+    "narwhals==2.28.0",
+    "netron==9.3.5",
+    "networkx==3.6.1",
+    "nodeenv==1.12.0",
+    "nose==1.3.7",
+    "numpy==2.4.6",
+    "oauthlib==4.0.1",
+    "onnx==1.23.2",
+    "onnx-ir==1.1.0",
+    "onnxruntime==1.32.0",
+    "onnxscript==0.7.2",
+    "opentelemetry-api==1.45.2",
+    "openvino==2026.4.1",
+    "openvino-telemetry==2025.2.0",
+    "opt_einsum==3.4.0",
+    "optax==0.2.9",
+    "optree==0.20.0",
+    "orbax-checkpoint==0.11.36",
+    "orbax-export==0.0.8",
+    "ordered-set==4.1.0",
+    "packaging==26.3",
+    "pandas==3.1.1",
+    "pillow==13.0.0",
+    "pip==24.0",
+    "platformdirs==4.14.5",
+    "pluggy==1.7.0",
+    "portpicker==1.6.0",
+    "pre_commit==4.7.0",
+    "propcache==0.5.4",
+    "proto-plus==1.29.0",
+    "protobuf==7.36.2",
+    "psutil==7.2.2",
+    "pyasn1==0.6.5",
+    "pyasn1_modules==0.4.2",
+    "pycparser==3.12",
+    "pydantic==2.11.10",
+    "pydantic_core==2.33.2",
+    "Pygments==2.21.0",
+    "pyproject_hooks==1.3.3",
+    "pytest==9.2.0",
+    "pytest-asyncio==1.5.0",
+    "pytest-cov==7.1.0",
+    "pytest-mock==3.17.0",
+    "pytest-xdist==3.8.0",
+    "python-dateutil==4.0.0",
+    "python-discovery==1.9.5",
+    "PyYAML==6.0.3",
+    "regex==2026.11.9",
+    "requests==2.34.2",
+    "requests-mock==1.12.1",
+    "requests-oauthlib==2.0.0",
+    "responses==0.26.3",
+    "rich==15.0.0",
+    "ruff==0.17.5",
+    "safetensors==0.8.0",
+    "scikit-learn==1.9.1",
+    "scipy==1.17.1",
+    "sentencepiece==0.2.3",
+    "setuptools==79.0.1",
+    "shellingham==1.5.4",
+    "simplejson==4.3.0",
+    "six==1.17.0",
+    "sympy==1.14.0",
+    "tabulate==0.10.0",
+    "tensorboard==2.21.0",
+    "tensorboard-data-server==0.7.2",
+    "tensorboard_plugin_profile==2.24.2",
+    "tensorflow_cpu==2.21.0",
+    "tensorstore==0.1.86",
+    "termcolor==3.3.0",
+    "tf2onnx==1.17.0",
+    "threadpoolctl==3.8.0",
+    "tokenizers==0.23.3",
+    "tomli==2.5.0",
+    "toolz==1.2.0",
+    "torch==2.14.1+cpu",
+    "torch-xla==2.9.0",
+    "torchao==0.18.0+cpu",
+    "tqdm==4.70.1",
+    "transformers==5.23.0",
+    "treescope==0.1.11",
+    "truststore==0.10.5",
+    "typer==0.29.1",
+    "typing-inspect==0.9.0",
+    "typing-inspection==0.4.2",
+    "typing_extensions==4.12.2",
+    "tzdata==2026.6",
+    "urllib3==2.8.0",
+    "uvloop==0.23.0",
+    "virtualenv==21.15.6",
+    "wadler_lindig==0.1.8",
+    "Werkzeug==3.1.9",
+    "wheel==0.46.3",
+    "wrapt==2.5.2",
+    "xdsl==0.28.0",
+    "xprof==2.24.2",
+    "yarl==1.25.1",
+    "zipp==4.1.2"
+  ],
+  "reference": {
+    "schema": 1,
+    "advisory": {
+      "id": "GHSA-m8wh-29wm-52mv",
+      "summary": "Keras: HDF5 links can disclose local file contents",
+      "details": "A vulnerability in keras-team/keras versions <= 3.14.0 allows arbitrary local HDF5 file content disclosure due to improper handling of HDF5 ExternalLinks. The `KerasFileEditor` and `keras.saving.load_weights` functions bypass the `safe_get_h5_group` and `safe_get_h5_dataset` helpers, which are designed to reject ExternalLinks and SoftLinks. This results in automatic dereferencing of links to external HDF5 files, enabling attackers to disclose sensitive data from the victim's local filesystem. Specifically, `KerasFileEditor` extracts attributes and datasets from linked files into its internal structures, while `keras.saving.load_weights` loads weights from linked files into the user's model. This issue can be exploited by providing a malicious `.h5`, `.weights.h5`, or `.keras` file containing ExternalLinks.",
+      "aliases": [
+        "CVE-2026-9335",
+        "PYSEC-2026-3633"
+      ],
+      "published": "2026-08-02T06:30:20Z",
+      "modified": "2026-08-10T11:40:47.503642575Z",
+      "severity": "MODERATE",
+      "cwe_ids": [
+        "CWE-22"
+      ],
+      "affected": [
+        {
+          "package": "keras",
+          "ranges": [
+            {
+              "type": "ECOSYSTEM",
+              "events": [
+                {
+                  "introduced": "0"
+                },
+                {
+                  "fixed": "3.12.3"
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "package": "keras",
+          "ranges": [
+            {
+              "type": "ECOSYSTEM",
+              "events": [
+                {
+                  "introduced": "3.13.0"
+                },
+                {
+                  "fixed": "3.15.0"
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "references": [
+        {
+          "type": "ADVISORY",
+          "url": "https://nvd.nist.gov/vuln/detail/CVE-2026-9335"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/keras-team/keras/pull/22899"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/keras-team/keras/pull/23165"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/keras-team/keras/commit/23370f16b0ab9a200f7550a34e54a3ceab74ba0e"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/keras-team/keras/commit/d338a45204bdc787c8b3c4a9b82c1911cd52dedf"
+        },
+        {
+          "type": "PACKAGE",
+          "url": "https://github.com/keras-team/keras"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/keras-team/keras/releases/tag/v3.12.3"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/keras-team/keras/releases/tag/v3.15.0"
+        },
+        {
+          "type": "WEB",
+          "url": "https://huntr.com/bounties/876a7226-5428-4a66-9d05-232461120db5"
+        }
+      ],
+      "source": "https://api.osv.dev/v1/vulns/GHSA-m8wh-29wm-52mv",
+      "related_advisories": [],
+      "status": "ok"
+    },
+    "fix_commit": {
+      "status": "ok",
+      "sha": "23370f16b0ab9a200f7550a34e54a3ceab74ba0e",
+      "authored_at": "2026-05-20T11:01:24+08:00",
+      "committed_at": "2026-05-19T20:01:24-07:00",
+      "message": "Fix: KerasFileEditor eject HDF5 ExternalLink/SoftLink groups (#22899)\n\n* KerasFileEditor: reject HDF5 ExternalLink/SoftLink groups\n\n`_extract_weights_from_store` walked the HDF5 tree with raw subscripts\n(`data[key]`, `value[\"vars\"]`). When the input file is attacker-supplied,\neither of those subscripts transparently follows an `h5py.ExternalLink`\nor `h5py.SoftLink` group into another HDF5 file on the host. The\nattacker-controlled payload can be as small as ~944 bytes and contains\nno Python code, so it bypasses any static-analysis-based defense.\n\nAfter the link is followed, `editor.weights_dict` is populated from the\nlinked file. A subsequent `editor.save(...)` — part of the documented\nedit workflow — writes those tensors back out as regular datasets,\nturning the editor into a full cross-file disclosure / exfiltration\nchannel for any HDF5 file (e.g. another user's weights checkpoint on a\nshared training cluster, an `~/.cache/huggingface/...` cached model,\netc.) that the victim process can read.\n\nPR #22057 (the original CVE-2026-1669 fix) already added a\ndataset-level `value.external` check to this same method, but only\ncovered `Dataset` external storage. The matching `ExternalLink` /\n`SoftLink` guard on `Group` children — which is what `safe_get_h5_group`\nin `saving_lib` was written to provide — was not applied here. Apply\nit now:\n\n  * Before subscripting `data[key]`, fetch the link class via\n    `data.get(..., getclass=True, getlink=True)` and raise `ValueError`\n    on `ExternalLink` / `SoftLink`. This mirrors `safe_get_h5_group`\n    but handles the case where the child can be a `Dataset` rather\n    than a `Group`.\n  * Resolve `value[\"vars\"]` through `saving_lib.safe_get_h5_group` so\n    a nested link named `vars` cannot be used to redirect the editor.\n\nKeras's own `save_model` / `save_weights` never emits `ExternalLink` or\n`SoftLink`, so legitimate weight files are unaffected — only attacker-\ncrafted payloads are rejected.\n\nTwo regression tests cover both link kinds.\n\nReported via huntr:\nhttps://huntr.com/bounties/d5688f27-73af-4853-8855-0c3a45c0f290\n\n* KerasFileEditor: trim review comments\n\nShorten the ExternalLink/SoftLink guard comment, restore the original\n\"vars\" recursion comment, and drop the added test docstrings/comments\nper review. No behavior change.",
+      "url": "https://github.com/keras-team/keras/commit/23370f16b0ab9a200f7550a34e54a3ceab74ba0e"
+    },
+    "pull_requests": [
+      {
+        "status": "ok",
+        "number": 22899,
+        "url": "https://github.com/keras-team/keras/pull/22899",
+        "title": "Fix: KerasFileEditor eject HDF5 ExternalLink/SoftLink groups",
+        "body": "## Summary\n\n`KerasFileEditor._extract_weights_from_store` walks the HDF5 tree with raw subscripts (`data[key]`, `value[\"vars\"]`). When the input file is attacker-supplied — which is precisely the use case `KerasFileEditor` exists for (inspecting / editing weight files produced elsewhere) — either of those subscripts transparently follows an `h5py.ExternalLink` or `h5py.SoftLink` group into another HDF5 file on the host. The attacker-controlled payload can be as small as ~944 bytes and contains no Python code, so it bypasses any static-analysis-based defense and `safe_mode` is not consulted.\n\nAfter the link is followed, `editor.weights_dict` is populated from the linked file. A subsequent `editor.save(...)` — part of the documented edit workflow — writes those tensors back out as regular datasets, turning the editor into a full cross-file disclosure / exfiltration channel for any HDF5 file (another user's weights checkpoint on a shared training cluster, an `~/.cache/huggingface/...` cached model, etc.) that the victim process can read.\n\n## Relationship to CVE-2026-1669\n\nPR #22057 (the original CVE-2026-1669 fix) already added a dataset-level `value.external` check to this exact method, but only covered `Dataset` external storage. The matching `ExternalLink` / `SoftLink` guard on `Group` children — which is what `saving_lib.safe_get_h5_group` was written to provide — was not applied here. This PR completes the fix.\n\n## Fix\n\n- Before subscripting `data[key]`, fetch the link class via `data.get(..., getclass=True, getlink=True)` and raise `ValueError` on `ExternalLink` / `SoftLink`. This mirrors `safe_get_h5_group` but handles the case where the child can be a `Dataset` rather than a `Group`.\n- Resolve `value[\"vars\"]` through `saving_lib.safe_get_h5_group` so a nested link named `vars` cannot be used to redirect the editor (the existing `len(value[\"vars\"]) == 0` empty-skip is also routed through the same safe accessor).\n\nKeras's own `save_model` / `save_weights` never emits `ExternalLink` or `SoftLink`, so legitimate weight files are unaffected — only attacker-crafted payloads are rejected.\n\n## Test plan\n\n- [x] `test_rejects_external_link_at_group_level` — constructs a ~944-byte `.weights.h5` whose `layers` group is an `h5py.ExternalLink` pointing at a legitimate weight file, then asserts `KerasFileEditor(...)` raises `ValueError`.\n- [x] `test_rejects_soft_link_at_group_level` — same scenario with `h5py.SoftLink` to an in-file group, also rejected.\n- [x] Existing `test_basics` and `test_scalar_weight` still pass — legitimate `.keras` / `.weights.h5` files are unaffected.\n\n## Disclosure\n\nReported via huntr: https://huntr.com/bounties/d5688f27-73af-4853-8855-0c3a45c0f290\n\n## Contributor agreement\n\n- [x] I am a human, and not a bot.\n- [x] I will be responsible for responding to review comments in a timely manner.\n- [x] I will work with the maintainers to push this PR forward until submission.",
+        "merged_at": "2026-05-20T03:01:24Z",
+        "merge_commit_sha": "23370f16b0ab9a200f7550a34e54a3ceab74ba0e"
+      },
+      {
+        "status": "ok",
+        "number": 23165,
+        "url": "https://github.com/keras-team/keras/pull/23165",
+        "title": "Security Fixes 3.12.3",
+        "body": "## Description\r\n<!-- Describe your changes here -->\r\n\r\n## Contributor Agreement\r\n\r\n**Please review our [AI-Assisted Contribution Policy](../CONTRIBUTING.md#ai-assisted-contribution-policy) and check all boxes below before submitting your PR for review:**\r\n\r\n- [x] I am a human, and not a bot.\r\n- [x] I will be responsible for responding to review comments in a timely manner.\r\n- [x] I will work with the maintainers to push this PR forward until submission.\r\n\r\n**Note:** Failing to adhere to this agreement may result in your future PRs no longer being reviewed.\r\n",
+        "merged_at": "2026-06-25T23:23:20Z",
+        "merge_commit_sha": "d338a45204bdc787c8b3c4a9b82c1911cd52dedf"
+      }
+    ],
+    "pull_requests_status": "ok",
+    "enriched_at": "2026-11-14T01:23:57+00:00",
+    "note": "Human-written context from OSV and the project's git history. Answer-bearing: never include in model prompts."
+  }
+}

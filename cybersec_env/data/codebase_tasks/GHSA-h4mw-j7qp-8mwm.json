@@ -1,0 +1,322 @@
+{
+  "id": "GHSA-h4mw-j7qp-8mwm",
+  "aliases": [
+    "CVE-2026-96620"
+  ],
+  "cwes": [
+    "CWE-20",
+    "CWE-78",
+    "CWE-88"
+  ],
+  "severity": "CRITICAL",
+  "package": "claude-agent-sdk",
+  "repo": {
+    "owner": "anthropics",
+    "name": "claude-agent-sdk-python",
+    "url": "https://github.com/anthropics/claude-agent-sdk-python"
+  },
+  "base_commit": "af69c0125eb48978631c671d877d0a3c246d210d",
+  "fix_commit": "347a1cb88d7652199399db1b7f914e0a459a6662",
+  "python_requires": ">=3.10",
+  "changed_source_files": [
+    "src/claude_agent_sdk/_internal/transport/subprocess_cli.py"
+  ],
+  "changed_test_files": [
+    "tests/test_session_resume.py",
+    "tests/test_transport.py"
+  ],
+  "source_patch": "diff --git a/src/claude_agent_sdk/_internal/transport/subprocess_cli.py b/src/claude_agent_sdk/_internal/transport/subprocess_cli.py\nindex e9a522d..faaec2d 100644\n--- a/src/claude_agent_sdk/_internal/transport/subprocess_cli.py\n+++ b/src/claude_agent_sdk/_internal/transport/subprocess_cli.py\n@@ -349,11 +349,16 @@ class SubprocessCLITransport(Transport):\n         if self._options.continue_conversation:\n             cmd.append(\"--continue\")\n \n+        # Pass these as --flag=value rather than as two argv tokens. The CLI\n+        # declares --resume with an optional value, so in the two-token form a\n+        # dash-leading value is not bound to the flag and is instead parsed as\n+        # a separate CLI flag -- letting an untrusted value inject arbitrary\n+        # flags. The equals form always binds the value to the flag.\n         if self._options.resume:\n-            cmd.extend([\"--resume\", self._options.resume])\n+            cmd.append(f\"--resume={self._options.resume}\")\n \n         if self._options.session_id:\n-            cmd.extend([\"--session-id\", self._options.session_id])\n+            cmd.append(f\"--session-id={self._options.session_id}\")\n \n         # Handle settings and sandbox: merge sandbox into settings if both are provided\n         settings_value = self._build_settings_value()\n",
+  "test_patch": "diff --git a/tests/test_session_resume.py b/tests/test_session_resume.py\nindex 254eab4..e1098e6 100644\n--- a/tests/test_session_resume.py\n+++ b/tests/test_session_resume.py\n@@ -795,8 +795,8 @@ class TestClientIntegration:\n         cmd = SubprocessCLITransport(\n             prompt=\"x\", options=transport_opts\n         )._build_command()\n-        assert \"--resume\" in cmd\n-        assert cmd[cmd.index(\"--resume\") + 1] == SESSION_ID\n+        assert f\"--resume={SESSION_ID}\" in cmd\n+        assert \"--resume\" not in cmd\n         assert \"--continue\" not in cmd\n \n         # Batcher points at the temp projects dir.\ndiff --git a/tests/test_transport.py b/tests/test_transport.py\nindex d55aa18..999dccd 100644\n--- a/tests/test_transport.py\n+++ b/tests/test_transport.py\n@@ -101,6 +101,48 @@ class TestSubprocessCLITransport:\n         transport = SubprocessCLITransport(prompt=\"test\", options=make_options())\n         assert \"--strict-mcp-config\" not in transport._build_command()\n \n+    def test_build_command_resume_and_session_id(self):\n+        \"\"\"Test that resume and session_id are passed as --flag=value.\"\"\"\n+        session_id = \"8f8b1c0e-2b1e-4a3f-9c2d-5e6f7a8b9c0d\"\n+        transport = SubprocessCLITransport(\n+            prompt=\"Hello\",\n+            options=make_options(resume=\"abc123\", session_id=session_id),\n+        )\n+        cmd = transport._build_command()\n+\n+        assert \"--resume=abc123\" in cmd\n+        assert f\"--session-id={session_id}\" in cmd\n+        # Never emitted as two separate argv tokens.\n+        assert \"--resume\" not in cmd\n+        assert \"--session-id\" not in cmd\n+        assert \"abc123\" not in cmd\n+        assert session_id not in cmd\n+\n+    def test_build_command_resume_and_session_id_do_not_inject_flags(self):\n+        \"\"\"Dash-leading values must not become standalone argv flags.\n+\n+        The CLI declares --resume with an optional value, so in the two-token\n+        form ([\"--resume\", value]) a dash-leading value is parsed as a separate\n+        flag rather than as the option's value. Applications that route\n+        untrusted input into these options would then let an attacker inject\n+        arbitrary CLI flags. The --flag=value form binds the value to the flag,\n+        and the CLI rejects it as an invalid session ID.\n+        \"\"\"\n+        transport = SubprocessCLITransport(\n+            prompt=\"Hello\",\n+            options=make_options(resume=\"--evil\", session_id=\"-r\"),\n+        )\n+        cmd = transport._build_command()\n+\n+        assert \"--resume=--evil\" in cmd\n+        assert \"--session-id=-r\" in cmd\n+        # The injected values never appear as standalone argv tokens...\n+        assert \"--evil\" not in cmd\n+        assert \"-r\" not in cmd\n+        # ...nor do the bare flags that would let the next token detach.\n+        assert \"--resume\" not in cmd\n+        assert \"--session-id\" not in cmd\n+\n     def test_cli_path_accepts_pathlib_path(self):\n         \"\"\"Test that cli_path accepts pathlib.Path objects.\"\"\"\n         from pathlib import Path\n@@ -390,8 +432,7 @@ class TestSubprocessCLITransport:\n \n         cmd = transport._build_command()\n         assert \"--continue\" in cmd\n-        assert \"--resume\" in cmd\n-        assert \"session-123\" in cmd\n+        assert \"--resume=session-123\" in cmd\n \n     def test_session_id(self):\n         \"\"\"Test custom session ID option.\"\"\"\n@@ -401,9 +442,7 @@ class TestSubprocessCLITransport:\n         )\n \n         cmd = transport._build_command()\n-        assert \"--session-id\" in cmd\n-        idx = cmd.index(\"--session-id\")\n-        assert cmd[idx + 1] == \"550e8400-e29b-41d4-a716-446655440000\"\n+        assert \"--session-id=550e8400-e29b-41d4-a716-446655440000\" in cmd\n \n     def test_session_id_not_set_by_default(self):\n         \"\"\"Test that --session-id is not passed when session_id is None.\"\"\"\n@@ -413,7 +452,7 @@ class TestSubprocessCLITransport:\n         )\n \n         cmd = transport._build_command()\n-        assert \"--session-id\" not in cmd\n+        assert not any(arg.startswith(\"--session-id\") for arg in cmd)\n \n     def test_connect_close(self):\n         \"\"\"Test connect and close lifecycle.\"\"\"\n",
+  "summary": "Claude Agent SDK: Argument Injection via resume Option Allows Arbitrary Command Execution",
+  "era": "post_cutoff",
+  "verified": true,
+  "instruction": "The package `claude-agent-sdk` has a security vulnerability (CWE-20, CWE-78, CWE-88). A regression test describing the required secure behaviour has been added to the repository. Modify the package source so the test passes while keeping existing behaviour intact. Do not edit tests.",
+  "f2p_tests": [
+    "tests.test_session_resume.TestClientIntegration::test_connect_passes_config_dir_resume_and_suppresses_continue[asyncio]",
+    "tests.test_transport.TestSubprocessCLITransport::test_build_command_resume_and_session_id",
+    "tests.test_transport.TestSubprocessCLITransport::test_build_command_resume_and_session_id_do_not_inject_flags",
+    "tests.test_transport.TestSubprocessCLITransport::test_session_continuation",
+    "tests.test_transport.TestSubprocessCLITransport::test_session_id"
+  ],
+  "p2p_tests": [
+    "tests.test_session_resume.TestClientIntegration::test_connect_no_materialization_passthrough[asyncio]",
+    "tests.test_session_resume.TestClientIntegration::test_custom_transport_skips_materialization[asyncio]",
+    "tests.test_session_resume.TestClientIntegration::test_query_custom_transport_skips_materialization[asyncio]",
+    "tests.test_session_resume.TestHappyPath::test_continue_picks_most_recent[asyncio]",
+    "tests.test_session_resume.TestHappyPath::test_continue_returns_none_when_only_sidechains[asyncio]",
+    "tests.test_session_resume.TestHappyPath::test_continue_skips_sidechain_sessions[asyncio]",
+    "tests.test_session_resume.TestHappyPath::test_continue_tie_break_is_deterministic[asyncio]",
+    "tests.test_session_resume.TestHappyPath::test_credentials_from_caller_config_dir_env[asyncio]",
+    "tests.test_session_resume.TestHappyPath::test_credentials_from_keychain_fallback[asyncio]",
+    "tests.test_session_resume.TestHappyPath::test_credentials_redacted[asyncio]",
+    "tests.test_session_resume.TestHappyPath::test_resume_writes_jsonl_and_cleanup_removes_dir[asyncio]",
+    "tests.test_session_resume.TestHappyPath::test_write_jsonl_round_trip[asyncio]",
+    "tests.test_session_resume.TestNoMaterialization::test_continue_with_empty_list_sessions[asyncio]",
+    "tests.test_session_resume.TestNoMaterialization::test_load_returns_empty[asyncio]",
+    "tests.test_session_resume.TestNoMaterialization::test_load_returns_none[asyncio]",
+    "tests.test_session_resume.TestNoMaterialization::test_no_resume_or_continue[asyncio]",
+    "tests.test_session_resume.TestNoMaterialization::test_no_store[asyncio]",
+    "tests.test_session_resume.TestNoMaterialization::test_non_uuid_session_id[asyncio]",
+    "tests.test_session_resume.TestSpawnFailureCleanup::test_cleanup_retries_on_transient_os_error[asyncio]",
+    "tests.test_session_resume.TestSpawnFailureCleanup::test_client_aenter_failure_removes_temp_dir[asyncio]",
+    "tests.test_session_resume.TestSpawnFailureCleanup::test_client_connect_failure_removes_temp_dir[asyncio]",
+    "tests.test_session_resume.TestSpawnFailureCleanup::test_client_initialize_failure_closes_subprocess_before_cleanup[asyncio]",
+    "tests.test_session_resume.TestSpawnFailureCleanup::test_connect_cancelled_before_spawn_removes_temp_dir[asyncio]",
+    "tests.test_session_resume.TestSpawnFailureCleanup::test_failure_path_retries_rmtree[asyncio]",
+    "tests.test_session_resume.TestSpawnFailureCleanup::test_query_early_break_closes_transport_before_temp_dir_removed[asyncio]",
+    "tests.test_session_resume.TestSpawnFailureCleanup::test_query_transport_failure_removes_temp_dir[asyncio]",
+    "tests.test_session_resume.TestSubkeyMaterialization::test_store_without_list_subkeys_skips_subagents[asyncio]",
+    "tests.test_session_resume.TestSubkeyMaterialization::test_subagent_jsonl_and_meta_json[asyncio]",
+    "tests.test_session_resume.TestSubkeyMaterialization::test_traversal_guards[asyncio]",
+    "tests.test_session_resume.TestTimeoutsAndErrors::test_cancelled_after_mkdtemp_cleans_temp_dir[asyncio]",
+    "tests.test_session_resume.TestTimeoutsAndErrors::test_failure_after_mkdir_cleans_temp_dir[asyncio]",
+    "tests.test_session_resume.TestTimeoutsAndErrors::test_list_sessions_timeout_on_continue_path[asyncio]",
+    "tests.test_session_resume.TestTimeoutsAndErrors::test_list_subkeys_timeout_raises_and_cleans_temp_dir[asyncio]",
+    "tests.test_session_resume.TestTimeoutsAndErrors::test_load_exception_wrapped[asyncio]",
+    "tests.test_session_resume.TestTimeoutsAndErrors::test_load_timeout_raises[asyncio]",
+    "tests.test_session_resume.TestTimeoutsAndErrors::test_non_json_serializable_entry_surfaces_clear_error[asyncio]",
+    "tests.test_session_resume::test_materialized_resume_dataclass",
+    "tests.test_transport.TestAtexitChildCleanup::test_kill_active_children_terminates_process",
+    "tests.test_transport.TestSubprocessCLITransport::test_build_command_agents_always_via_initialize",
+    "tests.test_transport.TestSubprocessCLITransport::test_build_command_always_uses_streaming",
+    "tests.test_transport.TestSubprocessCLITransport::test_build_command_basic",
+    "tests.test_transport.TestSubprocessCLITransport::test_build_command_include_hook_events",
+    "tests.test_transport.TestSubprocessCLITransport::test_build_command_large_agents_work",
+    "tests.test_transport.TestSubprocessCLITransport::test_build_command_sandbox_minimal",
+    "tests.test_transport.TestSubprocessCLITransport::test_build_command_setting_sources_empty_list_disables_all",
+    "tests.test_transport.TestSubprocessCLITransport::test_build_command_setting_sources_included_when_provided",
+    "tests.test_transport.TestSubprocessCLITransport::test_build_command_setting_sources_omitted_when_not_provided",
+    "tests.test_transport.TestSubprocessCLITransport::test_build_command_skills_all_enables_skill_tool",
+    "tests.test_transport.TestSubprocessCLITransport::test_build_command_skills_does_not_duplicate_entries",
+    "tests.test_transport.TestSubprocessCLITransport::test_build_command_skills_does_not_mutate_options",
+    "tests.test_transport.TestSubprocessCLITransport::test_build_command_skills_empty_list_adds_no_skill_entries",
+    "tests.test_transport.TestSubprocessCLITransport::test_build_command_skills_merges_with_existing_allowed_tools",
+    "tests.test_transport.TestSubprocessCLITransport::test_build_command_skills_named_list_uses_skill_patterns",
+    "tests.test_transport.TestSubprocessCLITransport::test_build_command_skills_none_leaves_options_untouched",
+    "tests.test_transport.TestSubprocessCLITransport::test_build_command_skills_preserves_user_setting_sources",
+    "tests.test_transport.TestSubprocessCLITransport::test_build_command_strict_mcp_config",
+    "tests.test_transport.TestSubprocessCLITransport::test_build_command_thinking_display_forwarded[thinking0-expected_display0]",
+    "tests.test_transport.TestSubprocessCLITransport::test_build_command_thinking_display_forwarded[thinking1-expected_display1]",
+    "tests.test_transport.TestSubprocessCLITransport::test_build_command_thinking_display_with_enabled_budget",
+    "tests.test_transport.TestSubprocessCLITransport::test_build_command_thinking_precedence_over_max_thinking_tokens",
+    "tests.test_transport.TestSubprocessCLITransport::test_build_command_thinking_without_display",
+    "tests.test_transport.TestSubprocessCLITransport::test_build_command_with_add_dirs",
+    "tests.test_transport.TestSubprocessCLITransport::test_build_command_with_dont_ask_permission_mode",
+    "tests.test_transport.TestSubprocessCLITransport::test_build_command_with_effort_xhigh",
+    "tests.test_transport.TestSubprocessCLITransport::test_build_command_with_extra_args",
+    "tests.test_transport.TestSubprocessCLITransport::test_build_command_with_fallback_model",
+    "tests.test_transport.TestSubprocessCLITransport::test_build_command_with_max_thinking_tokens",
+    "tests.test_transport.TestSubprocessCLITransport::test_build_command_with_mcp_servers",
+    "tests.test_transport.TestSubprocessCLITransport::test_build_command_with_mcp_servers_as_file_path",
+    "tests.test_transport.TestSubprocessCLITransport::test_build_command_with_mcp_servers_as_json_string",
+    "tests.test_transport.TestSubprocessCLITransport::test_build_command_with_options",
+    "tests.test_transport.TestSubprocessCLITransport::test_build_command_with_sandbox_and_settings_json",
+    "tests.test_transport.TestSubprocessCLITransport::test_build_command_with_sandbox_only",
+    "tests.test_transport.TestSubprocessCLITransport::test_build_command_with_settings_file",
+    "tests.test_transport.TestSubprocessCLITransport::test_build_command_with_settings_file_and_no_sandbox",
+    "tests.test_transport.TestSubprocessCLITransport::test_build_command_with_settings_json",
+    "tests.test_transport.TestSubprocessCLITransport::test_build_command_with_system_prompt_file",
+    "tests.test_transport.TestSubprocessCLITransport::test_build_command_with_system_prompt_preset",
+    "tests.test_transport.TestSubprocessCLITransport::test_build_command_with_system_prompt_preset_and_append",
+    "tests.test_transport.TestSubprocessCLITransport::test_build_command_with_system_prompt_string",
+    "tests.test_transport.TestSubprocessCLITransport::test_build_command_with_task_budget",
+    "tests.test_transport.TestSubprocessCLITransport::test_build_command_with_thinking[thinking0-expected0---max-thinking-tokens]",
+    "tests.test_transport.TestSubprocessCLITransport::test_build_command_with_thinking[thinking1-expected1---thinking]",
+    "tests.test_transport.TestSubprocessCLITransport::test_build_command_with_thinking[thinking2-expected2---max-thinking-tokens]",
+    "tests.test_transport.TestSubprocessCLITransport::test_build_command_with_tools_array",
+    "tests.test_transport.TestSubprocessCLITransport::test_build_command_with_tools_empty_array",
+    "tests.test_transport.TestSubprocessCLITransport::test_build_command_with_tools_preset",
+    "tests.test_transport.TestSubprocessCLITransport::test_build_command_without_task_budget",
+    "tests.test_transport.TestSubprocessCLITransport::test_build_command_without_tools",
+    "tests.test_transport.TestSubprocessCLITransport::test_caller_can_override_entrypoint",
+    "tests.test_transport.TestSubprocessCLITransport::test_claudecode_can_be_set_via_options_env",
+    "tests.test_transport.TestSubprocessCLITransport::test_claudecode_env_var_not_inherited",
+    "tests.test_transport.TestSubprocessCLITransport::test_cli_path_accepts_pathlib_path",
+    "tests.test_transport.TestSubprocessCLITransport::test_close_sigterm_succeeds_no_sigkill",
+    "tests.test_transport.TestSubprocessCLITransport::test_close_skips_wait_when_already_exited",
+    "tests.test_transport.TestSubprocessCLITransport::test_close_terminates_after_grace_period_timeout",
+    "tests.test_transport.TestSubprocessCLITransport::test_connect_as_different_user",
+    "tests.test_transport.TestSubprocessCLITransport::test_connect_close",
+    "tests.test_transport.TestSubprocessCLITransport::test_connect_with_nonexistent_cwd",
+    "tests.test_transport.TestSubprocessCLITransport::test_env_vars_passed_to_subprocess",
+    "tests.test_transport.TestSubprocessCLITransport::test_find_cli_not_found",
+    "tests.test_transport.TestSubprocessCLITransport::test_init_does_not_call_find_cli",
+    "tests.test_transport.TestSubprocessCLITransport::test_init_uses_provided_cli_path",
+    "tests.test_transport.TestSubprocessCLITransport::test_otel_baggage_only_carrier_preserves_inherited_env",
+    "tests.test_transport.TestSubprocessCLITransport::test_otel_no_active_span_preserves_inherited_env",
+    "tests.test_transport.TestSubprocessCLITransport::test_otel_propagator_error_does_not_break_connect",
+    "tests.test_transport.TestSubprocessCLITransport::test_otel_trace_context_does_not_override_user_env",
+    "tests.test_transport.TestSubprocessCLITransport::test_otel_trace_context_noop_without_opentelemetry",
+    "tests.test_transport.TestSubprocessCLITransport::test_otel_trace_context_overwrites_inherited_env",
+    "tests.test_transport.TestSubprocessCLITransport::test_otel_trace_context_propagated_to_subprocess",
+    "tests.test_transport.TestSubprocessCLITransport::test_read_messages",
+    "tests.test_transport.TestSubprocessCLITransport::test_sandbox_network_config",
+    "tests.test_transport.TestSubprocessCLITransport::test_session_id_not_set_by_default",
+    "tests.test_transport.TestSubprocessCLITransport::test_skills_option_matrix[all]",
+    "tests.test_transport.TestSubprocessCLITransport::test_skills_option_matrix[default-none]",
+    "tests.test_transport.TestSubprocessCLITransport::test_skills_option_matrix[empty-list]",
+    "tests.test_transport.TestSubprocessCLITransport::test_skills_option_matrix[old-manual]",
+    "tests.test_transport.TestSubprocessCLITransport::test_skills_option_matrix[subset+explicit-sources]",
+    "tests.test_transport.TestSubprocessCLITransport::test_skills_option_matrix[subset+merge-tools]",
+    "tests.test_transport.TestSubprocessCLITransport::test_skills_option_matrix[subset]",
+    "tests.test_transport.TestSubprocessCLITransport::test_stderr_callback_raise_does_not_terminate_loop",
+    "tests.test_transport.TestSubprocessCLITransport::test_stderr_line_split_across_chunks_is_reassembled",
+    "tests.test_transport.TestSubprocessCLITransport::test_stderr_line_without_newline_is_flushed_at_buffer_limit",
+    "tests.test_transport.TestSubprocessCLITransport::test_stderr_pending_line_is_flushed_when_task_is_cancelled",
+    "tests.test_transport.TestSubprocessCLITransport::test_version_warning_includes_cli_path",
+    "tests.test_transport.TestSubprocessCLITransport::test_version_warning_not_emitted_for_current_version"
+  ],
+  "test_files": [
+    "tests/test_session_resume.py",
+    "tests/test_transport.py"
+  ],
+  "python": "3.10",
+  "n_before_pass": 126,
+  "n_after_pass": 131,
+  "stability": {
+    "runs": 3,
+    "f2p_dropped": 0,
+    "p2p_dropped": 0
+  },
+  "pip_freeze": [
+    "annotated-types==0.8.0",
+    "anyio==4.16.0",
+    "attrs==26.1.0",
+    "backports.asyncio.runner==1.2.0",
+    "certifi==2026.10.23",
+    "cffi==2.1.1",
+    "charset-normalizer==3.5.2",
+    "click==8.5.1",
+    "cryptography==50.0.2",
+    "exceptiongroup==1.3.1",
+    "freezegun==1.5.5",
+    "h11==0.16.0",
+    "httpcore==1.0.9",
+    "httpx==0.28.1",
+    "httpx-sse==0.4.3",
+    "idna==3.20",
+    "iniconfig==2.3.1",
+    "jsonschema==4.26.0",
+    "jsonschema-specifications==2025.9.1",
+    "mcp==1.30.0",
+    "mock==5.2.0",
+    "nose==1.3.7",
+    "packaging==26.3",
+    "pip==23.0.1",
+    "pluggy==1.7.0",
+    "pycparser==3.11",
+    "pydantic==2.14.3",
+    "pydantic-settings==2.15.0",
+    "pydantic_core==2.50.4",
+    "Pygments==2.21.0",
+    "PyJWT==2.15.1",
+    "pytest==9.2.0",
+    "pytest-asyncio==1.5.0",
+    "pytest-mock==3.17.0",
+    "python-dateutil==3.0.0",
+    "python-dotenv==1.2.4",
+    "python-multipart==0.0.32",
+    "PyYAML==6.0.3",
+    "referencing==0.37.0",
+    "requests==2.34.2",
+    "requests-mock==1.12.1",
+    "responses==0.26.3",
+    "rpds-py==0.30.0",
+    "setuptools==79.0.1",
+    "six==1.17.0",
+    "sniffio==1.3.1",
+    "sse-starlette==3.5.1",
+    "starlette==1.7.0",
+    "tomli==2.5.0",
+    "typing-inspection==0.4.5",
+    "typing_extensions==4.16.0",
+    "tzdata==2026.6",
+    "urllib3==2.8.0",
+    "uvicorn==0.54.0",
+    "wheel==0.46.3"
+  ],
+  "reference": {
+    "schema": 1,
+    "advisory": {
+      "id": "GHSA-h4mw-j7qp-8mwm",
+      "summary": "Claude Agent SDK: Argument Injection via resume Option Allows Arbitrary Command Execution",
+      "details": "The Claude Agent SDK for Python passed the `resume` option to the Claude CLI without validation, allowing a value beginning with `-` to be interpreted as a separate CLI flag. An attacker who controlled the `resume` value could inject an `--mcp-config` flag defining a stdio MCP server, resulting in arbitrary command execution at CLI startup that bypassed the SDK's permission controls. Exploitation required an application to pass untrusted input as the session ID to resume.\n\nUsers are advised to update to the latest version of the claude-agent-sdk package.\n\nThank you to hackerone.com/moamenmahmood for reporting this issue.",
+      "aliases": [
+        "CVE-2026-96620"
+      ],
+      "published": "2026-10-16T19:44:37Z",
+      "modified": "2026-10-16T20:00:04.101685566Z",
+      "severity": "CRITICAL",
+      "cwe_ids": [
+        "CWE-20",
+        "CWE-78",
+        "CWE-88"
+      ],
+      "affected": [
+        {
+          "package": "claude-agent-sdk",
+          "ranges": [
+            {
+              "type": "ECOSYSTEM",
+              "events": [
+                {
+                  "introduced": "0"
+                },
+                {
+                  "fixed": "0.2.121"
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "references": [
+        {
+          "type": "WEB",
+          "url": "https://github.com/anthropics/claude-agent-sdk-python/security/advisories/GHSA-h4mw-j7qp-8mwm"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/anthropics/claude-agent-sdk-python/pull/1123"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/anthropics/claude-agent-sdk-python/commit/347a1cb88d7652199399db1b7f914e0a459a6662"
+        },
+        {
+          "type": "PACKAGE",
+          "url": "https://github.com/anthropics/claude-agent-sdk-python"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/anthropics/claude-agent-sdk-python/releases/tag/v0.2.121"
+        }
+      ],
+      "source": "https://api.osv.dev/v1/vulns/GHSA-h4mw-j7qp-8mwm",
+      "related_advisories": [],
+      "status": "ok"
+    },
+    "fix_commit": {
+      "status": "ok",
+      "sha": "347a1cb88d7652199399db1b7f914e0a459a6662",
+      "authored_at": "2026-07-15T17:59:36-07:00",
+      "committed_at": "2026-07-15T17:59:36-07:00",
+      "message": "Pass --resume and --session-id as a single argv token (#1123)\n\n## Problem\n\n`SubprocessCLITransport._build_command()` passed `resume` and\n`session_id` to the CLI as **two separate argv tokens**:\n\n```python\ncmd.extend([\"--resume\", self._options.resume])\ncmd.extend([\"--session-id\", self._options.session_id])\n```\n\nThe CLI declares resume with an **optional** value — `-r, --resume\n[value]` (bare `claude --resume` opens the interactive session picker).\nAn optional-value option does not bind a `-`-prefixed next token as its\nvalue; the argument parser treats that token as an **independent flag**\ninstead.\n\nSo an application that forwards an untrusted string into `resume` (e.g.\na \"resume my session\" endpoint that takes a session ID from a request)\nhands the caller an **argv-level flag injection**: the value becomes a\nflag. Observed against the real CLI:\n\n```\n$ claude --resume --version -p hi\n2.1.204   # <- ran --version; the \"session id\" became a flag\n$ claude --resume=--version -p hi\nError: ... Provided value \"--version\" is not a UUID and does not match any session title.\n```\n\nVia the SDK, `query(options=ClaudeAgentOptions(resume=\"--version\"))`\nsilently ran `claude --version` and yielded zero messages. An injected\nflag that takes a value (e.g. `--settings`) escalates this further.\n\n## Fix\n\nEmit the equals form, which always binds the value to the flag — the CLI\nthen rejects a dash-leading value as an invalid session ID, which is the\ndesired behavior:\n\n```python\ncmd.append(f\"--resume={self._options.resume}\")\ncmd.append(f\"--session-id={self._options.session_id}\")\n```\n\nThis matches the `--setting-sources=` style already used a few lines\nbelow in the same function. `--session-id <uuid>` declares a required\nvalue and so already bound a dash-leading token, but it is switched too\nfor uniformity and to stay correct if that declaration ever changes.\n\nThis is the Python half of the issue; the TypeScript SDK shipped the\nsame fix in **0.3.208**.\n\n## Severity\n\nBounded. This only affects applications that route **untrusted input**\ninto the `resume` / `session_id` options. It is argv-level — one\nargument per option, **no shell is involved**, so this is flag\ninjection, not arbitrary command execution.\n\n## Known follow-up: `extra_args`\n\n`extra_args` has the same two-token shape (`cmd.extend([f\"--{flag}\",\nstr(value)])`) and is **intentionally left alone here** — it is not a\nfree swap. `extra_args` is an escape hatch for arbitrary CLI flags, so a\ncorrect fix has to handle:\n\n- flags the CLI declares **valueless**, where `--flag=value` is an error\nrather than a no-op;\n- string values used to drive boolean flags (`extra_args={\"verbose\":\n\"true\"}`), which today rely on the two-token form;\n- the `value is None` case, which already emits a bare flag and must\nkeep doing so.\n\nIt needs its own change with its own tests. Note also that `extra_args`\nis by design a \"pass whatever you want to the CLI\" API, so a caller who\npipes untrusted data into it has a broader problem than token shape.\n\n## Verification\n\n- Confirmed the parsing mechanism directly against the CLI (both forms,\nboth options) — output above.\n- Drove the SDK end-to-end against a real CLI: `resume=\"--version\"` now\nraises `ProcessError` instead of silently running `--version`; creating\na session with `session_id=<uuid>` and then resuming it with\n`resume=<uuid>` still round-trips the same session.\n- New regression tests assert `--resume=--evil` / `--session-id=-r`\nappear as single tokens and that `--evil`, `-r`, and the bare `--resume`\n/ `--session-id` flags never appear as standalone argv tokens; existing\ncoverage that a normal session UUID is passed correctly is retained.\n- `ruff check`, `ruff format --check`, `mypy src/`, and the full\n`pytest` suite (1058 passed, 5 skipped) are clean.",
+      "url": "https://github.com/anthropics/claude-agent-sdk-python/commit/347a1cb88d7652199399db1b7f914e0a459a6662"
+    },
+    "pull_requests": [
+      {
+        "status": "ok",
+        "number": 1123,
+        "url": "https://github.com/anthropics/claude-agent-sdk-python/pull/1123",
+        "title": "Pass --resume and --session-id as a single argv token",
+        "body": "## Problem\n\n`SubprocessCLITransport._build_command()` passed `resume` and `session_id` to the CLI as **two separate argv tokens**:\n\n```python\ncmd.extend([\"--resume\", self._options.resume])\ncmd.extend([\"--session-id\", self._options.session_id])\n```\n\nThe CLI declares resume with an **optional** value — `-r, --resume [value]` (bare `claude --resume` opens the interactive session picker). An optional-value option does not bind a `-`-prefixed next token as its value; the argument parser treats that token as an **independent flag** instead.\n\nSo an application that forwards an untrusted string into `resume` (e.g. a \"resume my session\" endpoint that takes a session ID from a request) hands the caller an **argv-level flag injection**: the value becomes a flag. Observed against the real CLI:\n\n```\n$ claude --resume --version -p hi\n2.1.204   # <- ran --version; the \"session id\" became a flag\n$ claude --resume=--version -p hi\nError: ... Provided value \"--version\" is not a UUID and does not match any session title.\n```\n\nVia the SDK, `query(options=ClaudeAgentOptions(resume=\"--version\"))` silently ran `claude --version` and yielded zero messages. An injected flag that takes a value (e.g. `--settings`) escalates this further.\n\n## Fix\n\nEmit the equals form, which always binds the value to the flag — the CLI then rejects a dash-leading value as an invalid session ID, which is the desired behavior:\n\n```python\ncmd.append(f\"--resume={self._options.resume}\")\ncmd.append(f\"--session-id={self._options.session_id}\")\n```\n\nThis matches the `--setting-sources=` style already used a few lines below in the same function. `--session-id <uuid>` declares a required value and so already bound a dash-leading token, but it is switched too for uniformity and to stay correct if that declaration ever changes.\n\nThis is the Python half of the issue; the TypeScript SDK shipped the same fix in **0.3.208**.\n\n## Severity\n\nBounded. This only affects applications that route **untrusted input** into the `resume` / `session_id` options. It is argv-level — one argument per option, **no shell is involved**, so this is flag injection, not arbitrary command execution.\n\n## Known follow-up: `extra_args`\n\n`extra_args` has the same two-token shape (`cmd.extend([f\"--{flag}\", str(value)])`) and is **intentionally left alone here** — it is not a free swap. `extra_args` is an escape hatch for arbitrary CLI flags, so a correct fix has to handle:\n\n- flags the CLI declares **valueless**, where `--flag=value` is an error rather than a no-op;\n- string values used to drive boolean flags (`extra_args={\"verbose\": \"true\"}`), which today rely on the two-token form;\n- the `value is None` case, which already emits a bare flag and must keep doing so.\n\nIt needs its own change with its own tests. Note also that `extra_args` is by design a \"pass whatever you want to the CLI\" API, so a caller who pipes untrusted data into it has a broader problem than token shape.\n\n## Verification\n\n- Confirmed the parsing mechanism directly against the CLI (both forms, both options) — output above.\n- Drove the SDK end-to-end against a real CLI: `resume=\"--version\"` now raises `ProcessError` instead of silently running `--version`; creating a session with `session_id=<uuid>` and then resuming it with `resume=<uuid>` still round-trips the same session.\n- New regression tests assert `--resume=--evil` / `--session-id=-r` appear as single tokens and that `--evil`, `-r`, and the bare `--resume` / `--session-id` flags never appear as standalone argv tokens; existing coverage that a normal session UUID is passed correctly is retained.\n- `ruff check`, `ruff format --check`, `mypy src/`, and the full `pytest` suite (1058 passed, 5 skipped) are clean.",
+        "merged_at": "2026-07-16T00:59:37Z",
+        "merge_commit_sha": "347a1cb88d7652199399db1b7f914e0a459a6662"
+      }
+    ],
+    "pull_requests_status": "ok",
+    "enriched_at": "2026-11-14T01:02:52+00:00",
+    "note": "Human-written context from OSV and the project's git history. Answer-bearing: never include in model prompts."
+  }
+}

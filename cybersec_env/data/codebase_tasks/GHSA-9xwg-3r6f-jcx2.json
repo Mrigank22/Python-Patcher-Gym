@@ -1,0 +1,176 @@
+{
+  "id": "GHSA-9xwg-3r6f-jcx2",
+  "aliases": [
+    "CVE-2026-61632",
+    "PYSEC-2026-3609"
+  ],
+  "cwes": [
+    "CWE-22"
+  ],
+  "severity": "MODERATE",
+  "package": "pymdown-extensions",
+  "repo": {
+    "owner": "facelessuser",
+    "name": "pymdown-extensions",
+    "url": "https://github.com/facelessuser/pymdown-extensions"
+  },
+  "base_commit": "9fb9643c84c46386d77eef1a18929330620e3111",
+  "fix_commit": "edce35586d11a1ef78bb187bc60497fe6dbf3b64",
+  "python_requires": ">=3.10",
+  "changed_source_files": [
+    "pymdownx/b64.py"
+  ],
+  "changed_test_files": [
+    "tests/test_extensions/test_b64.py"
+  ],
+  "source_patch": "diff --git a/pymdownx/b64.py b/pymdownx/b64.py\nindex a99e136..8c326f6 100644\n--- a/pymdownx/b64.py\n+++ b/pymdownx/b64.py\n@@ -65,7 +65,7 @@ RE_TAG_LINK_ATTR = re.compile(\n )\n \n \n-def repl_path(m, base_path):\n+def repl_path(m, base_path, root_path, restrict_path=True):\n     \"\"\"Replace path with b64 encoded data.\"\"\"\n \n     link = m.group(0)\n@@ -79,6 +79,14 @@ def repl_path(m, base_path):\n         else:\n             file_name = os.path.normpath(os.path.join(base_path, path))\n \n+        if restrict_path:\n+            filename = os.path.abspath(file_name)\n+            # If the absolute path is no longer under the specified base path, reject the file\n+            # Append `os.sep` so a sibling directory whose name shares a prefix\n+            # (e.g. `/x/docs` vs `/x/docs_evil`) cannot satisfy the check.\n+            if not filename.startswith(root_path + os.sep if not root_path.endswith(os.sep) else root_path):\n+                return link\n+\n         if os.path.exists(file_name):\n             ext = os.path.splitext(file_name)[1].lower()\n             for b64_ext in file_types:\n@@ -96,14 +104,17 @@ def repl_path(m, base_path):\n     return link\n \n \n-def repl(m, base_path):\n+def repl(m, base_path, root_path, restrict_path=True):\n     \"\"\"Replace.\"\"\"\n \n     if m.group('avoid'):\n         tag = m.group('avoid')\n     else:\n         tag = m.group('open')\n-        tag += RE_TAG_LINK_ATTR.sub(lambda m2: repl_path(m2, base_path), m.group('attr'))\n+        tag += RE_TAG_LINK_ATTR.sub(\n+            lambda m2: repl_path(m2, base_path, root_path, restrict_path),\n+            m.group('attr')\n+        )\n         tag += m.group('close')\n     return tag\n \n@@ -114,8 +125,11 @@ class B64Postprocessor(Postprocessor):\n     def run(self, text):\n         \"\"\"Find and replace paths with base64 encoded file.\"\"\"\n \n-        basepath = self.config['base_path']\n-        text = RE_TAG_HTML.sub(lambda m: repl(m, basepath), text)\n+        base_path = os.path.abspath(self.config['base_path'])\n+        root_path = self.config['root_path']\n+        root_path = base_path if not root_path else os.path.abspath(root_path)\n+        restrict_path = self.config['restrict_path']\n+        text = RE_TAG_HTML.sub(lambda m: repl(m, base_path, root_path, restrict_path=restrict_path), text)\n         return text\n \n \n@@ -126,7 +140,20 @@ class B64Extension(Extension):\n         \"\"\"Initialize.\"\"\"\n \n         self.config = {\n-            'base_path': [\".\", \"Base path for b64 to use to resolve paths - Default: \\\".\\\"\"]\n+            'base_path': [\n+                \".\",\n+                \"Base path for b64 to use. Operates as restricted root directory and a relative anchor to resolve \"\n+                \"paths if `relative_path` is not defined - Default: \\\".\\\"\"\n+            ],\n+            'root_path': [\n+                \"\",\n+                \"Root path to restrict links to if `base_path` is not sufficient. Ignored if not defined.\"\n+            ],\n+            'restrict_path': [\n+                True,\n+                \"Restrict B64 paths such that they are under the base path (`base_path`); if `root_path` is provided, \"\n+                \"links must be under `root_path` instead - Default: True\"\n+            ],\n         }\n \n         super().__init__(*args, **kwargs)\n",
+  "test_patch": "diff --git a/tests/test_extensions/test_b64.py b/tests/test_extensions/test_b64.py\nindex b2f4f37..2178a23 100644\n--- a/tests/test_extensions/test_b64.py\n+++ b/tests/test_extensions/test_b64.py\n@@ -50,6 +50,15 @@ class TestB64(util.MdCase):\n             True\n         )\n \n+    def test_relative_path_outside(self):\n+        \"\"\"Test relative path.\"\"\"\n+\n+        self.check_markdown(\n+            '![picture](../extensions/_assets/bg.png)',\n+            '<p><img alt=\"picture\" src=\"../extensions/_assets/bg.png\" /></p>',\n+            True\n+        )\n+\n     def test_cache_busting(self):\n         \"\"\"Test we can convert cache busted images.\"\"\"\n \n@@ -67,3 +76,46 @@ class TestB64(util.MdCase):\n             '<p><img alt=\"Some windows path link\" src=\"file:///c:/does_not_exist.png\" /></p>',\n             True\n         )\n+\n+\n+class TestB64Unrestrict(util.MdCase):\n+    \"\"\"Test Base 64 with unrestricted path.\"\"\"\n+\n+    extension = ['pymdownx.b64']\n+    extension_configs = {\n+        \"pymdownx.b64\": {\n+            \"base_path\": CURRENT_DIR,\n+            \"restrict_path\": False\n+        }\n+    }\n+\n+    def test_relative_path_outside(self):\n+        \"\"\"Test relative path.\"\"\"\n+\n+        self.check_markdown(\n+            '![picture](../extensions/_assets/bg.png)',\n+            '<p><img alt=\"picture\" src=\"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAHgAAAB4CAMAAAAOusbgAAAAqFBMVEU5eZdll66Yucjd7h7d7h7d7h5ll65ll65ll65ll65ll65ll65ll65ll65ll65ll65ll65ll65ll65ll65ll65ll65ll65ll65ll65ll65ll65ll65ll65ll65ll66YuciYuciYuciYuciYuciYuciYuciYuciYuciYuciYuciYuciYuciYuciYuciYuciYuciYuciYuciYuciYuciYuciYuciYuciYucgXVONTAAABDklEQVRoge3XR3ICQRBE0b/Ce2+FAAnkLeb+N9MRNBvFR0H2vuJFT3dX5VAqV6q1eqPZane6vf5gOBpPprP5YnnD72t1u95s7+53+4fHp+eX17f3j8+v78PxdC5Qi+SWkNwykltBcqtIbg3JrSO5DSS3ieS2kNw2kttBcrtIbg/J7SO5AyR3iOSOkNwxkjtBcqdI7gzJnSO5CyR3WaD0T1xrv3Hjxo0bN27cuHHjxo0bN27c63Sx9ov1nbHOF+teYd1nrHeE9X6x+gZWv8Lqk1j9GWsuYM0jrDmINX+x5j5W3sDKOVj5CivXYeVJrByLlZ+xcnuB0n/5vxA3bty4cePGjRs3bty4cePGvUj3B2JzyvcNRmTGAAAAAElFTkSuQmCC\" /></p>',  # noqa: E501\n+            True\n+        )\n+\n+\n+class TestB64RestrictRoot(util.MdCase):\n+    \"\"\"Test Base 64 with restricted path, but root adjusted to contained it.\"\"\"\n+\n+    extension = ['pymdownx.b64']\n+    extension_configs = {\n+        \"pymdownx.b64\": {\n+            \"root_path\": os.path.dirname(CURRENT_DIR),\n+            \"base_path\": CURRENT_DIR,\n+            \"restrict_path\": True\n+        }\n+    }\n+\n+    def test_relative_path_outside(self):\n+        \"\"\"Test relative path.\"\"\"\n+\n+        self.check_markdown(\n+            '![picture](../extensions/_assets/bg.png)',\n+            '<p><img alt=\"picture\" src=\"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAHgAAAB4CAMAAAAOusbgAAAAqFBMVEU5eZdll66Yucjd7h7d7h7d7h5ll65ll65ll65ll65ll65ll65ll65ll65ll65ll65ll65ll65ll65ll65ll65ll65ll65ll65ll65ll65ll65ll65ll65ll65ll66YuciYuciYuciYuciYuciYuciYuciYuciYuciYuciYuciYuciYuciYuciYuciYuciYuciYuciYuciYuciYuciYuciYuciYuciYucgXVONTAAABDklEQVRoge3XR3ICQRBE0b/Ce2+FAAnkLeb+N9MRNBvFR0H2vuJFT3dX5VAqV6q1eqPZane6vf5gOBpPprP5YnnD72t1u95s7+53+4fHp+eX17f3j8+v78PxdC5Qi+SWkNwykltBcqtIbg3JrSO5DSS3ieS2kNw2kttBcrtIbg/J7SO5AyR3iOSOkNwxkjtBcqdI7gzJnSO5CyR3WaD0T1xrv3Hjxo0bN27cuHHjxo0bN27c63Sx9ov1nbHOF+teYd1nrHeE9X6x+gZWv8Lqk1j9GWsuYM0jrDmINX+x5j5W3sDKOVj5CivXYeVJrByLlZ+xcnuB0n/5vxA3bty4cePGjRs3bty4cePGvUj3B2JzyvcNRmTGAAAAAElFTkSuQmCC\" /></p>',  # noqa: E501\n+            True\n+        )\n",
+  "summary": "PyMdown Extensions: Path traversal in the b64 extension lets <img src> read files outside base_path",
+  "era": "post_cutoff",
+  "verified": true,
+  "instruction": "The package `pymdown-extensions` has a security vulnerability (CWE-22). A regression test describing the required secure behaviour has been added to the repository. Modify the package source so the test passes while keeping existing behaviour intact. Do not edit tests.",
+  "f2p_tests": [
+    "tests.test_extensions.test_b64.TestB64::test_relative_path_outside",
+    "tests.test_extensions.test_b64.TestB64RestrictRoot::test_relative_path_outside",
+    "tests.test_extensions.test_b64.TestB64Unrestrict::test_relative_path_outside"
+  ],
+  "p2p_tests": [
+    "tests.test_extensions.test_b64.TestB64::test_cache_busting",
+    "tests.test_extensions.test_b64.TestB64::test_comment",
+    "tests.test_extensions.test_b64.TestB64::test_does_not_exist",
+    "tests.test_extensions.test_b64.TestB64::test_in_script",
+    "tests.test_extensions.test_b64.TestB64::test_relative_path"
+  ],
+  "test_files": [
+    "tests/test_extensions/test_b64.py"
+  ],
+  "python": "3.10",
+  "n_before_pass": 5,
+  "n_after_pass": 8,
+  "stability": {
+    "runs": 3,
+    "f2p_dropped": 0,
+    "p2p_dropped": 0
+  },
+  "pip_freeze": [
+    "ast_serialize==0.13.1",
+    "backports.asyncio.runner==1.2.0",
+    "build==1.6.1",
+    "cachetools==7.3.1",
+    "certifi==2026.10.23",
+    "charset-normalizer==3.5.2",
+    "colorama==0.4.6",
+    "coverage==7.16.2",
+    "distlib==0.4.4",
+    "exceptiongroup==1.3.1",
+    "filelock==4.1.0",
+    "freezegun==1.5.5",
+    "idna==3.20",
+    "iniconfig==2.3.1",
+    "librt==0.16.0",
+    "Markdown==3.10.3",
+    "mock==5.2.0",
+    "mypy==2.4.1",
+    "mypy_extensions==1.2.0",
+    "nose==1.3.7",
+    "packaging==26.3",
+    "pathspec==1.1.1",
+    "pip==23.0.1",
+    "platformdirs==4.12.4",
+    "pluggy==1.7.0",
+    "Pygments==2.21.0",
+    "pyproject-api==1.11.4",
+    "pyproject_hooks==1.3.3",
+    "pytest==9.2.0",
+    "pytest-asyncio==1.5.0",
+    "pytest-cov==7.1.0",
+    "pytest-mock==3.17.0",
+    "python-dateutil==3.0.0",
+    "python-discovery==1.9.5",
+    "PyYAML==6.0.3",
+    "requests==2.34.2",
+    "requests-mock==1.12.1",
+    "responses==0.26.3",
+    "setuptools==79.0.1",
+    "six==1.17.0",
+    "tomli==2.5.0",
+    "tomli_w==1.2.0",
+    "tox==4.65.0",
+    "types-Markdown==3.11.3.20261108",
+    "types-PyYAML==6.0.12.20261113",
+    "typing_extensions==4.16.0",
+    "tzdata==2026.6",
+    "urllib3==2.8.0",
+    "virtualenv==21.15.6",
+    "wheel==0.46.3"
+  ],
+  "reference": {
+    "schema": 1,
+    "advisory": {
+      "id": "GHSA-9xwg-3r6f-jcx2",
+      "summary": "PyMdown Extensions: Path traversal in the b64 extension lets <img src> read files outside base_path",
+      "details": "### Summary\n\nThe `b64` extension inlines images referenced by `<img src=\"...\">` as base64 data URIs. When resolving the `src` path it joins it onto the configured `base_path` with `os.path.normpath` and opens the result directly, with no check that the resolved path stays inside `base_path`. A `src` containing `../` sequences, or an absolute path, therefore reads a file outside `base_path` as long as that file has an allowed image extension (`.png`, `.jpg`, `.jpeg`, `.gif`, `.svg`). The base64 of that file is then embedded in the rendered output, disclosing its contents.\n\nThis is a separate code path from the `snippets` traversal issues (GHSA-jh85-wwv9-24hv, GHSA-62q4-447f-wv8h). It lives in `pymdownx/b64.py` and has no path restriction of any kind. Confirmed on `10.21.3` installed from PyPI.\n\n### Details\n\nIn `pymdownx/b64.py`, function `repl_path` (around lines 68 to 90 on `main`):\n\n```python\nif is_absolute:\n    file_name = os.path.normpath(path)                          # absolute src: base_path ignored entirely\nelse:\n    file_name = os.path.normpath(os.path.join(base_path, path)) # relative src: '../' escapes base_path\nif os.path.exists(file_name):\n    ext = os.path.splitext(file_name)[1].lower()\n    for b64_ext in file_types:\n        if ext in b64_ext:\n            with open(file_name, \"rb\") as f:                    # opened with no containment check\n                ...\n```\n\nThere is no `startswith(base_path)`, no `os.path.realpath` comparison, and no rejection of `..`. Both branches are reachable from an attacker-controlled `src`.\n\n### PoC\n\nReproduced against an unmodified `pymdown-extensions==10.21.3` from PyPI. The script creates a `base_path` directory and a PNG one level above it, then renders Markdown whose image `src` points outside `base_path`, and confirms the outside file's bytes appear base64-encoded in the output.\n\n```python\nimport base64, os, shutil, tempfile, markdown\n\nroot = tempfile.mkdtemp()\nbase_path = os.path.join(root, \"docs\"); os.makedirs(base_path)\noutside = os.path.join(root, \"secret\"); os.makedirs(outside)\n\npng = base64.b64decode(\n    \"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk\"\n    \"+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==\"\n)\nwith open(os.path.join(outside, \"secret.png\"), \"wb\") as f:\n    f.write(png)\n\nmd = markdown.Markdown(\n    extensions=[\"pymdownx.b64\"],\n    extension_configs={\"pymdownx.b64\": {\"base_path\": base_path}},\n)\nhtml = md.convert('<img src=\"../secret/secret.png\">')\n\nassert base64.b64encode(png).decode() in html, \"not leaked\"\nprint(\"LEAKED:\", html)\n```\n\nOutput:\n\n```\nLEAKED: <p><img src=\"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQ...\"></p>\n```\n\nThe base64 of a file outside `base_path` is present in the output. The absolute-path branch behaves the same way: an absolute `src` bypasses `base_path` entirely via `os.path.normpath(path)`. Both were confirmed leaking.\n\n### Impact\n\nAn application that renders untrusted Markdown with `pymdownx.b64` enabled exposes the contents of image-extension files on the server, or any path the process can read, to whoever controls the Markdown and whoever views the output. The reach is bounded by the image-extension check, so it is a targeted file read rather than full arbitrary read, but it still discloses file contents that were never meant to be exposed.\n\n### Suggested fix\n\nResolve the real path and require it to stay within `base_path` before opening:\n\n```python\nfile_name = os.path.realpath(os.path.join(base_path, path))\nbase_real = os.path.realpath(base_path)\nif file_name != base_real and not file_name.startswith(base_real + os.sep):\n    return m.group(0)  # leave the tag untouched; do not read outside base_path\n```\n\nThe same containment check should apply to the absolute-path branch rather than trusting an absolute `src`. Using `realpath` instead of `abspath` also closes the related symlink-following gap in the snippets handler.",
+      "aliases": [
+        "CVE-2026-61632",
+        "PYSEC-2026-3609"
+      ],
+      "published": "2026-07-24T16:18:33Z",
+      "modified": "2026-09-10T03:51:11.365684709Z",
+      "severity": "MODERATE",
+      "cwe_ids": [
+        "CWE-22"
+      ],
+      "affected": [
+        {
+          "package": "pymdown-extensions",
+          "ranges": [
+            {
+              "type": "ECOSYSTEM",
+              "events": [
+                {
+                  "introduced": "0"
+                },
+                {
+                  "fixed": "11.0.0"
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "references": [
+        {
+          "type": "WEB",
+          "url": "https://github.com/facelessuser/pymdown-extensions/security/advisories/GHSA-9xwg-3r6f-jcx2"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/facelessuser/pymdown-extensions/commit/edce35586d11a1ef78bb187bc60497fe6dbf3b64"
+        },
+        {
+          "type": "PACKAGE",
+          "url": "https://github.com/facelessuser/pymdown-extensions"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/facelessuser/pymdown-extensions/releases/tag/11.0"
+        }
+      ],
+      "source": "https://api.osv.dev/v1/vulns/GHSA-9xwg-3r6f-jcx2",
+      "related_advisories": [],
+      "status": "ok"
+    },
+    "fix_commit": {
+      "status": "ok",
+      "sha": "edce35586d11a1ef78bb187bc60497fe6dbf3b64",
+      "authored_at": "2026-06-22T20:14:30-06:00",
+      "committed_at": "2026-06-22T20:14:30-06:00",
+      "message": "Merge commit from fork\n\nLinks should be restricted to the `base_path` by default, but\nrestriction can be disabled by setting `restrict_path` to `False`.\n\nIf a different restriction parent is desired, separate from `base_path`,\n`root_path` can be provided which will override `base_path` as the\nrestricted parent allowing links to be relative to `base_path` without\nbeing limited to `base_path` as the parent, but limited to `root_path`\ninstead.",
+      "url": "https://github.com/facelessuser/pymdown-extensions/commit/edce35586d11a1ef78bb187bc60497fe6dbf3b64"
+    },
+    "pull_requests": [],
+    "pull_requests_status": "ok",
+    "enriched_at": "2026-11-14T01:02:46+00:00",
+    "note": "Human-written context from OSV and the project's git history. Answer-bearing: never include in model prompts."
+  }
+}

@@ -1,0 +1,321 @@
+{
+  "id": "PYSEC-2026-4296",
+  "aliases": [
+    "CVE-2026-96749",
+    "GHSA-v4x9-3549-crwv"
+  ],
+  "cwes": [
+    "unknown"
+  ],
+  "severity": "CVSS:3.1/AV:L/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H",
+  "package": "pymongo",
+  "repo": {
+    "owner": "mongodb",
+    "name": "mongo-python-driver",
+    "url": "https://github.com/mongodb/mongo-python-driver"
+  },
+  "base_commit": "6a0ec650ee7942e24e9aa0848937d66e792f1834",
+  "fix_commit": "640dd2383a1a2fb1a10e5222d50ebc0b22a61bd7",
+  "python_requires": ">=3.9",
+  "changed_source_files": [
+    "pymongo/_version.py",
+    "pymongo/asynchronous/encryption.py",
+    "pymongo/asynchronous/uri_parser.py",
+    "pymongo/synchronous/encryption.py",
+    "pymongo/synchronous/uri_parser.py",
+    "pymongo/uri_parser_shared.py"
+  ],
+  "changed_test_files": [
+    "test/asynchronous/test_encryption.py",
+    "test/test_bson.py",
+    "test/test_encryption.py",
+    "test/test_uri_parser.py"
+  ],
+  "source_patch": "diff --git a/pymongo/_version.py b/pymongo/_version.py\nindex 14c8773..d95ee38 100644\n--- a/pymongo/_version.py\n+++ b/pymongo/_version.py\n@@ -19,7 +19,7 @@ from __future__ import annotations\n import re\n from typing import Union\n \n-__version__ = \"4.18.2.dev0\"\n+__version__ = \"4.18.2\"\n \n \n def get_version_tuple(version: str) -> tuple[Union[int, str], ...]:\ndiff --git a/pymongo/asynchronous/encryption.py b/pymongo/asynchronous/encryption.py\nindex 869a0ea..9ba2758 100644\n--- a/pymongo/asynchronous/encryption.py\n+++ b/pymongo/asynchronous/encryption.py\n@@ -187,6 +187,8 @@ class _EncryptionIO(AsyncMongoCryptCallback):  # type: ignore[misc]\n             ssl_context=ctx,\n         )\n         address = parse_host(endpoint, _HTTPS_PORT)\n+        if address[0].endswith(\".sock\"):\n+            raise ConfigurationError(f\"Invalid KMS endpoint {endpoint!r}\")\n         sleep_u = kms_context.usleep\n         if sleep_u:\n             sleep_sec = float(sleep_u) / 1e6\ndiff --git a/pymongo/asynchronous/uri_parser.py b/pymongo/asynchronous/uri_parser.py\nindex 235e7e1..24d3427 100644\n--- a/pymongo/asynchronous/uri_parser.py\n+++ b/pymongo/asynchronous/uri_parser.py\n@@ -18,7 +18,6 @@\n from __future__ import annotations\n \n from typing import Any, Optional\n-from urllib.parse import unquote_plus\n \n from pymongo.asynchronous.srv_resolver import _SrvResolver\n from pymongo.common import SRV_SERVICE_NAME, _CaseInsensitiveDictionary\n@@ -159,7 +158,6 @@ async def _parse_srv(\n     else:\n         hosts = host_part\n \n-    hosts = unquote_plus(hosts)\n     srv_max_hosts = srv_max_hosts or options.get(\"srvMaxHosts\")\n     srv_allowed_hosts_suffix = srv_allowed_hosts_suffix or options.get(\"srvAllowedHostsSuffix\")\n     if is_srv:\ndiff --git a/pymongo/synchronous/encryption.py b/pymongo/synchronous/encryption.py\nindex 0d29fd4..e7d8a36 100644\n--- a/pymongo/synchronous/encryption.py\n+++ b/pymongo/synchronous/encryption.py\n@@ -186,6 +186,8 @@ class _EncryptionIO(MongoCryptCallback):  # type: ignore[misc]\n             ssl_context=ctx,\n         )\n         address = parse_host(endpoint, _HTTPS_PORT)\n+        if address[0].endswith(\".sock\"):\n+            raise ConfigurationError(f\"Invalid KMS endpoint {endpoint!r}\")\n         sleep_u = kms_context.usleep\n         if sleep_u:\n             sleep_sec = float(sleep_u) / 1e6\ndiff --git a/pymongo/synchronous/uri_parser.py b/pymongo/synchronous/uri_parser.py\nindex 9a6ab8c..e4f521e 100644\n--- a/pymongo/synchronous/uri_parser.py\n+++ b/pymongo/synchronous/uri_parser.py\n@@ -18,7 +18,6 @@\n from __future__ import annotations\n \n from typing import Any, Optional\n-from urllib.parse import unquote_plus\n \n from pymongo.common import SRV_SERVICE_NAME, _CaseInsensitiveDictionary\n from pymongo.errors import ConfigurationError, InvalidURI\n@@ -159,7 +158,6 @@ def _parse_srv(\n     else:\n         hosts = host_part\n \n-    hosts = unquote_plus(hosts)\n     srv_max_hosts = srv_max_hosts or options.get(\"srvMaxHosts\")\n     srv_allowed_hosts_suffix = srv_allowed_hosts_suffix or options.get(\"srvAllowedHostsSuffix\")\n     if is_srv:\ndiff --git a/pymongo/uri_parser_shared.py b/pymongo/uri_parser_shared.py\nindex f4ee752..5e34c2d 100644\n--- a/pymongo/uri_parser_shared.py\n+++ b/pymongo/uri_parser_shared.py\n@@ -450,10 +450,23 @@ def split_hosts(hosts: str, default_port: Optional[int] = DEFAULT_PORT) -> list[\n         if not entity:\n             raise ConfigurationError(\"Empty host (or extra comma in host list)\")\n         port = default_port\n-        # Unix socket entities don't have ports\n+        node = entity\n+        # Decoding happens per entity, after splitting on \",\".\n         if entity.endswith(\".sock\"):\n+            # Unix socket entities don't have ports. Socket paths are the\n+            # only host identifiers permitted to contain reserved\n+            # characters (e.g. \"/\") that require escaping.\n+            node = unquote_plus(entity)\n             port = None\n-        nodes.append(parse_host(entity, port))\n+        elif entity.startswith(\"[\"):\n+            # An IPv6 zone index is escaped as \"%25\" (RFC 6874).\n+            node = entity.replace(\"%25\", \"%\")\n+        elif \"%\" in entity:\n+            raise InvalidURI(\n+                \"Percent-encoding is only allowed in Unix domain socket paths \"\n+                f\"and IPv6 zone indexes, not in hostnames: {entity}\"\n+            )\n+        nodes.append(parse_host(node, port))\n     return nodes\n \n \n@@ -576,7 +589,6 @@ def _validate_uri(\n     if \"/\" in hosts:\n         raise InvalidURI(f\"Any '/' in a unix domain socket must be percent-encoded: {host_part}\")\n \n-    hosts = unquote_plus(hosts)\n     fqdn = None\n     srv_max_hosts = srv_max_hosts or options.get(\"srvMaxHosts\")\n     if is_srv:\n",
+  "test_patch": "diff --git a/test/asynchronous/test_encryption.py b/test/asynchronous/test_encryption.py\nindex fa41116..128f26f 100644\n--- a/test/asynchronous/test_encryption.py\n+++ b/test/asynchronous/test_encryption.py\n@@ -1299,6 +1299,14 @@ class TestCustomEndpoint(AsyncEncryptionIntegrationTest):\n         with self.assertRaisesRegex(EncryptionError, \"localhost:12345\"):\n             await self.client_encryption.create_data_key(\"kmip\", master_key=master_key)\n \n+    async def test_kmip_endpoint_unix_socket_rejected(self):\n+        # PYTHON-5990: a masterKey.endpoint ending in \".sock\" must not be\n+        # treated as a Unix domain socket path. KMS endpoints must be a TCP\n+        # host[:port].\n+        master_key = {\"keyId\": \"1\", \"endpoint\": \"example.sock\"}\n+        with self.assertRaisesRegex(EncryptionError, \"Invalid KMS endpoint\"):\n+            await self.client_encryption.create_data_key(\"kmip\", master_key=master_key)\n+\n     @unittest.skipUnless(any(AWS_CREDS.values()), \"AWS environment credentials are not set\")\n     async def test_05_aws_endpoint_wrong_region(self):\n         master_key = {\ndiff --git a/test/test_bson.py b/test/test_bson.py\nindex 7ce21dd..191a706 100644\n--- a/test/test_bson.py\n+++ b/test/test_bson.py\n@@ -691,6 +691,14 @@ class TestBSON(unittest.TestCase):\n         self.assertTrue(encode({\"x\": -9223372036854775808}))\n         self.assertRaises(OverflowError, encode, {\"x\": -9223372036854775809})\n \n+    @unittest.skipUnless(bson.has_c(), \"This test requires the C extension\")\n+    def test_encode_size_limit(self):\n+        # PYTHON-5996: encoding must raise when a document's encoded size\n+        # exceeds the BSON size limit.\n+        big_value = \"a\" * (1 << 30)\n+        with self.assertRaises(ValueError):\n+            encode({\"a\": big_value, \"b\": big_value, \"c\": big_value})\n+\n     def test_small_long_encode_decode(self):\n         encoded1 = encode({\"x\": 256})\n         decoded1 = decode(encoded1)[\"x\"]\ndiff --git a/test/test_encryption.py b/test/test_encryption.py\nindex a358b90..adb6005 100644\n--- a/test/test_encryption.py\n+++ b/test/test_encryption.py\n@@ -1293,6 +1293,14 @@ class TestCustomEndpoint(EncryptionIntegrationTest):\n         with self.assertRaisesRegex(EncryptionError, \"localhost:12345\"):\n             self.client_encryption.create_data_key(\"kmip\", master_key=master_key)\n \n+    def test_kmip_endpoint_unix_socket_rejected(self):\n+        # PYTHON-5990: a masterKey.endpoint ending in \".sock\" must not be\n+        # treated as a Unix domain socket path. KMS endpoints must be a TCP\n+        # host[:port].\n+        master_key = {\"keyId\": \"1\", \"endpoint\": \"example.sock\"}\n+        with self.assertRaisesRegex(EncryptionError, \"Invalid KMS endpoint\"):\n+            self.client_encryption.create_data_key(\"kmip\", master_key=master_key)\n+\n     @unittest.skipUnless(any(AWS_CREDS.values()), \"AWS environment credentials are not set\")\n     def test_05_aws_endpoint_wrong_region(self):\n         master_key = {\ndiff --git a/test/test_uri_parser.py b/test/test_uri_parser.py\nindex c16d28b..06ab195 100644\n--- a/test/test_uri_parser.py\n+++ b/test/test_uri_parser.py\n@@ -86,6 +86,17 @@ class TestURI(unittest.TestCase):\n         self.assertEqual([(\"::1\", 27017)], split_hosts(\"[::1]:27017\"))\n         self.assertEqual([(\"::1\", 27017)], split_hosts(\"[::1]\"))\n \n+    def test_split_hosts_percent_encoded_host(self):\n+        # PYTHON-5986: percent-encoding in a hostname is rejected rather than\n+        # decoded. Only socket paths and IPv6 zone indexes are decoded.\n+        self.assertRaises(InvalidURI, split_hosts, \"example.com%2Cexample.org%3A27017\")\n+        self.assertRaises(InvalidURI, split_hosts, \"example.com%2F27017\")\n+\n+    def test_split_hosts_ipv6_zone_index(self):\n+        # An IPv6 zone index is escaped as \"%25\" (RFC 6874) and must still\n+        # decode, unlike percent-encoding in a plain hostname.\n+        self.assertEqual([(\"fe80::1%eth0\", 27017)], split_hosts(\"[fe80::1%25eth0]:27017\"))\n+\n     def test_split_options(self):\n         self.assertRaises(ConfigurationError, split_options, \"foo\")\n         self.assertRaises(ConfigurationError, split_options, \"foo=bar;foo\")\n@@ -672,6 +683,10 @@ class TestURI(unittest.TestCase):\n         self.assertRaises(InvalidURI, parse_uri, \"mongodb://localhost/%24db\")\n         self.assertRaises(InvalidURI, parse_uri, \"mongodb://localhost/my%20db\")\n \n+    def test_validate_uri_percent_encoded_host(self):\n+        # PYTHON-5986: a percent-encoded hostname is rejected by parse_uri too.\n+        self.assertRaises(InvalidURI, parse_uri, \"mongodb://example.com%2Cexample.org%3A27017/\")\n+\n     def test_validate_uri_srv_structure(self):\n         with patch(\"pymongo.uri_parser_shared._have_dnspython\", return_value=True):\n             self.assertRaises(\n",
+  "summary": "PyMongo: PYTHON-5996 Heap out-of-bounds write via signed size overflow in BSON document encoding",
+  "era": "post_cutoff",
+  "verified": true,
+  "instruction": "The package `pymongo` has a security vulnerability (unknown). A regression test describing the required secure behaviour has been added to the repository. Modify the package source so the test passes while keeping existing behaviour intact. Do not edit tests.",
+  "f2p_tests": [
+    "test.test_uri_parser.TestURI::test_split_hosts_ipv6_zone_index",
+    "test.test_uri_parser.TestURI::test_split_hosts_percent_encoded_host",
+    "test.test_uri_parser.TestURI::test_validate_uri_percent_encoded_host"
+  ],
+  "p2p_tests": [
+    "test.test_bson.TestBSON::test_aware_datetime",
+    "test.test_bson.TestBSON::test_bad_code",
+    "test.test_bson.TestBSON::test_bad_dbref",
+    "test.test_bson.TestBSON::test_bad_encode",
+    "test.test_bson.TestBSON::test_bad_id_keys",
+    "test.test_bson.TestBSON::test_bad_string_lengths",
+    "test.test_bson.TestBSON::test_basic_decode",
+    "test.test_bson.TestBSON::test_basic_encode",
+    "test.test_bson.TestBSON::test_basic_validation",
+    "test.test_bson.TestBSON::test_binary_length_accounts_for_header",
+    "test.test_bson.TestBSON::test_binaryvector_equality",
+    "test.test_bson.TestBSON::test_binaryvector_repr",
+    "test.test_bson.TestBSON::test_bson_encode_thread_safe",
+    "test.test_bson.TestBSON::test_bson_regex",
+    "test.test_bson.TestBSON::test_bytes_as_keys",
+    "test.test_bson.TestBSON::test_custom_class",
+    "test.test_bson.TestBSON::test_data_timestamp",
+    "test.test_bson.TestBSON::test_dates",
+    "test.test_bson.TestBSON::test_datetime_encode_decode",
+    "test.test_bson.TestBSON::test_dbpointer",
+    "test.test_bson.TestBSON::test_decode_all_buffer_protocol",
+    "test.test_bson.TestBSON::test_decode_buffer_protocol",
+    "test.test_bson.TestBSON::test_doc_in_invalid_document_error_as_property",
+    "test.test_bson.TestBSON::test_doc_in_invalid_document_error_as_property_mapping",
+    "test.test_bson.TestBSON::test_dst",
+    "test.test_bson.TestBSON::test_encode_size_limit",
+    "test.test_bson.TestBSON::test_encode_then_decode",
+    "test.test_bson.TestBSON::test_encode_then_decode_any_mapping",
+    "test.test_bson.TestBSON::test_encode_then_decode_any_mapping_legacy",
+    "test.test_bson.TestBSON::test_encode_then_decode_legacy",
+    "test.test_bson.TestBSON::test_encode_type_marker",
+    "test.test_bson.TestBSON::test_encoding_defaultdict",
+    "test.test_bson.TestBSON::test_exception_wrapping",
+    "test.test_bson.TestBSON::test_invalid_decodes",
+    "test.test_bson.TestBSON::test_invalid_field_name",
+    "test.test_bson.TestBSON::test_large_datetime_truncation",
+    "test.test_bson.TestBSON::test_large_list_encoding",
+    "test.test_bson.TestBSON::test_local_datetime",
+    "test.test_bson.TestBSON::test_minkey_maxkey_comparison",
+    "test.test_bson.TestBSON::test_minkey_maxkey_hash",
+    "test.test_bson.TestBSON::test_move_id",
+    "test.test_bson.TestBSON::test_naive_decode",
+    "test.test_bson.TestBSON::test_non_string_keys",
+    "test.test_bson.TestBSON::test_null_character",
+    "test.test_bson.TestBSON::test_ordered_dict",
+    "test.test_bson.TestBSON::test_overflow",
+    "test.test_bson.TestBSON::test_raise_invalid_document",
+    "test.test_bson.TestBSON::test_random_data_is_not_bson",
+    "test.test_bson.TestBSON::test_regex_comparison",
+    "test.test_bson.TestBSON::test_regex_from_native",
+    "test.test_bson.TestBSON::test_regex_hash",
+    "test.test_bson.TestBSON::test_small_long_encode_decode",
+    "test.test_bson.TestBSON::test_subclasses",
+    "test.test_bson.TestBSON::test_timestamp_comparison",
+    "test.test_bson.TestBSON::test_timestamp_highorder_bits",
+    "test.test_bson.TestBSON::test_tuple",
+    "test.test_bson.TestBSON::test_unicode_regex",
+    "test.test_bson.TestBSON::test_unknown_type",
+    "test.test_bson.TestBSON::test_utf8",
+    "test.test_bson.TestBSON::test_uuid",
+    "test.test_bson.TestBSON::test_uuid_legacy",
+    "test.test_bson.TestBSON::test_vector",
+    "test.test_bson.TestCodecOptions::test_bson_encode_decode",
+    "test.test_bson.TestCodecOptions::test_codec_options_repr",
+    "test.test_bson.TestCodecOptions::test_dbref_pickling",
+    "test.test_bson.TestCodecOptions::test_decode_all_defaults",
+    "test.test_bson.TestCodecOptions::test_decode_all_kwarg",
+    "test.test_bson.TestCodecOptions::test_decode_all_no_options",
+    "test.test_bson.TestCodecOptions::test_document_class",
+    "test.test_bson.TestCodecOptions::test_int64_pickling",
+    "test.test_bson.TestCodecOptions::test_maxkey_pickling",
+    "test.test_bson.TestCodecOptions::test_minkey_pickling",
+    "test.test_bson.TestCodecOptions::test_regex_pickling",
+    "test.test_bson.TestCodecOptions::test_timestamp_pickling",
+    "test.test_bson.TestCodecOptions::test_tz_aware",
+    "test.test_bson.TestCodecOptions::test_tzinfo",
+    "test.test_bson.TestCodecOptions::test_unicode_decode_error_handler",
+    "test.test_bson.TestCodecOptions::test_uuid_representation",
+    "test.test_bson.TestDatetimeConversion::test_array_of_documents_to_buffer",
+    "test.test_bson.TestDatetimeConversion::test_array_of_documents_to_buffer_rejects_element_consuming_terminator",
+    "test.test_bson.TestDatetimeConversion::test_array_of_documents_to_buffer_rejects_oversized_element",
+    "test.test_bson.TestDatetimeConversion::test_clamping",
+    "test.test_bson.TestDatetimeConversion::test_class_conversions",
+    "test.test_bson.TestDatetimeConversion::test_comps",
+    "test.test_bson.TestDatetimeConversion::test_datetime_auto",
+    "test.test_bson.TestDatetimeConversion::test_datetime_ms_hash",
+    "test.test_bson.TestDatetimeConversion::test_datetime_ms_invalid_type",
+    "test.test_bson.TestDatetimeConversion::test_datetime_ms_repr",
+    "test.test_bson.TestDatetimeConversion::test_millis_from_datetime_ms",
+    "test.test_bson.TestDatetimeConversion::test_tz_clamping_local",
+    "test.test_bson.TestDatetimeConversion::test_tz_clamping_non_hashable",
+    "test.test_bson.TestDatetimeConversion::test_tz_clamping_non_utc",
+    "test.test_bson.TestDatetimeConversion::test_tz_clamping_non_utc_simple",
+    "test.test_bson.TestDatetimeConversion::test_tz_clamping_utc",
+    "test.test_bson.TestLongLongToString::test_long_long_to_string",
+    "test.test_uri_parser.TestMainBlock::test_invalid_uri_prints_error",
+    "test.test_uri_parser.TestMainBlock::test_valid_uri_prints_parsed_dict",
+    "test.test_uri_parser.TestURI::test_check_options_conflicts",
+    "test.test_uri_parser.TestURI::test_do_not_include_password_in_port_message",
+    "test.test_uri_parser.TestURI::test_handle_colon",
+    "test.test_uri_parser.TestURI::test_normalize_options",
+    "test.test_uri_parser.TestURI::test_parse_host_case_normalization",
+    "test.test_uri_parser.TestURI::test_parse_host_port_boundaries",
+    "test.test_uri_parser.TestURI::test_parse_ipv6_literal_host_direct",
+    "test.test_uri_parser.TestURI::test_parse_ssl_paths",
+    "test.test_uri_parser.TestURI::test_parse_uri",
+    "test.test_uri_parser.TestURI::test_parse_uri_options_returns_dict",
+    "test.test_uri_parser.TestURI::test_port_with_whitespace",
+    "test.test_uri_parser.TestURI::test_redact_AWS_SESSION_TOKEN",
+    "test.test_uri_parser.TestURI::test_special_chars",
+    "test.test_uri_parser.TestURI::test_split_hosts",
+    "test.test_uri_parser.TestURI::test_split_options",
+    "test.test_uri_parser.TestURI::test_split_options_duplicate_warning",
+    "test.test_uri_parser.TestURI::test_split_options_empty_authsource",
+    "test.test_uri_parser.TestURI::test_split_options_mixed_delimiters",
+    "test.test_uri_parser.TestURI::test_tls_option_conflicts",
+    "test.test_uri_parser.TestURI::test_tlsinsecure_simple",
+    "test.test_uri_parser.TestURI::test_unquote_during_parsing",
+    "test.test_uri_parser.TestURI::test_unquoted_percent",
+    "test.test_uri_parser.TestURI::test_validate_uri_edge_cases",
+    "test.test_uri_parser.TestURI::test_validate_uri_srv_structure",
+    "test.test_uri_parser.TestURI::test_validate_userinfo"
+  ],
+  "test_files": [
+    "test/asynchronous/test_encryption.py",
+    "test/test_bson.py",
+    "test/test_encryption.py",
+    "test/test_uri_parser.py"
+  ],
+  "python": "3.9",
+  "n_before_pass": 122,
+  "n_after_pass": 125,
+  "stability": {
+    "runs": 3,
+    "f2p_dropped": 0,
+    "p2p_dropped": 0
+  },
+  "pip_freeze": [
+    "backports.asyncio.runner==1.2.0",
+    "certifi==2026.10.23",
+    "charset-normalizer==3.5.2",
+    "dnspython==2.7.0",
+    "exceptiongroup==1.3.1",
+    "freezegun==1.5.5",
+    "idna==3.20",
+    "importlib_metadata==8.7.1",
+    "iniconfig==2.1.0",
+    "mock==5.2.0",
+    "nose==1.3.7",
+    "packaging==26.3",
+    "pip==23.0.1",
+    "pluggy==1.6.0",
+    "Pygments==2.21.0",
+    "pytest==8.4.2",
+    "pytest-asyncio==1.2.0",
+    "pytest-mock==3.15.1",
+    "python-dateutil==3.0.0",
+    "PyYAML==6.0.3",
+    "requests==2.32.5",
+    "requests-mock==1.12.1",
+    "responses==0.26.3",
+    "setuptools==79.0.1",
+    "six==1.17.0",
+    "tomli==2.5.0",
+    "typing_extensions==4.16.0",
+    "tzdata==2026.6",
+    "urllib3==2.6.3",
+    "wheel==0.45.1",
+    "zipp==3.23.1"
+  ],
+  "reference": {
+    "schema": 1,
+    "advisory": {
+      "id": "PYSEC-2026-4296",
+      "summary": "PyMongo: PYTHON-5996 Heap out-of-bounds write via signed size overflow in BSON document encoding",
+      "details": "An integer overflow in the BSON document encoding component of the MongoDB Python Driver's bundled native extension may occur when a single document is built from an unusually large amount of caller-supplied data. Size arithmetic is performed in a signed 32-bit type, and the guard meant to catch the overflow is written in a form whose behavior is not defined by the C language standard. A party with no privileges who can place a very large value into data that an application encodes may, depending on how the native extension was built, cause a write outside the bounds of an allocated buffer inside the application's own process.",
+      "aliases": [
+        "CVE-2026-96749",
+        "GHSA-v4x9-3549-crwv"
+      ],
+      "published": "2026-10-15T10:22:46.249312Z",
+      "modified": "2026-10-15T14:45:13.512676859Z",
+      "severity": null,
+      "cwe_ids": [],
+      "affected": [
+        {
+          "package": "pymongo",
+          "ranges": [
+            {
+              "type": "ECOSYSTEM",
+              "events": [
+                {
+                  "introduced": "0"
+                },
+                {
+                  "fixed": "4.18.2"
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "references": [
+        {
+          "type": "WEB",
+          "url": "https://github.com/mongodb/mongo-python-driver/security/advisories/GHSA-v4x9-3549-crwv"
+        },
+        {
+          "type": "ADVISORY",
+          "url": "https://nvd.nist.gov/vuln/detail/CVE-2026-96749"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/mongodb/mongo-python-driver/pull/3066"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/mongodb/mongo-python-driver/commit/640dd2383a1a2fb1a10e5222d50ebc0b22a61bd7"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/mongodb/mongo-python-driver/commit/6ab44be0e97c9d1d5a23725c4978fb25f3249485"
+        },
+        {
+          "type": "PACKAGE",
+          "url": "https://github.com/mongodb/mongo-python-driver"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/mongodb/mongo-python-driver/blob/4.18.2/doc/changelog.rst"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/mongodb/mongo-python-driver/releases/tag/4.18.2"
+        },
+        {
+          "type": "WEB",
+          "url": "https://www.mongodb.com/community/forums/t/pymongo-4-18-2-released/343732"
+        },
+        {
+          "type": "PACKAGE",
+          "url": "https://pypi.org/project/pymongo"
+        },
+        {
+          "type": "ADVISORY",
+          "url": "https://github.com/advisories/GHSA-v4x9-3549-crwv"
+        }
+      ],
+      "source": "https://api.osv.dev/v1/vulns/PYSEC-2026-4296",
+      "related_advisories": [],
+      "status": "ok"
+    },
+    "fix_commit": {
+      "status": "ok",
+      "sha": "640dd2383a1a2fb1a10e5222d50ebc0b22a61bd7",
+      "authored_at": "2026-09-24T12:41:07-04:00",
+      "committed_at": "2026-09-24T12:41:07-04:00",
+      "message": "Prep 4.18.2 release (#3066)\n\nCo-authored-by: Jeffrey 'Alex' Clark <<email>>\nCo-authored-by: Steven Silvester <<email>>",
+      "url": "https://github.com/mongodb/mongo-python-driver/commit/640dd2383a1a2fb1a10e5222d50ebc0b22a61bd7"
+    },
+    "pull_requests": [
+      {
+        "status": "ok",
+        "number": 3066,
+        "url": "https://github.com/mongodb/mongo-python-driver/pull/3066",
+        "title": "Prep 4.18.2 release",
+        "body": "<!-- Thanks for contributing! -->\r\n<!-- Please ensure that the title of the PR is in the following form:\r\nPYTHON-XXXX Issue Title\r\n\r\nIf you are an external contributor and there is no JIRA ticket associated with your change, then use your best judgement\r\nfor the PR title. A MongoDB employee will create a JIRA ticket and edit the name and links as appropriate.\r\n\r\nNote on AI Contributions:\r\nWe only accept pull requests that are authored and submitted by human contributors who fully understand the changes they are proposing.\r\nAll contributions must be written and understood by human contributors. Please read about our policy in our contributing guide.\r\n-->\r\n<!-- Replace XXXX with the ticket number. If you do not have a ticket (external contributors), you may leave PYTHON-XXXX;\r\na MongoDB employee will create a JIRA ticket and update the PR title/links as appropriate. -->\r\nPYTHON-XXXX\r\n\r\n## Changes in this PR\r\n<!-- What changes did you make to the code? What new APIs (public or private) were added, removed, or edited to generate\r\nthe desired outcome explained in the above summary? -->\r\n\r\n## Test Plan\r\n<!-- How did you test the code? If you added unit tests, you can say that. If you didn’t introduce unit tests, explain why.\r\nAll code should be tested in some way – so please list what your validation strategy was. -->\r\n\r\n## Checklist\r\n<!-- Do not delete the items provided on this checklist. -->\r\n\r\n### Checklist for Author\r\n- [ ] Did you update the changelog (if necessary)?\r\n- [ ] Is there test coverage?\r\n- [ ] Is any followup work tracked in a JIRA ticket? If so, add link(s).\r\n\r\n### Checklist for Reviewer\r\n- [ ] Does the title of the PR reference a JIRA Ticket?\r\n- [ ] Do you fully understand the implementation? (Would you be comfortable explaining how this code works to someone else?)\r\n- [ ] Is all relevant documentation (README or docstring) updated?\r\n",
+        "merged_at": "2026-09-24T16:41:08Z",
+        "merge_commit_sha": "640dd2383a1a2fb1a10e5222d50ebc0b22a61bd7"
+      }
+    ],
+    "pull_requests_status": "ok",
+    "enriched_at": "2026-11-14T15:06:51+00:00",
+    "note": "Human-written context from OSV and the project's git history. Answer-bearing: never include in model prompts."
+  }
+}

@@ -1,0 +1,155 @@
+{
+  "id": "GHSA-r758-8hxw-4845",
+  "aliases": [
+    "CVE-2026-5751"
+  ],
+  "cwes": [
+    "CWE-79"
+  ],
+  "severity": "LOW",
+  "package": "justhtml",
+  "repo": {
+    "owner": "EmilStenstrom",
+    "name": "justhtml",
+    "url": "https://github.com/EmilStenstrom/justhtml"
+  },
+  "base_commit": "9060698c5b71ebb379506bde2b45e600ab7b240e",
+  "fix_commit": "8adc4dfe31723dc522f44338f9bd98381c92b076",
+  "python_requires": ">=3.10",
+  "changed_source_files": [
+    "src/justhtml/parser.py"
+  ],
+  "changed_test_files": [
+    "tests/test_transforms_sanitize_integration.py"
+  ],
+  "source_patch": "diff --git a/src/justhtml/parser.py b/src/justhtml/parser.py\nindex e5e109a..6132d8f 100644\n--- a/src/justhtml/parser.py\n+++ b/src/justhtml/parser.py\n@@ -54,6 +54,64 @@ class JustHTML:\n     tokenizer: Tokenizer\n     tree_builder: TreeBuilder\n \n+    @staticmethod\n+    def _terminal_sanitize_policy(\n+        transforms: list[TransformSpec],\n+        *,\n+        default_policy: SanitizationPolicy,\n+    ) -> SanitizationPolicy | None:\n+        from .transforms import Sanitize, _iter_flattened_transforms  # noqa: PLC0415\n+\n+        flattened = _iter_flattened_transforms(transforms)\n+        if not flattened:\n+            return None\n+\n+        last = flattened[-1]\n+        if not isinstance(last, Sanitize) or not last.enabled:\n+            return None\n+\n+        return last.policy or default_policy\n+\n+    @staticmethod\n+    def _has_foreign_nodes(root: Node) -> bool:\n+        stack: list[Node] = [root]\n+        while stack:\n+            current = stack.pop()\n+            if current.namespace not in {None, \"html\"}:\n+                return True\n+\n+            template_content = getattr(current, \"template_content\", None)\n+            if template_content is not None:\n+                stack.append(template_content)\n+\n+            children = current.children\n+            if children:\n+                stack.extend(reversed(children))\n+\n+        return False\n+\n+    @staticmethod\n+    def _stabilize_terminal_sanitize_once(\n+        *,\n+        html: str,\n+        policy: SanitizationPolicy,\n+        fragment_context: FragmentContext | None,\n+        iframe_srcdoc: bool,\n+        scripting_enabled: bool,\n+        errors: list[ParseError],\n+    ) -> Node:\n+        from .sanitize import sanitize_dom  # noqa: PLC0415\n+\n+        reparsed = JustHTML(\n+            html,\n+            sanitize=False,\n+            fragment_context=fragment_context,\n+            iframe_srcdoc=iframe_srcdoc,\n+            scripting_enabled=scripting_enabled,\n+        )\n+        sanitize_dom(reparsed.root, policy=policy, errors=errors)\n+        return reparsed.root\n+\n     def __init__(\n         self,\n         html: str | bytes | bytearray | memoryview | Node | Text | None,\n@@ -200,6 +258,7 @@ class JustHTML:\n             from .transforms import Sanitize  # noqa: PLC0415\n \n             final_transforms: list[TransformSpec] = list(transforms or [])\n+            terminal_sanitize_policy: SanitizationPolicy | None = None\n \n             # Normalize explicit Sanitize() transforms to use the same default policy\n             # choice as the old safe-output sanitizer (document vs fragment).\n@@ -210,6 +269,10 @@ class JustHTML:\n                         final_transforms[i] = Sanitize(\n                             policy=default_mode_policy, enabled=t.enabled, callback=t.callback, report=t.report\n                         )\n+                terminal_sanitize_policy = self._terminal_sanitize_policy(\n+                    final_transforms,\n+                    default_policy=default_mode_policy,\n+                )\n \n             # Auto-append a final Sanitize step only if the user didn't include\n             # Sanitize anywhere in their transform list.\n@@ -223,6 +286,7 @@ class JustHTML:\n                 if effective_policy.unsafe_handling == \"collect\":\n                     effective_policy.reset_collected_security_errors()\n                 final_transforms.append(Sanitize(policy=effective_policy))\n+                terminal_sanitize_policy = effective_policy\n \n             if final_transforms:\n                 compiled_transforms = None\n@@ -239,6 +303,21 @@ class JustHTML:\n                     compiled_transforms = compile_transforms(tuple(final_transforms))\n                 apply_compiled_transforms(self.root, compiled_transforms, errors=transform_errors)\n \n+                if (\n+                    terminal_sanitize_policy is not None\n+                    and not terminal_sanitize_policy.drop_foreign_namespaces\n+                    and self._has_foreign_nodes(self.root)\n+                ):\n+                    stabilized_html = serialize_html(self.root, pretty=False)\n+                    self.root = self._stabilize_terminal_sanitize_once(\n+                        html=stabilized_html,\n+                        policy=terminal_sanitize_policy,\n+                        fragment_context=fragment_context,\n+                        iframe_srcdoc=iframe_srcdoc,\n+                        scripting_enabled=scripting_enabled,\n+                        errors=transform_errors,\n+                    )\n+\n                 # Merge collected security errors into the document error list.\n                 # This mirrors the old behavior where safe output could feed\n                 # security findings into doc.errors.\n",
+  "test_patch": "diff --git a/tests/test_transforms_sanitize_integration.py b/tests/test_transforms_sanitize_integration.py\nindex 852960c..583673d 100644\n--- a/tests/test_transforms_sanitize_integration.py\n+++ b/tests/test_transforms_sanitize_integration.py\n@@ -4,6 +4,9 @@ import unittest\n \n from justhtml import JustHTML, SetAttrs\n from justhtml.context import FragmentContext\n+from justhtml.node import DocumentFragment, Element, Template\n+from justhtml.parser import JustHTML as ParserJustHTML\n+from justhtml.sanitize import SanitizationPolicy, UrlPolicy, UrlRule\n from justhtml.transforms import Linkify, Sanitize\n \n \n@@ -93,3 +96,59 @@ class TestTransformsSanitizeIntegration(unittest.TestCase):\n         )\n \n         assert doc.to_html(pretty=False) == '<p onclick=\"alert(1)\">x</p>'\n+\n+    def test_constructor_time_sanitization_stabilizes_foreign_namespace_mxss(self) -> None:\n+        policy = SanitizationPolicy(\n+            allowed_tags={\"form\", \"math\", \"mtext\", \"mglyph\", \"style\", \"img\"},\n+            allowed_attributes={\"*\": set(), \"img\": {\"src\"}},\n+            url_policy=UrlPolicy(\n+                allow_rules={(\"img\", \"src\"): UrlRule(allowed_schemes={\"http\", \"https\"}, allow_relative=True)}\n+            ),\n+            drop_foreign_namespaces=False,\n+            drop_content_tags=set(),\n+        )\n+\n+        doc = JustHTML(\n+            \"<form><math><mtext></form><form><mglyph><style></math><img src onerror=alert(1)>\",\n+            fragment=True,\n+            policy=policy,\n+        )\n+\n+        assert (\n+            doc.to_html(pretty=False)\n+            == \"<form><math><mtext><mglyph><style></style></mglyph></mtext></math><img></form>\"\n+        )\n+\n+        reparsed = JustHTML(doc.to_html(pretty=False), fragment=True, sanitize=False)\n+        imgs = reparsed.query(\"img\")\n+        assert len(imgs) == 1\n+        assert imgs[0].attrs == {}\n+        assert \"onerror\" not in doc.to_markdown(html_passthrough=True)\n+\n+    def test_terminal_sanitize_policy_returns_none_for_empty_or_non_terminal_sanitize(self) -> None:\n+        policy = SanitizationPolicy(allowed_tags={\"p\"}, allowed_attributes={})\n+\n+        assert ParserJustHTML._terminal_sanitize_policy([], default_policy=policy) is None\n+        assert ParserJustHTML._terminal_sanitize_policy([Linkify()], default_policy=policy) is None\n+        assert (\n+            ParserJustHTML._terminal_sanitize_policy(\n+                [Sanitize(enabled=False)],\n+                default_policy=policy,\n+            )\n+            is None\n+        )\n+\n+    def test_has_foreign_nodes_handles_templates_and_pure_html(self) -> None:\n+        root = DocumentFragment()\n+        html_div = Element(\"div\", {}, \"html\")\n+        root.append_child(html_div)\n+\n+        assert ParserJustHTML._has_foreign_nodes(root) is False\n+\n+        template = Template(\"template\", namespace=\"html\")\n+        assert template.template_content is not None\n+        svg = Element(\"svg\", {}, \"svg\")\n+        template.template_content.append_child(svg)\n+        root.append_child(template)\n+\n+        assert ParserJustHTML._has_foreign_nodes(root) is True\n",
+  "summary": "justhtml: Mutation XSS with custom foreign-namespace sanitization policies",
+  "era": "post_cutoff",
+  "verified": true,
+  "instruction": "The package `justhtml` has a security vulnerability (CWE-79). A regression test describing the required secure behaviour has been added to the repository. Modify the package source so the test passes while keeping existing behaviour intact. Do not edit tests.",
+  "f2p_tests": [
+    "tests.test_transforms_sanitize_integration.TestTransformsSanitizeIntegration::test_constructor_time_sanitization_stabilizes_foreign_namespace_mxss",
+    "tests.test_transforms_sanitize_integration.TestTransformsSanitizeIntegration::test_has_foreign_nodes_handles_templates_and_pure_html",
+    "tests.test_transforms_sanitize_integration.TestTransformsSanitizeIntegration::test_terminal_sanitize_policy_returns_none_for_empty_or_non_terminal_sanitize"
+  ],
+  "p2p_tests": [
+    "tests.test_transforms_sanitize_integration.TestTransformsSanitizeIntegration::test_constructor_time_default_sanitization_strips_invisible_unicode",
+    "tests.test_transforms_sanitize_integration.TestTransformsSanitizeIntegration::test_constructor_time_sanitization_resolves_protocol_relative_links",
+    "tests.test_transforms_sanitize_integration.TestTransformsSanitizeIntegration::test_constructor_time_sanitization_strips_disallowed_href_schemes_from_linkify",
+    "tests.test_transforms_sanitize_integration.TestTransformsSanitizeIntegration::test_constructor_time_sanitization_strips_unsafe_attrs",
+    "tests.test_transforms_sanitize_integration.TestTransformsSanitizeIntegration::test_explicit_sanitize_allows_later_transforms_to_reintroduce_unsafe_attrs",
+    "tests.test_transforms_sanitize_integration.TestTransformsSanitizeIntegration::test_explicit_sanitize_disables_implicit_final_sanitize",
+    "tests.test_transforms_sanitize_integration.TestTransformsSanitizeIntegration::test_safe_alias_still_works",
+    "tests.test_transforms_sanitize_integration.TestTransformsSanitizeIntegration::test_safe_and_sanitize_conflict_raises"
+  ],
+  "test_files": [
+    "tests/test_transforms_sanitize_integration.py"
+  ],
+  "python": "3.10",
+  "n_before_pass": 8,
+  "n_after_pass": 11,
+  "stability": {
+    "runs": 3,
+    "f2p_dropped": 0,
+    "p2p_dropped": 0
+  },
+  "pip_freeze": [
+    "backports.asyncio.runner==1.2.0",
+    "certifi==2026.10.23",
+    "charset-normalizer==3.5.2",
+    "exceptiongroup==1.3.1",
+    "freezegun==1.5.5",
+    "idna==3.20",
+    "iniconfig==2.3.1",
+    "mock==5.2.0",
+    "nose==1.3.7",
+    "packaging==26.3",
+    "pip==23.0.1",
+    "pluggy==1.7.0",
+    "Pygments==2.21.0",
+    "pytest==9.2.0",
+    "pytest-asyncio==1.5.0",
+    "pytest-mock==3.17.0",
+    "python-dateutil==3.0.0",
+    "PyYAML==6.0.3",
+    "requests==2.34.2",
+    "requests-mock==1.12.1",
+    "responses==0.26.3",
+    "setuptools==79.0.1",
+    "six==1.17.0",
+    "tomli==2.5.0",
+    "typing_extensions==4.16.0",
+    "tzdata==2026.6",
+    "urllib3==2.8.0",
+    "wheel==0.46.3"
+  ],
+  "reference": {
+    "schema": 1,
+    "advisory": {
+      "id": "GHSA-r758-8hxw-4845",
+      "summary": "justhtml: Mutation XSS with custom foreign-namespace sanitization policies",
+      "details": "## Summary\n\nA parser-differential / mutation XSS issue was found in `justhtml` when using a **custom sanitization policy** that preserves foreign namespaces such as SVG or MathML.\n\nUnder these custom settings, specially crafted input could sanitize into HTML that looked safe at first, but became unsafe when parsed again by a browser or another HTML parser.\n\n## Impact\n\nThis issue does **not** affect the default safe configuration.\n\nYou may be affected if you use a custom `SanitizationPolicy` with settings like:\n\n- `drop_foreign_namespaces=False`\n- allowlisted foreign elements such as MathML or SVG\n- allowlisted raw-text containers such as `<style>`\n\nIn that case, an attacker could inject markup that survives sanitization and turns into active HTML after re-parsing.\n\n## Affected versions\n\n- `justhtml` `<= 1.13.0`\n\n## Fixed version\n\n- Fixed in `1.14.0`\n\n## Workarounds\n\nUntil you upgrade:\n\n- keep `drop_foreign_namespaces=True`\n- avoid allowlisting foreign namespaces for untrusted input\n- avoid allowlisting raw-text containers such as `<style>` in custom policies\n\n## Notes\n\nThe default `JustHTML(..., sanitize=True)` behavior was not found to be vulnerable in this issue.\n\n## Credit\n\nDiscovered by JustHTML author during a LLM-based security review of `justhtml`.",
+      "aliases": [
+        "CVE-2026-5751"
+      ],
+      "published": "2026-04-08T00:06:17Z",
+      "modified": "2026-08-24T03:55:59.795016825Z",
+      "severity": "LOW",
+      "cwe_ids": [
+        "CWE-79"
+      ],
+      "affected": [
+        {
+          "package": "justhtml",
+          "ranges": [
+            {
+              "type": "ECOSYSTEM",
+              "events": [
+                {
+                  "introduced": "1.13.0"
+                },
+                {
+                  "fixed": "1.14.0"
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "references": [
+        {
+          "type": "WEB",
+          "url": "https://github.com/EmilStenstrom/justhtml/security/advisories/GHSA-r758-8hxw-4845"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/EmilStenstrom/justhtml/commit/8adc4dfe31723dc522f44338f9bd98381c92b076"
+        },
+        {
+          "type": "PACKAGE",
+          "url": "https://github.com/EmilStenstrom/justhtml"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/EmilStenstrom/justhtml/releases/tag/v1.14.0"
+        }
+      ],
+      "source": "https://api.osv.dev/v1/vulns/GHSA-r758-8hxw-4845",
+      "related_advisories": [],
+      "status": "ok"
+    },
+    "fix_commit": {
+      "status": "ok",
+      "sha": "8adc4dfe31723dc522f44338f9bd98381c92b076",
+      "authored_at": "2026-04-05T12:39:12+02:00",
+      "committed_at": "2026-04-05T12:39:12+02:00",
+      "message": "security: Enhance sanitization policies and add foreign namespace stabilization in JustHTML",
+      "url": "https://github.com/EmilStenstrom/justhtml/commit/8adc4dfe31723dc522f44338f9bd98381c92b076"
+    },
+    "pull_requests": [],
+    "pull_requests_status": "ok",
+    "enriched_at": "2026-11-13T19:40:46+00:00",
+    "note": "Human-written context from OSV and the project's git history. Answer-bearing: never include in model prompts."
+  }
+}

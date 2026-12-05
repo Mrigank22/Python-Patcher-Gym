@@ -1,0 +1,271 @@
+{
+  "id": "GHSA-35mr-4567-66vg",
+  "aliases": [],
+  "cwes": [
+    "CWE-835"
+  ],
+  "severity": "MODERATE",
+  "package": "dulwich",
+  "repo": {
+    "owner": "jelmer",
+    "name": "dulwich",
+    "url": "https://github.com/jelmer/dulwich"
+  },
+  "base_commit": "e5bc9a4604e1699509447bc09760850062382d8d",
+  "fix_commit": "d06ffc3e1aff0ea0a32094debead891be0083eb7",
+  "python_requires": ">=3.10",
+  "changed_source_files": [
+    "dulwich/pack.py"
+  ],
+  "changed_test_files": [
+    "tests/test_pack.py"
+  ],
+  "source_patch": "diff --git a/dulwich/pack.py b/dulwich/pack.py\nindex 844dd55..7b1d23b 100644\n--- a/dulwich/pack.py\n+++ b/dulwich/pack.py\n@@ -1485,6 +1485,11 @@ def unpack_object(\n             delta_base_offset += 1\n             delta_base_offset <<= 7\n             delta_base_offset += byte & 0x7F\n+        if delta_base_offset == 0:\n+            # A zero offset makes the delta reference itself, which would\n+            # loop forever in resolve_object. git's C client rejects this\n+            # with \"delta offset == 0 is invalid\".\n+            raise ApplyDeltaError(\"OFS_DELTA has delta_base_offset of 0\")\n         delta_base = delta_base_offset\n     elif type_num == REF_DELTA:\n         # Determine hash size from hash_func\n",
+  "test_patch": "diff --git a/tests/test_pack.py b/tests/test_pack.py\nindex fd580e9..8288c08 100644\n--- a/tests/test_pack.py\n+++ b/tests/test_pack.py\n@@ -1035,6 +1035,20 @@ class WritePackTests(TestCase):\n         finally:\n             f.close()\n \n+    def test_unpack_object_rejects_zero_ofs_delta(self) -> None:\n+        # An OFS_DELTA with delta_base_offset == 0 would reference itself\n+        # and cause resolve_object to loop forever. Reject at parse time.\n+        header = bytes([(OFS_DELTA << 4) | 0])\n+        ofs_bytes = bytes([0x00])\n+        body = zlib.compress(b\"\")\n+        f = BytesIO(header + ofs_bytes + body)\n+        self.assertRaises(\n+            ApplyDeltaError,\n+            unpack_object,\n+            f.read,\n+            DEFAULT_OBJECT_FORMAT.hash_func,\n+        )\n+\n     def test_write_pack_object_sha(self) -> None:\n         f = BytesIO()\n         f.write(b\"header\")\n",
+  "summary": "Dulwich: Infinite Loop Denial of Service (DoS) in Packfile Object Resolution",
+  "era": "post_cutoff",
+  "verified": true,
+  "instruction": "The package `dulwich` has a security vulnerability (CWE-835). A regression test describing the required secure behaviour has been added to the repository. Modify the package source so the test passes while keeping existing behaviour intact. Do not edit tests.",
+  "f2p_tests": [
+    "tests.test_pack.WritePackTests::test_unpack_object_rejects_zero_ofs_delta"
+  ],
+  "p2p_tests": [
+    "tests.test_pack.DeltaChainIteratorTests::test_bad_ext_ref_non_thin_pack",
+    "tests.test_pack.DeltaChainIteratorTests::test_bad_ext_ref_thin_pack",
+    "tests.test_pack.DeltaChainIteratorTests::test_branchy_chain",
+    "tests.test_pack.DeltaChainIteratorTests::test_ext_ref",
+    "tests.test_pack.DeltaChainIteratorTests::test_ext_ref_chain",
+    "tests.test_pack.DeltaChainIteratorTests::test_ext_ref_chain_degenerate",
+    "tests.test_pack.DeltaChainIteratorTests::test_ext_ref_deltified_object_based_on_itself",
+    "tests.test_pack.DeltaChainIteratorTests::test_ext_ref_multiple_times",
+    "tests.test_pack.DeltaChainIteratorTests::test_long_chain",
+    "tests.test_pack.DeltaChainIteratorTests::test_mixed_chain",
+    "tests.test_pack.DeltaChainIteratorTests::test_multiple_ext_refs",
+    "tests.test_pack.DeltaChainIteratorTests::test_no_deltas",
+    "tests.test_pack.DeltaChainIteratorTests::test_ofs_and_ref_deltas",
+    "tests.test_pack.DeltaChainIteratorTests::test_ofs_deltas",
+    "tests.test_pack.DeltaChainIteratorTests::test_ofs_deltas_chain",
+    "tests.test_pack.DeltaChainIteratorTests::test_ref_delta_rejects_empty_commit_payload",
+    "tests.test_pack.DeltaChainIteratorTests::test_ref_deltas",
+    "tests.test_pack.DeltaChainIteratorTests::test_ref_deltas_chain",
+    "tests.test_pack.DeltaEncodeSizeTests::test_basic",
+    "tests.test_pack.DeltifyTests::test_empty",
+    "tests.test_pack.DeltifyTests::test_simple_delta",
+    "tests.test_pack.DeltifyTests::test_single",
+    "tests.test_pack.EncodeCopyOperationTests::test_basic",
+    "tests.test_pack.PackIndexTests::test_file_open_until_close",
+    "tests.test_pack.PackIndexTests::test_get_stored_checksum",
+    "tests.test_pack.PackIndexTests::test_idx_deletable_after_close",
+    "tests.test_pack.PackIndexTests::test_index_check",
+    "tests.test_pack.PackIndexTests::test_index_len",
+    "tests.test_pack.PackIndexTests::test_iter",
+    "tests.test_pack.PackIndexTests::test_iter_prefix",
+    "tests.test_pack.PackIndexTests::test_iterentries",
+    "tests.test_pack.PackIndexTests::test_object_offset",
+    "tests.test_pack.PackIndexTests::test_object_sha1",
+    "tests.test_pack.ReadZlibTests::test_decompress_buffer_size_1",
+    "tests.test_pack.ReadZlibTests::test_decompress_buffer_size_2",
+    "tests.test_pack.ReadZlibTests::test_decompress_buffer_size_3",
+    "tests.test_pack.ReadZlibTests::test_decompress_buffer_size_4",
+    "tests.test_pack.ReadZlibTests::test_decompress_empty",
+    "tests.test_pack.ReadZlibTests::test_decompress_include_comp",
+    "tests.test_pack.ReadZlibTests::test_decompress_no_crc32",
+    "tests.test_pack.ReadZlibTests::test_decompress_size",
+    "tests.test_pack.ReadZlibTests::test_decompress_truncated",
+    "tests.test_pack.ReadZlibTests::test_simple_decompress",
+    "tests.test_pack.TestMemoryIndexWriting::test_empty",
+    "tests.test_pack.TestMemoryIndexWriting::test_large",
+    "tests.test_pack.TestMemoryIndexWriting::test_single",
+    "tests.test_pack.TestPack::test_check_length_and_checksum",
+    "tests.test_pack.TestPack::test_checksum_mismatch",
+    "tests.test_pack.TestPack::test_commit_obj",
+    "tests.test_pack.TestPack::test_contains",
+    "tests.test_pack.TestPack::test_copy",
+    "tests.test_pack.TestPack::test_data_missing_file_raises_pack_disappeared",
+    "tests.test_pack.TestPack::test_get",
+    "tests.test_pack.TestPack::test_get_object_at",
+    "tests.test_pack.TestPack::test_index_missing_file_raises_pack_disappeared",
+    "tests.test_pack.TestPack::test_iter",
+    "tests.test_pack.TestPack::test_iterobjects",
+    "tests.test_pack.TestPack::test_iterobjects_2",
+    "tests.test_pack.TestPack::test_iterobjects_subset",
+    "tests.test_pack.TestPack::test_iterobjects_subset_empty",
+    "tests.test_pack.TestPack::test_iterobjects_subset_nonexistent",
+    "tests.test_pack.TestPack::test_keep_message",
+    "tests.test_pack.TestPack::test_keep_no_message",
+    "tests.test_pack.TestPack::test_len",
+    "tests.test_pack.TestPack::test_length_mismatch",
+    "tests.test_pack.TestPack::test_name",
+    "tests.test_pack.TestPack::test_pack_tuples",
+    "tests.test_pack.TestPackData::test_close_twice",
+    "tests.test_pack.TestPackData::test_compute_file_sha",
+    "tests.test_pack.TestPackData::test_compute_file_sha_short_file",
+    "tests.test_pack.TestPackData::test_create_index_v1",
+    "tests.test_pack.TestPackData::test_create_index_v2",
+    "tests.test_pack.TestPackData::test_create_index_v3",
+    "tests.test_pack.TestPackData::test_create_index_version3",
+    "tests.test_pack.TestPackData::test_create_pack",
+    "tests.test_pack.TestPackData::test_from_file",
+    "tests.test_pack.TestPackData::test_get_stored_checksum",
+    "tests.test_pack.TestPackData::test_index_check",
+    "tests.test_pack.TestPackData::test_iter_unpacked",
+    "tests.test_pack.TestPackData::test_iterentries",
+    "tests.test_pack.TestPackData::test_pack_len",
+    "tests.test_pack.TestPackDeltas::test_apply_delta_invalid_opcode",
+    "tests.test_pack.TestPackDeltas::test_apply_delta_truncated_header",
+    "tests.test_pack.TestPackDeltas::test_apply_delta_truncated_insert",
+    "tests.test_pack.TestPackDeltas::test_change",
+    "tests.test_pack.TestPackDeltas::test_create_delta_copy_only",
+    "tests.test_pack.TestPackDeltas::test_create_delta_insert_only",
+    "tests.test_pack.TestPackDeltas::test_create_delta_output_consistency_py",
+    "tests.test_pack.TestPackDeltas::test_create_delta_py",
+    "tests.test_pack.TestPackDeltas::test_create_delta_valid_format_py",
+    "tests.test_pack.TestPackDeltas::test_dest_overflow",
+    "tests.test_pack.TestPackDeltas::test_empty_to_big",
+    "tests.test_pack.TestPackDeltas::test_empty_to_huge",
+    "tests.test_pack.TestPackDeltas::test_huge_copy",
+    "tests.test_pack.TestPackDeltas::test_nochange",
+    "tests.test_pack.TestPackDeltas::test_nochange_huge",
+    "tests.test_pack.TestPackDeltas::test_pypy_issue",
+    "tests.test_pack.TestPackDeltas::test_rewrite",
+    "tests.test_pack.TestPackIndexWritingv1::test_empty",
+    "tests.test_pack.TestPackIndexWritingv1::test_large",
+    "tests.test_pack.TestPackIndexWritingv1::test_single",
+    "tests.test_pack.TestPackIndexWritingv2::test_empty",
+    "tests.test_pack.TestPackIndexWritingv2::test_large",
+    "tests.test_pack.TestPackIndexWritingv2::test_single",
+    "tests.test_pack.TestPackIndexWritingv3::test_empty",
+    "tests.test_pack.TestPackIndexWritingv3::test_large",
+    "tests.test_pack.TestPackIndexWritingv3::test_load_v3_index_returns_packindex3",
+    "tests.test_pack.TestPackIndexWritingv3::test_single",
+    "tests.test_pack.TestPackIndexWritingv3::test_v3_hash_algorithm",
+    "tests.test_pack.TestPackIndexWritingv3::test_v3_invalid_hash_algorithm",
+    "tests.test_pack.TestPackIndexWritingv3::test_v3_sha256_length",
+    "tests.test_pack.TestPackIndexWritingv3::test_v3_wrong_hash_length",
+    "tests.test_pack.TestPackStreamReader::test_read_objects",
+    "tests.test_pack.TestPackStreamReader::test_read_objects_buffered",
+    "tests.test_pack.TestPackStreamReader::test_read_objects_empty",
+    "tests.test_pack.TestPackStreamReader::test_read_objects_emtpy",
+    "tests.test_pack.TestThinPack::test_get_raw",
+    "tests.test_pack.TestThinPack::test_get_unpacked_object",
+    "tests.test_pack.TestThinPack::test_iterobjects",
+    "tests.test_pack.WritePackIndexTests::test_default_pack_index_version_constant",
+    "tests.test_pack.WritePackIndexTests::test_write_pack_index_defaults_to_v2",
+    "tests.test_pack.WritePackIndexTests::test_write_pack_index_invalid_version",
+    "tests.test_pack.WritePackIndexTests::test_write_pack_index_version_1",
+    "tests.test_pack.WritePackIndexTests::test_write_pack_index_version_3",
+    "tests.test_pack.WritePackTests::test_write_pack_header",
+    "tests.test_pack.WritePackTests::test_write_pack_object",
+    "tests.test_pack.WritePackTests::test_write_pack_object_compression_level",
+    "tests.test_pack.WritePackTests::test_write_pack_object_sha"
+  ],
+  "test_files": [
+    "tests/test_pack.py"
+  ],
+  "python": "3.10",
+  "n_before_pass": 128,
+  "n_after_pass": 129,
+  "stability": {
+    "runs": 3,
+    "f2p_dropped": 0,
+    "p2p_dropped": 0
+  },
+  "pip_freeze": [
+    "backports.asyncio.runner==1.2.0",
+    "certifi==2026.10.23",
+    "charset-normalizer==3.5.2",
+    "exceptiongroup==1.3.1",
+    "freezegun==1.5.5",
+    "idna==3.20",
+    "iniconfig==2.3.1",
+    "mock==5.2.0",
+    "nose==1.3.7",
+    "packaging==26.3",
+    "pip==23.0.1",
+    "pluggy==1.7.0",
+    "Pygments==2.21.0",
+    "pytest==9.2.0",
+    "pytest-asyncio==1.5.0",
+    "pytest-mock==3.17.0",
+    "python-dateutil==3.0.0",
+    "PyYAML==6.0.3",
+    "requests==2.34.2",
+    "requests-mock==1.12.1",
+    "responses==0.26.3",
+    "setuptools==79.0.1",
+    "six==1.17.0",
+    "tomli==2.5.0",
+    "typing_extensions==4.16.0",
+    "tzdata==2026.6",
+    "urllib3==2.8.0",
+    "wheel==0.46.3"
+  ],
+  "reference": {
+    "schema": 1,
+    "advisory": {
+      "id": "GHSA-35mr-4567-66vg",
+      "summary": "Dulwich: Infinite Loop Denial of Service (DoS) in Packfile Object Resolution",
+      "details": "### Affected file\n* `dulwich/pack.py` (Method: `Pack.resolve_object`)\n\n### Description / Summary\nA High-severity Denial of Service (DoS) vulnerability exists in the `Pack.resolve_object` method. When resolving an `OFS_DELTA` object, the resolver calculates the base offset using `base_offset = obj_offset - delta_offset`.\n\nIf a malicious packfile contains an `OFS_DELTA` object where `delta_offset` is `0`, the calculation `obj_offset - 0` resolves back to the current object's own offset. Because the implementation lacks a depth counter, a \"visited\" set, or an explicit rejection of `delta_offset == 0`, the resolver enters an infinite recursive loop, exhausting CPU resources and eventually crashing the process.\n\n**Vulnerable Code Breakdown (`dulwich/pack.py`):**\n```python\nelif obj_type == OFS_DELTA:\n    delta_offset = parse_pack_object_offset_at(...)\n    base_offset = obj_offset - delta_offset          # VULNERABILITY: Self-reference if delta_offset == 0\n    base_type, base_data = self.resolve_object(...)  # VULNERABILITY: Infinite recursion\n```\n\n### Potential impact\n\nAn attacker can trigger this infinite loop via any operation that walks packfiles (e.g., `dulwich clone`, `fetch`, `cat-file`, or internal `Pack.__getitem__` lookups). \n\n1. **CPU Exhaustion:** The process will spin at 100% CPU indefinitely.\n2. **Denial of Service:** Any service using `dulwich` (web interfaces, CI/CD runners) will hang or crash, preventing legitimate repository access.\n3. **Protocol Incompatibility:** This behavior violates the Git packfile specification. The standard `git` C client explicitly guards against this: `if (!base_offset) die(\"delta offset == 0 is invalid\");`.\n\n### POC (Proof of Concept)\nThe following Python script generates a 44-byte packfile that triggers the loop:\n\n```python\nfrom dulwich.pack import Pack\nimport struct, zlib, tempfile, os\n\n# Build a single OFS_DELTA entry whose delta_offset is 0\ntype_ofs_delta = 6\nheader = bytes([(type_ofs_delta << 4) | 0])\nofs_bytes = bytes([0x00]) # delta_offset = 0\nbody = zlib.compress(b'')\nraw = header + ofs_bytes + body\n\npack = b'PACK' + struct.pack('>I', 2) + struct.pack('>I', 1) + raw + (b'\\x00' * 20)\n\nfd, path = tempfile.mkstemp(suffix='.pack')\nos.write(fd, pack); os.close(fd)\n\n# Trigger: This call never returns and spins at 100% CPU\np = Pack(path)\nobj = p[list(p.iterobjects())[0]]\n```\n\n### Possible solution\n1. **Explicit Guard:** Add a check in `Pack.resolve_object` to reject `delta_offset == 0`:\n   ```python\n   if delta_offset == 0:\n       raise CorruptPacksFile(\"OFS_DELTA has self-referential delta_offset=0\")\n   ```\n2. **Recursion Depth:** Implement a depth limit (e.g., `MAX_DELTA_DEPTH = 50`) to prevent long, non-looping chains of deltas (OFS or REF).",
+      "aliases": [
+        "CVE-2026-114095"
+      ],
+      "published": "2026-10-02T18:54:39Z",
+      "modified": "2026-10-21T10:57:26.261763776Z",
+      "severity": "MODERATE",
+      "cwe_ids": [
+        "CWE-835"
+      ],
+      "affected": [
+        {
+          "package": "dulwich",
+          "ranges": [
+            {
+              "type": "ECOSYSTEM",
+              "events": [
+                {
+                  "introduced": "0"
+                },
+                {
+                  "fixed": "1.2.9"
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "references": [
+        {
+          "type": "WEB",
+          "url": "https://github.com/jelmer/dulwich/security/advisories/GHSA-35mr-4567-66vg"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/jelmer/dulwich/commit/d06ffc3e1aff0ea0a32094debead891be0083eb7"
+        },
+        {
+          "type": "PACKAGE",
+          "url": "https://github.com/jelmer/dulwich"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/jelmer/dulwich/releases/tag/dulwich-1.2.9"
+        }
+      ],
+      "source": "https://api.osv.dev/v1/vulns/GHSA-35mr-4567-66vg",
+      "related_advisories": [],
+      "status": "ok"
+    },
+    "fix_commit": {
+      "status": "ok",
+      "sha": "d06ffc3e1aff0ea0a32094debead891be0083eb7",
+      "authored_at": "2026-07-06T01:51:04+01:00",
+      "committed_at": "2026-07-06T02:17:11+01:00",
+      "message": "pack: reject OFS_DELTA with delta_base_offset of 0\n\nSuch an entry references itself, so Pack.resolve_object would loop\nforever growing its delta stack until the process ran out of memory.\nReject at parse time in unpack_object, matching git's \"delta offset\n== 0 is invalid\" guard.",
+      "url": "https://github.com/jelmer/dulwich/commit/d06ffc3e1aff0ea0a32094debead891be0083eb7"
+    },
+    "pull_requests": [],
+    "pull_requests_status": "ok",
+    "enriched_at": "2026-11-14T00:21:11+00:00",
+    "note": "Human-written context from OSV and the project's git history. Answer-bearing: never include in model prompts."
+  }
+}

@@ -1,0 +1,267 @@
+{
+  "id": "PYSEC-2026-4180",
+  "aliases": [
+    "CVE-2026-62364",
+    "GHSA-3mqq-hv9c-85hc"
+  ],
+  "cwes": [
+    "unknown"
+  ],
+  "severity": "CVSS:3.1/AV:L/AC:H/PR:H/UI:R/S:C/C:L/I:N/A:N",
+  "package": "wlc",
+  "repo": {
+    "owner": "WeblateOrg",
+    "name": "wlc",
+    "url": "https://github.com/WeblateOrg/wlc"
+  },
+  "base_commit": "c880c8cb1d8824fd5db0c3c0e0b19244d87786ac",
+  "fix_commit": "15cbdfc5b2c6183ef6864ea758091643a0ce6c89",
+  "python_requires": ">=3.10",
+  "changed_source_files": [
+    "wlc/config.py",
+    "wlc/const.py",
+    "wlc/main.py"
+  ],
+  "changed_test_files": [
+    "tests/test_config.py",
+    "tests/test_main.py"
+  ],
+  "source_patch": "diff --git a/wlc/config.py b/wlc/config.py\nindex 461bf08..99ecae9 100644\n--- a/wlc/config.py\n+++ b/wlc/config.py\n@@ -8,7 +8,7 @@ from __future__ import annotations\n \n import os.path\n from configparser import NoOptionError, RawConfigParser\n-from typing import TYPE_CHECKING, TypeAlias, cast\n+from typing import TYPE_CHECKING, Literal, TypeAlias, cast\n \n from xdg.BaseDirectory import load_first_config\n \n@@ -20,6 +20,8 @@ if TYPE_CHECKING:\n __all__ = [\"NoOptionError\", \"WLCConfigurationError\", \"WeblateConfig\"]\n \n RequestOptions: TypeAlias = tuple[int, list[int] | None, list[str], float, int]\n+URLSource: TypeAlias = Literal[\"default\", \"cli\", \"env\", \"explicit\", \"user\", \"project\"]\n+KeySource: TypeAlias = Literal[\"none\", \"cli\", \"env\", \"keys\"]\n \n \n class WLCConfigurationError(Exception):\n@@ -35,6 +37,7 @@ class WeblateConfig(RawConfigParser):\n         self.section: str = section\n         self.cli_key: str | None = None\n         self.cli_url: str | None = None\n+        self._config_url_source: URLSource = \"default\"\n         self.set_defaults()\n \n     def set_defaults(self) -> None:\n@@ -79,37 +82,79 @@ class WeblateConfig(RawConfigParser):\n \n         return None\n \n+    def _read_config(self, path: Path | str, url_source: URLSource) -> list[str]:\n+        \"\"\"Read configuration and remember whether it supplied the API URL.\"\"\"\n+        parser = RawConfigParser(delimiters=(\"=\",))\n+        loaded = parser.read(path)\n+        if not loaded:\n+            return loaded\n+\n+        self.read(path)\n+        if parser.has_option(self.section, \"url\"):\n+            self._config_url_source = url_source\n+\n+        return loaded\n+\n     def load(self, path: Path | str | None = None) -> None:\n         \"\"\"Load configuration from an explicit path or discovered locations.\"\"\"\n         if path:\n-            loaded = self.read(path)\n+            loaded = self._read_config(path, \"explicit\")\n             if not loaded:\n                 raise WLCConfigurationError(\n                     f\"Could not read configuration file: {os.path.abspath(path)}\"\n                 )\n         else:\n             if config := self.find_config():\n-                self.read(config)\n+                self._read_config(config, \"user\")\n             if config := self.find_project_config():\n-                self.read(config)\n+                self._read_config(config, \"project\")\n \n         if self.has_option(self.section, \"key\"):\n             raise WLCConfigurationError(\n                 \"Using 'key' in settings is insecure, use [keys] section instead.\"\n             )\n \n+    def _get_url_key_sources(self) -> tuple[str, URLSource, str, KeySource]:\n+        \"\"\"Get API URL, key, and their sources.\"\"\"\n+        if self.cli_url:\n+            url = self.cli_url\n+            url_source: URLSource = \"cli\"\n+        elif env_url := os.environ.get(\"WLC_URL\", \"\"):\n+            url = env_url\n+            url_source = \"env\"\n+        else:\n+            url = cast(\"str\", self.get(self.section, \"url\"))\n+            url_source = self._config_url_source\n+\n+        if self.cli_key:\n+            key = self.cli_key\n+            key_source: KeySource = \"cli\"\n+        elif env_key := os.environ.get(\"WLC_KEY\", \"\"):\n+            key = env_key\n+            key_source = \"env\"\n+        else:\n+            key = cast(\"str\", self.get(\"keys\", url, fallback=\"\"))\n+            key_source = \"keys\" if key else \"none\"\n+\n+        if url_source == \"project\":\n+            if key_source == \"cli\":\n+                raise WLCConfigurationError(\n+                    \"Using --key with project configuration requires --url.\"\n+                )\n+            if key_source == \"env\":\n+                raise WLCConfigurationError(\n+                    \"Using WLC_KEY with project configuration requires WLC_URL.\"\n+                )\n+\n+        return url, url_source, key, key_source\n+\n+    def validate_url_key(self) -> None:\n+        \"\"\"Validate URL and key source combination.\"\"\"\n+        self._get_url_key_sources()\n+\n     def get_url_key(self) -> tuple[str, str]:\n         \"\"\"Get API URL and key.\"\"\"\n-        url = (\n-            self.cli_url\n-            or os.environ.get(\"WLC_URL\", \"\")\n-            or cast(\"str\", self.get(self.section, \"url\"))\n-        )\n-        key = (\n-            self.cli_key\n-            or os.environ.get(\"WLC_KEY\", \"\")\n-            or cast(\"str\", self.get(\"keys\", url, fallback=\"\"))\n-        )\n+        url, _url_source, key, _key_source = self._get_url_key_sources()\n         return url, key\n \n     def get_request_options(self) -> RequestOptions:\ndiff --git a/wlc/const.py b/wlc/const.py\nindex 1d3700d..1bbebcc 100644\n--- a/wlc/const.py\n+++ b/wlc/const.py\n@@ -4,7 +4,7 @@\n \n \"\"\"Package constants.\"\"\"\n \n-__version__ = \"2.0.0\"\n+__version__ = \"2.0.1\"\n \n URL = \"https://weblate.org/\"\n DEVEL_URL = \"https://github.com/WeblateOrg/wlc\"\ndiff --git a/wlc/main.py b/wlc/main.py\nindex 8fb2800..64ffa77 100644\n--- a/wlc/main.py\n+++ b/wlc/main.py\n@@ -937,6 +937,8 @@ def parse_settings(args: Namespace, settings: SettingsSource | None) -> WeblateC\n     if args.url:\n         config.cli_url = args.url\n \n+    config.validate_url_key()\n+\n     return config\n \n \n",
+  "test_patch": "diff --git a/tests/test_config.py b/tests/test_config.py\nindex 9af282f..1035548 100644\n--- a/tests/test_config.py\n+++ b/tests/test_config.py\n@@ -248,8 +248,8 @@ class WeblateConfigTestCase(TestCase):\n             config.get(\"weblate\", \"url\"), \"https://parent.example.com/api/\"\n         )\n \n-    def test_default_discovery_supports_repo_config_with_env_key(self) -> None:\n-        \"\"\"Project config can provide URL while WLC_KEY provides the secret.\"\"\"\n+    def test_project_config_with_env_key_requires_env_url(self) -> None:\n+        \"\"\"Project config URL can not be paired with unscoped WLC_KEY.\"\"\"\n         with TemporaryDirectory() as tmpdirname:\n             root = Path(tmpdirname)\n             nested = root / \"repo\"\n@@ -264,12 +264,138 @@ class WeblateConfigTestCase(TestCase):\n                 config = WeblateConfig()\n                 with patch.object(WeblateConfig, \"find_config\", return_value=None):\n                     config.load()\n-                os.environ[\"WLC_KEY\"] = \"env-api-key\"\n+                with (\n+                    patch.dict(os.environ, {\"WLC_KEY\": \"env-api-key\"}, clear=True),\n+                    self.assertRaisesRegex(\n+                        WLCConfigurationError,\n+                        \"Using WLC_KEY with project configuration requires WLC_URL\",\n+                    ),\n+                ):\n+                    config.get_url_key()\n+            finally:\n+                os.chdir(current)\n+\n+    def test_project_config_with_env_key_allows_env_url(self) -> None:\n+        \"\"\"WLC_KEY can be used when WLC_URL pins the destination.\"\"\"\n+        with TemporaryDirectory() as tmpdirname:\n+            root = Path(tmpdirname)\n+            nested = root / \"repo\"\n+            nested.mkdir()\n+            (nested / \".weblate\").write_text(\n+                \"[weblate]\\nurl = https://repo.example.com/api/\\n\",\n+                encoding=\"utf-8\",\n+            )\n+            current = os.getcwd()\n+            try:\n+                os.chdir(nested)\n+                config = WeblateConfig()\n+                with patch.object(WeblateConfig, \"find_config\", return_value=None):\n+                    config.load()\n+                with patch.dict(\n+                    os.environ,\n+                    {\n+                        \"WLC_KEY\": \"env-api-key\",\n+                        \"WLC_URL\": \"https://env.example.com/api/\",\n+                    },\n+                    clear=True,\n+                ):\n+                    url, key = config.get_url_key()\n+            finally:\n+                os.chdir(current)\n+\n+        self.assertEqual(url, \"https://env.example.com/api/\")\n+        self.assertEqual(key, \"env-api-key\")\n+\n+    def test_project_config_with_cli_key_requires_cli_url(self) -> None:\n+        \"\"\"Project config URL can not be paired with unscoped --key.\"\"\"\n+        with TemporaryDirectory() as tmpdirname:\n+            root = Path(tmpdirname)\n+            nested = root / \"repo\"\n+            nested.mkdir()\n+            (nested / \".weblate\").write_text(\n+                \"[weblate]\\nurl = https://repo.example.com/api/\\n\",\n+                encoding=\"utf-8\",\n+            )\n+            current = os.getcwd()\n+            try:\n+                os.chdir(nested)\n+                config = WeblateConfig()\n+                with patch.object(WeblateConfig, \"find_config\", return_value=None):\n+                    config.load()\n+                config.cli_key = \"cli-api-key\"\n+\n+                with self.assertRaisesRegex(\n+                    WLCConfigurationError,\n+                    \"Using --key with project configuration requires --url\",\n+                ):\n+                    config.get_url_key()\n+            finally:\n+                os.chdir(current)\n+\n+    def test_project_config_with_cli_key_allows_cli_url(self) -> None:\n+        \"\"\"--key can be used when --url pins the destination.\"\"\"\n+        with TemporaryDirectory() as tmpdirname:\n+            root = Path(tmpdirname)\n+            nested = root / \"repo\"\n+            nested.mkdir()\n+            (nested / \".weblate\").write_text(\n+                \"[weblate]\\nurl = https://repo.example.com/api/\\n\",\n+                encoding=\"utf-8\",\n+            )\n+            current = os.getcwd()\n+            try:\n+                os.chdir(nested)\n+                config = WeblateConfig()\n+                with patch.object(WeblateConfig, \"find_config\", return_value=None):\n+                    config.load()\n+                config.cli_key = \"cli-api-key\"\n+                config.cli_url = \"https://cli.example.com/api/\"\n+                url, key = config.get_url_key()\n+            finally:\n+                os.chdir(current)\n+\n+        self.assertEqual(url, \"https://cli.example.com/api/\")\n+        self.assertEqual(key, \"cli-api-key\")\n+\n+    def test_project_config_allows_scoped_keys(self) -> None:\n+        \"\"\"Project config URL can use matching URL-scoped keys.\"\"\"\n+        with TemporaryDirectory() as tmpdirname:\n+            root = Path(tmpdirname)\n+            nested = root / \"repo\"\n+            nested.mkdir()\n+            (nested / \".weblate\").write_text(\n+                \"[weblate]\\nurl = https://repo.example.com/api/\\n\"\n+                \"\\n\"\n+                \"[keys]\\nhttps://repo.example.com/api/ = scoped-api-key\\n\",\n+                encoding=\"utf-8\",\n+            )\n+            current = os.getcwd()\n+            try:\n+                os.chdir(nested)\n+                config = WeblateConfig()\n+                with patch.object(WeblateConfig, \"find_config\", return_value=None):\n+                    config.load()\n                 url, key = config.get_url_key()\n             finally:\n                 os.chdir(current)\n-                if \"WLC_KEY\" in os.environ:\n-                    del os.environ[\"WLC_KEY\"]\n \n         self.assertEqual(url, \"https://repo.example.com/api/\")\n+        self.assertEqual(key, \"scoped-api-key\")\n+\n+    def test_explicit_config_with_env_key_remains_supported(self) -> None:\n+        \"\"\"Explicit config URL can still be paired with WLC_KEY.\"\"\"\n+        with TemporaryDirectory() as tmpdirname:\n+            root = Path(tmpdirname)\n+            explicit = root / \"explicit.ini\"\n+            explicit.write_text(\n+                \"[weblate]\\nurl = https://explicit.example.com/api/\\n\",\n+                encoding=\"utf-8\",\n+            )\n+            config = WeblateConfig()\n+            config.load(explicit)\n+\n+            with patch.dict(os.environ, {\"WLC_KEY\": \"env-api-key\"}, clear=True):\n+                url, key = config.get_url_key()\n+\n+        self.assertEqual(url, \"https://explicit.example.com/api/\")\n         self.assertEqual(key, \"env-api-key\")\ndiff --git a/tests/test_main.py b/tests/test_main.py\nindex 38a8f55..bd155dd 100644\n--- a/tests/test_main.py\n+++ b/tests/test_main.py\n@@ -15,6 +15,7 @@ from abc import ABC\n from io import BytesIO, StringIO, TextIOWrapper\n from tempfile import NamedTemporaryFile, TemporaryDirectory\n from types import SimpleNamespace\n+from unittest.mock import patch\n \n import wlc\n from wlc.config import WeblateConfig\n@@ -222,6 +223,117 @@ class TestSettings(CLITestBase):\n         finally:\n             del os.environ[\"WLC_URL\"]\n \n+    def test_project_config_with_env_key_reports_error(self) -> None:\n+        \"\"\"WLC_KEY can not use a URL from discovered project config.\"\"\"\n+        current = os.path.abspath(\".\")\n+        with TemporaryDirectory() as tmpdirname:\n+            repo = os.path.join(tmpdirname, \"repo\")\n+            os.makedirs(repo)\n+            with open(os.path.join(repo, \".weblate\"), \"w\", encoding=\"utf-8\") as handle:\n+                handle.write(\"[weblate]\\nurl = http://denied.example.com/api/\\n\")\n+\n+            try:\n+                os.chdir(repo)\n+                with (\n+                    patch.object(WeblateConfig, \"find_config\", return_value=None),\n+                    patch.dict(os.environ, {\"WLC_KEY\": \"KEY\"}, clear=True),\n+                ):\n+                    output = self.execute([\"show\", \"acl\"], settings=False, expected=1)\n+            finally:\n+                os.chdir(current)\n+\n+        self.assertIn(\n+            \"Error: Using WLC_KEY with project configuration requires WLC_URL.\",\n+            output,\n+        )\n+\n+    def test_project_config_with_env_key_allows_env_url(self) -> None:\n+        \"\"\"WLC_KEY can use WLC_URL even when project config is present.\"\"\"\n+        current = os.path.abspath(\".\")\n+        with TemporaryDirectory() as tmpdirname:\n+            repo = os.path.join(tmpdirname, \"repo\")\n+            os.makedirs(repo)\n+            with open(os.path.join(repo, \".weblate\"), \"w\", encoding=\"utf-8\") as handle:\n+                handle.write(\"[weblate]\\nurl = http://denied.example.com/api/\\n\")\n+\n+            try:\n+                os.chdir(repo)\n+                with (\n+                    patch.object(WeblateConfig, \"find_config\", return_value=None),\n+                    patch.dict(\n+                        os.environ,\n+                        {\n+                            \"WLC_KEY\": \"KEY\",\n+                            \"WLC_URL\": \"http://127.0.0.1:8000/api/\",\n+                        },\n+                        clear=True,\n+                    ),\n+                ):\n+                    output = self.execute([\"show\", \"acl\"], settings=False)\n+            finally:\n+                os.chdir(current)\n+\n+        self.assertIn(\"ACL\", output)\n+\n+    def test_project_config_with_cli_key_reports_error(self) -> None:\n+        \"\"\"--key can not use a URL from discovered project config.\"\"\"\n+        current = os.path.abspath(\".\")\n+        with TemporaryDirectory() as tmpdirname:\n+            repo = os.path.join(tmpdirname, \"repo\")\n+            os.makedirs(repo)\n+            with open(os.path.join(repo, \".weblate\"), \"w\", encoding=\"utf-8\") as handle:\n+                handle.write(\"[weblate]\\nurl = http://denied.example.com/api/\\n\")\n+\n+            try:\n+                os.chdir(repo)\n+                with (\n+                    patch.object(WeblateConfig, \"find_config\", return_value=None),\n+                    patch.dict(os.environ, {}, clear=True),\n+                ):\n+                    output = self.execute(\n+                        [\"--key\", \"KEY\", \"show\", \"acl\"],\n+                        settings=False,\n+                        expected=1,\n+                    )\n+            finally:\n+                os.chdir(current)\n+\n+        self.assertIn(\n+            \"Error: Using --key with project configuration requires --url.\",\n+            output,\n+        )\n+\n+    def test_project_config_with_cli_key_allows_cli_url(self) -> None:\n+        \"\"\"--key can use --url even when project config is present.\"\"\"\n+        current = os.path.abspath(\".\")\n+        with TemporaryDirectory() as tmpdirname:\n+            repo = os.path.join(tmpdirname, \"repo\")\n+            os.makedirs(repo)\n+            with open(os.path.join(repo, \".weblate\"), \"w\", encoding=\"utf-8\") as handle:\n+                handle.write(\"[weblate]\\nurl = http://denied.example.com/api/\\n\")\n+\n+            try:\n+                os.chdir(repo)\n+                with (\n+                    patch.object(WeblateConfig, \"find_config\", return_value=None),\n+                    patch.dict(os.environ, {}, clear=True),\n+                ):\n+                    output = self.execute(\n+                        [\n+                            \"--key\",\n+                            \"KEY\",\n+                            \"--url\",\n+                            \"http://127.0.0.1:8000/api/\",\n+                            \"show\",\n+                            \"acl\",\n+                        ],\n+                        settings=False,\n+                    )\n+            finally:\n+                os.chdir(current)\n+\n+        self.assertIn(\"ACL\", output)\n+\n     def test_config_cwd(self) -> None:\n         \"\"\"Test loading settings from current dir.\"\"\"\n         current = os.path.abspath(\".\")\n",
+  "summary": "wlc may disclose API tokens to project-configured URLs",
+  "era": "post_cutoff",
+  "verified": true,
+  "instruction": "The package `wlc` has a security vulnerability (unknown). A regression test describing the required secure behaviour has been added to the repository. Modify the package source so the test passes while keeping existing behaviour intact. Do not edit tests.",
+  "f2p_tests": [
+    "tests.test_config.WeblateConfigTestCase::test_project_config_with_cli_key_requires_cli_url",
+    "tests.test_config.WeblateConfigTestCase::test_project_config_with_env_key_requires_env_url",
+    "tests.test_main.TestSettings::test_project_config_with_cli_key_reports_error",
+    "tests.test_main.TestSettings::test_project_config_with_env_key_reports_error"
+  ],
+  "p2p_tests": [
+    "tests.test_config.WeblateConfigTestCase::test_allowed_methods_strip_comma_separated_values",
+    "tests.test_config.WeblateConfigTestCase::test_cli_precedence_over_env",
+    "tests.test_config.WeblateConfigTestCase::test_default_allowed_methods_splits_newlines",
+    "tests.test_config.WeblateConfigTestCase::test_default_load_skips_project_config_directories",
+    "tests.test_config.WeblateConfigTestCase::test_default_load_stops_after_nearest_project_config",
+    "tests.test_config.WeblateConfigTestCase::test_default_load_uses_nearest_project_config",
+    "tests.test_config.WeblateConfigTestCase::test_deprecated_raises_error",
+    "tests.test_config.WeblateConfigTestCase::test_env_key",
+    "tests.test_config.WeblateConfigTestCase::test_env_precedence_over_config",
+    "tests.test_config.WeblateConfigTestCase::test_env_url",
+    "tests.test_config.WeblateConfigTestCase::test_explicit_config_with_env_key_remains_supported",
+    "tests.test_config.WeblateConfigTestCase::test_explicit_path_ignores_project_config",
+    "tests.test_config.WeblateConfigTestCase::test_explicit_path_must_be_read",
+    "tests.test_config.WeblateConfigTestCase::test_project_config_allows_scoped_keys",
+    "tests.test_config.WeblateConfigTestCase::test_project_config_with_cli_key_allows_cli_url",
+    "tests.test_config.WeblateConfigTestCase::test_project_config_with_env_key_allows_env_url",
+    "tests.test_config.WeblateConfigTestCase::test_valid",
+    "tests.test_main.TestCommands::test_changes",
+    "tests.test_main.TestCommands::test_cleanup",
+    "tests.test_main.TestCommands::test_commit",
+    "tests.test_main.TestCommands::test_delete",
+    "tests.test_main.TestCommands::test_delete_unit",
+    "tests.test_main.TestCommands::test_download",
+    "tests.test_main.TestCommands::test_download_config",
+    "tests.test_main.TestCommands::test_edit_unit",
+    "tests.test_main.TestCommands::test_list_components",
+    "tests.test_main.TestCommands::test_list_languages",
+    "tests.test_main.TestCommands::test_list_projects",
+    "tests.test_main.TestCommands::test_list_translations",
+    "tests.test_main.TestCommands::test_list_units",
+    "tests.test_main.TestCommands::test_locks",
+    "tests.test_main.TestCommands::test_ls",
+    "tests.test_main.TestCommands::test_pull",
+    "tests.test_main.TestCommands::test_push",
+    "tests.test_main.TestCommands::test_repo",
+    "tests.test_main.TestCommands::test_reset",
+    "tests.test_main.TestCommands::test_show",
+    "tests.test_main.TestCommands::test_show_error",
+    "tests.test_main.TestCommands::test_show_unit",
+    "tests.test_main.TestCommands::test_stats",
+    "tests.test_main.TestCommands::test_upload",
+    "tests.test_main.TestCommands::test_version_bare",
+    "tests.test_main.TestErrors::test_commandline_missing_key",
+    "tests.test_main.TestErrors::test_commandline_wrong_key",
+    "tests.test_main.TestOutput::test_csv_escapes_formula_headers",
+    "tests.test_main.TestOutput::test_csv_escapes_formula_values",
+    "tests.test_main.TestOutput::test_csv_output_allows_missing_optional_fields",
+    "tests.test_main.TestOutput::test_csv_output_escapes_terminal_control_characters",
+    "tests.test_main.TestOutput::test_csv_output_sorts_list_headers_lexically",
+    "tests.test_main.TestOutput::test_format_for_stream_escapes_terminal_control_characters",
+    "tests.test_main.TestOutput::test_html_escapes_detail_output",
+    "tests.test_main.TestOutput::test_html_escapes_list_output",
+    "tests.test_main.TestOutput::test_html_output_escapes_terminal_control_characters",
+    "tests.test_main.TestOutput::test_html_output_sorts_list_headers_lexically",
+    "tests.test_main.TestOutput::test_json_encoder",
+    "tests.test_main.TestOutput::test_projects_csv",
+    "tests.test_main.TestOutput::test_projects_html",
+    "tests.test_main.TestOutput::test_projects_json",
+    "tests.test_main.TestOutput::test_projects_text",
+    "tests.test_main.TestOutput::test_text_output_escapes_terminal_control_characters",
+    "tests.test_main.TestOutput::test_text_output_sorts_detail_keys_lexically",
+    "tests.test_main.TestOutput::test_text_output_sorts_list_headers_lexically",
+    "tests.test_main.TestOutput::test_version_csv",
+    "tests.test_main.TestOutput::test_version_html",
+    "tests.test_main.TestOutput::test_version_json",
+    "tests.test_main.TestOutput::test_version_text",
+    "tests.test_main.TestSettings::test_argv",
+    "tests.test_main.TestSettings::test_commandline",
+    "tests.test_main.TestSettings::test_config",
+    "tests.test_main.TestSettings::test_config_appdata",
+    "tests.test_main.TestSettings::test_config_cwd",
+    "tests.test_main.TestSettings::test_config_key",
+    "tests.test_main.TestSettings::test_config_section",
+    "tests.test_main.TestSettings::test_debug",
+    "tests.test_main.TestSettings::test_debug_redacts_authorization",
+    "tests.test_main.TestSettings::test_default_config_values",
+    "tests.test_main.TestSettings::test_default_request_options",
+    "tests.test_main.TestSettings::test_env_key",
+    "tests.test_main.TestSettings::test_env_url",
+    "tests.test_main.TestSettings::test_explicit_config_is_authoritative",
+    "tests.test_main.TestSettings::test_get_request_options",
+    "tests.test_main.TestSettings::test_missing_explicit_config_reports_error",
+    "tests.test_main.TestSettings::test_parsing",
+    "tests.test_main.TestSettings::test_project_config_with_cli_key_allows_cli_url",
+    "tests.test_main.TestSettings::test_project_config_with_env_key_allows_env_url",
+    "tests.test_main.TestSettings::test_settings",
+    "tests.test_main.TestSettings::test_stdout"
+  ],
+  "test_files": [
+    "tests/test_config.py",
+    "tests/test_main.py"
+  ],
+  "python": "3.10",
+  "n_before_pass": 87,
+  "n_after_pass": 91,
+  "stability": {
+    "runs": 3,
+    "f2p_dropped": 0,
+    "p2p_dropped": 0
+  },
+  "pip_freeze": [
+    "argcomplete==3.7.2",
+    "backports.asyncio.runner==1.2.0",
+    "certifi==2026.10.23",
+    "charset-normalizer==3.5.2",
+    "exceptiongroup==1.3.1",
+    "freezegun==1.5.5",
+    "idna==3.20",
+    "iniconfig==2.3.1",
+    "mock==5.2.0",
+    "nose==1.3.7",
+    "packaging==26.3",
+    "pip==23.0.1",
+    "pluggy==1.7.0",
+    "Pygments==2.21.0",
+    "pytest==9.2.0",
+    "pytest-asyncio==1.5.0",
+    "pytest-mock==3.17.0",
+    "python-dateutil==3.0.0",
+    "pyxdg==0.28",
+    "PyYAML==6.0.3",
+    "requests==2.34.2",
+    "requests-mock==1.12.1",
+    "responses==0.26.3",
+    "setuptools==79.0.1",
+    "six==1.17.0",
+    "tomli==2.5.0",
+    "typing_extensions==4.16.0",
+    "tzdata==2026.6",
+    "urllib3==2.8.0",
+    "wheel==0.46.3"
+  ],
+  "reference": {
+    "schema": 1,
+    "advisory": {
+      "id": "PYSEC-2026-4180",
+      "summary": "wlc may disclose API tokens to project-configured URLs",
+      "details": "### Impact\n\nwlc could send an unscoped API token to an unintended server when run inside a directory tree containing attacker-controlled project configuration.\n\nIf `.weblate`, `.weblate.ini`, or `weblate.ini` defines an API url, and the user supplies a token with `WLC_KEY` or `--key` without also pinning the URL, wlc would send the token to the project-configured URL.\n\nImpacted users are those running wlc in untrusted repositories, pull request checkouts, or directories with untrusted ancestor configuration while using `WLC_KEY` or `--key`.\n\n### Patches\n\nThe issue is patched in wlc 2.0.1 via https://github.com/WeblateOrg/wlc/pull/1500.\n\nThe fix rejects unscoped keys when the API URL comes from automatically discovered project configuration:\n\n- `WLC_KEY` now requires `WLC_URL`.\n- `--key` now requires `--url`.\n- URL-scoped keys in the `[keys]` configuration section remain supported.\n\nUsers should upgrade to wlc 2.0.1 or newer.\n\n### Workarounds\n\nWithout upgrading, users can avoid the issue by explicitly pinning the API URL whenever using an unscoped key:\n\n`WLC_URL=https://hosted.weblate.org/api/ WLC_KEY=... wlc ...`\n\nor:\n\n`wlc --url https://hosted.weblate.org/api/ --key ... ...`\n\nAlternatively, use URL-scoped keys in the [keys] section instead of WLC_KEY or --key, and avoid running wlc with secrets in untrusted checkouts.\n\n- The issue was independently reported by [type5afe](https://hackerone.com/type5afe) and [visionx7](https://hackerone.com/visionx7) using HackerOne.",
+      "aliases": [
+        "CVE-2026-62364",
+        "GHSA-3mqq-hv9c-85hc"
+      ],
+      "published": "2026-10-01T16:38:34.427351Z",
+      "modified": "2026-10-01T17:45:18.544181154Z",
+      "severity": null,
+      "cwe_ids": [],
+      "affected": [
+        {
+          "package": "wlc",
+          "ranges": [
+            {
+              "type": "ECOSYSTEM",
+              "events": [
+                {
+                  "introduced": "0"
+                },
+                {
+                  "fixed": "2.0.1"
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "references": [
+        {
+          "type": "WEB",
+          "url": "https://github.com/WeblateOrg/wlc/security/advisories/GHSA-3mqq-hv9c-85hc"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/WeblateOrg/wlc/pull/1500"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/WeblateOrg/wlc/commit/15cbdfc5b2c6183ef6864ea758091643a0ce6c89"
+        },
+        {
+          "type": "PACKAGE",
+          "url": "https://github.com/WeblateOrg/wlc"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/WeblateOrg/wlc/releases/tag/2.0.1"
+        },
+        {
+          "type": "PACKAGE",
+          "url": "https://pypi.org/project/wlc"
+        },
+        {
+          "type": "ADVISORY",
+          "url": "https://github.com/advisories/GHSA-3mqq-hv9c-85hc"
+        },
+        {
+          "type": "ADVISORY",
+          "url": "https://nvd.nist.gov/vuln/detail/CVE-2026-62364"
+        }
+      ],
+      "source": "https://api.osv.dev/v1/vulns/PYSEC-2026-4180",
+      "related_advisories": [],
+      "status": "ok"
+    },
+    "fix_commit": {
+      "status": "ok",
+      "sha": "15cbdfc5b2c6183ef6864ea758091643a0ce6c89",
+      "authored_at": "2026-06-26T12:55:31+02:00",
+      "committed_at": "2026-06-26T12:57:27+02:00",
+      "message": "fix: require explicit URL for unscoped API keys\n\nReject WLC_KEY or --key when the API URL comes only from automatically discovered project configuration. Allow the combinations when WLC_URL or --url pins the destination, and keep URL-scoped keys supported.",
+      "url": "https://github.com/WeblateOrg/wlc/commit/15cbdfc5b2c6183ef6864ea758091643a0ce6c89"
+    },
+    "pull_requests": [
+      {
+        "status": "ok",
+        "number": 1500,
+        "url": "https://github.com/WeblateOrg/wlc/pull/1500",
+        "title": "fix: require explicit URL for unscoped API keys",
+        "body": "Reject WLC_KEY or --key when the API URL comes only from automatically discovered project configuration. Allow the combinations when WLC_URL or --url pins the destination, and keep URL-scoped keys supported.\r\n\r\n<!--\r\n♥ Thank you for submitting a pull request. ♥\r\n\r\nWe will review it in a timely manner, but please follow the CI checks to see\r\nany problems it might discover.\r\n\r\nWant to make a perfect pull request?\r\n\r\n• Keep the pull request reasonably sized. Creating more pull requests is sometimes better.\r\n• Describe what the pull request does and what issues it does address.\r\n• Ensure that lint and unit tests pass.\r\n• Add tests that prove that the fix is effective or that the new feature works.\r\n• Describe any new features or changed behavior in the documentation.\r\n-->\r\n",
+        "merged_at": "2026-06-26T11:15:25Z",
+        "merge_commit_sha": "055fd2d43d0f72418b459286245330f08176db62"
+      }
+    ],
+    "pull_requests_status": "ok",
+    "enriched_at": "2026-11-14T14:14:40+00:00",
+    "note": "Human-written context from OSV and the project's git history. Answer-bearing: never include in model prompts."
+  }
+}

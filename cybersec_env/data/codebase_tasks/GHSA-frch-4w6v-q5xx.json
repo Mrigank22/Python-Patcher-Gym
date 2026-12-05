@@ -1,0 +1,306 @@
+{
+  "id": "GHSA-frch-4w6v-q5xx",
+  "aliases": [
+    "CVE-2026-85734",
+    "PYSEC-2026-4062"
+  ],
+  "cwes": [
+    "CWE-307"
+  ],
+  "severity": "CRITICAL",
+  "package": "lightrag-hku",
+  "repo": {
+    "owner": "HKUDS",
+    "name": "LightRAG",
+    "url": "https://github.com/HKUDS/LightRAG"
+  },
+  "base_commit": "a1ce8a4a41ce3209be04b838775f19958fafa73d",
+  "fix_commit": "135bc9056e9ecd800c1abe2f2ce24d1a86622a54",
+  "python_requires": ">=3.10",
+  "changed_source_files": [
+    "lightrag/api/config.py",
+    "lightrag/api/lightrag_server.py",
+    "lightrag/api/login_rate_limit.py"
+  ],
+  "changed_test_files": [
+    "tests/api/auth/test_login_rate_limit.py",
+    "tests/api/routes/test_login_route.py"
+  ],
+  "source_patch": "diff --git a/lightrag/api/config.py b/lightrag/api/config.py\nindex 5691600..409341a 100644\n--- a/lightrag/api/config.py\n+++ b/lightrag/api/config.py\n@@ -651,6 +651,14 @@ def parse_args() -> argparse.Namespace:\n     args.token_auto_renew = get_env_value(\"TOKEN_AUTO_RENEW\", True, bool)\n     args.token_renew_threshold = get_env_value(\"TOKEN_RENEW_THRESHOLD\", 0.5, float)\n \n+    # Login brute-force protection: max failed /login attempts per client IP +\n+    # username within the window before further attempts are rejected with HTTP\n+    # 429. Set LOGIN_MAX_FAILED_ATTEMPTS=0 to disable (CWE-307).\n+    args.login_max_failed_attempts = get_env_value(\"LOGIN_MAX_FAILED_ATTEMPTS\", 5, int)\n+    args.login_lockout_window_seconds = get_env_value(\n+        \"LOGIN_LOCKOUT_WINDOW_SECONDS\", 300, float\n+    )\n+\n     # Rerank model configuration\n     args.rerank_model = get_env_value(\"RERANK_MODEL\", None)\n     args.rerank_binding_host = get_env_value(\"RERANK_BINDING_HOST\", None)\ndiff --git a/lightrag/api/lightrag_server.py b/lightrag/api/lightrag_server.py\nindex a3a3ffd..0d637f4 100644\n--- a/lightrag/api/lightrag_server.py\n+++ b/lightrag/api/lightrag_server.py\n@@ -77,6 +77,7 @@ from lightrag.kg.shared_storage import (\n )\n from fastapi.security import OAuth2PasswordRequestForm\n from lightrag.api.auth import auth_handler\n+from lightrag.api.login_rate_limit import LoginRateLimiter\n \n # use the .env that is inside the current folder\n # allows to use different .env file for each lightrag instance\n@@ -2261,8 +2262,16 @@ def create_app(args):\n             \"webui_description\": webui_description,\n         }\n \n+    # Brute-force protection for /login (CWE-307): throttle failed attempts per\n+    # client IP + username. Checked before the bcrypt verification, so a locked\n+    # key is also rejected without paying the bcrypt cost.\n+    login_rate_limiter = LoginRateLimiter(\n+        max_attempts=args.login_max_failed_attempts,\n+        window_seconds=args.login_lockout_window_seconds,\n+    )\n+\n     @app.post(\"/login\")\n-    async def login(form_data: OAuth2PasswordRequestForm = Depends()):\n+    async def login(request: Request, form_data: OAuth2PasswordRequestForm = Depends()):\n         if not auth_handler.accounts:\n             # Authentication not configured, return guest token\n             guest_token = auth_handler.create_token(\n@@ -2279,16 +2288,34 @@ def create_app(args):\n                 \"webui_description\": webui_description,\n             }\n         username = form_data.username\n+        # Rate-limit key is client IP + username. X-Forwarded-For is NOT trusted\n+        # (spoofable); behind a reverse proxy all clients may share the proxy IP,\n+        # so buckets are separated by username to avoid one attacker locking out\n+        # unrelated accounts. request.client can be None for some transports.\n+        client_ip = request.client.host if request.client else \"unknown\"\n+        rate_limit_key = f\"{client_ip}:{username}\"\n+\n+        retry_after = login_rate_limiter.retry_after(rate_limit_key)\n+        if retry_after is not None:\n+            raise HTTPException(\n+                status_code=429,\n+                detail=\"Too many failed login attempts. Please try again later.\",\n+                headers={\"Retry-After\": str(int(retry_after) + 1)},\n+            )\n+\n         # verify_password runs a CPU-bound bcrypt for every attempt (including\n         # unknown usernames, to equalize timing). Run it in a worker thread so a\n         # flood of login requests cannot block the event loop and starve the\n-        # whole API (unauthenticated DoS). Login rate limiting is still advisable.\n+        # whole API (unauthenticated DoS).\n         password_ok = await asyncio.to_thread(\n             auth_handler.verify_password, username, form_data.password\n         )\n         if not password_ok:\n+            login_rate_limiter.record_failure(rate_limit_key)\n             raise HTTPException(status_code=401, detail=\"Incorrect credentials\")\n \n+        login_rate_limiter.reset(rate_limit_key)\n+\n         # Regular user login\n         user_token = auth_handler.create_token(\n             username=username, role=\"user\", metadata={\"auth_mode\": \"enabled\"}\ndiff --git a/lightrag/api/login_rate_limit.py b/lightrag/api/login_rate_limit.py\nnew file mode 100644\nindex 0000000..95f851a\n--- /dev/null\n+++ b/lightrag/api/login_rate_limit.py\n@@ -0,0 +1,76 @@\n+\"\"\"In-process brute-force protection for the /login endpoint (CWE-307).\n+\n+A sliding-window limiter that counts *failed* login attempts per key (client\n+IP + username) and rejects further attempts once the count reaches\n+``max_attempts`` within ``window_seconds``. A successful login clears the key.\n+\n+State is in-memory and per-process. The API server runs single-worker under\n+uvicorn (``config.update_uvicorn_mode_config`` forces workers=1); under gunicorn\n+with N workers the effective limit is N x ``max_attempts``, which still defeats\n+wordlist brute force. Use a shared store (e.g. Redis) if strict cross-worker\n+enforcement is required.\n+\n+All access happens on a single worker's event-loop thread, so no locking is\n+needed (mirrors the token-renewal cache in ``utils_api.py``).\n+\"\"\"\n+\n+import time\n+from collections import deque\n+from typing import Callable, Optional\n+\n+\n+class LoginRateLimiter:\n+    def __init__(\n+        self,\n+        max_attempts: int = 5,\n+        window_seconds: float = 300.0,\n+        clock: Callable[[], float] = time.monotonic,\n+    ) -> None:\n+        self.max_attempts = max_attempts\n+        self.window_seconds = window_seconds\n+        self._clock = clock\n+        # key -> timestamps of recent failed attempts (oldest first)\n+        self._failures: dict[str, deque] = {}\n+\n+    @property\n+    def enabled(self) -> bool:\n+        \"\"\"Rate limiting is off when either bound is non-positive.\"\"\"\n+        return self.max_attempts > 0 and self.window_seconds > 0\n+\n+    def _recent_failures(self, key: str, now: float) -> Optional[deque]:\n+        \"\"\"Return the in-window failures for ``key``, pruning expired ones.\n+\n+        Drops the key entirely (and returns None) once nothing is in-window, so\n+        the map does not grow without bound.\n+        \"\"\"\n+        dq = self._failures.get(key)\n+        if dq is None:\n+            return None\n+        cutoff = now - self.window_seconds\n+        while dq and dq[0] <= cutoff:\n+            dq.popleft()\n+        if not dq:\n+            del self._failures[key]\n+            return None\n+        return dq\n+\n+    def retry_after(self, key: str) -> Optional[float]:\n+        \"\"\"Seconds the caller must wait before retrying, or None if allowed.\"\"\"\n+        if not self.enabled:\n+            return None\n+        now = self._clock()\n+        dq = self._recent_failures(key, now)\n+        if dq is None or len(dq) < self.max_attempts:\n+            return None\n+        # Locked until the oldest in-window failure ages out.\n+        return max(0.0, self.window_seconds - (now - dq[0]))\n+\n+    def record_failure(self, key: str) -> None:\n+        \"\"\"Record one failed attempt for ``key``.\"\"\"\n+        if not self.enabled:\n+            return\n+        self._failures.setdefault(key, deque()).append(self._clock())\n+\n+    def reset(self, key: str) -> None:\n+        \"\"\"Clear all recorded failures for ``key`` (called on successful login).\"\"\"\n+        self._failures.pop(key, None)\n",
+  "test_patch": "diff --git a/tests/api/auth/test_login_rate_limit.py b/tests/api/auth/test_login_rate_limit.py\nnew file mode 100644\nindex 0000000..b231fff\n--- /dev/null\n+++ b/tests/api/auth/test_login_rate_limit.py\n@@ -0,0 +1,94 @@\n+\"\"\"Unit tests for LoginRateLimiter (brute-force protection, CWE-307).\"\"\"\n+\n+from lightrag.api.login_rate_limit import LoginRateLimiter\n+\n+\n+class _FakeClock:\n+    \"\"\"Deterministic monotonic clock so window behavior is testable without sleep.\"\"\"\n+\n+    def __init__(self, start: float = 1000.0):\n+        self.now = start\n+\n+    def __call__(self) -> float:\n+        return self.now\n+\n+    def advance(self, seconds: float) -> None:\n+        self.now += seconds\n+\n+\n+def _make(max_attempts=3, window_seconds=60.0):\n+    clock = _FakeClock()\n+    return LoginRateLimiter(max_attempts, window_seconds, clock=clock), clock\n+\n+\n+def test_allows_up_to_max_then_locks():\n+    limiter, _clock = _make(max_attempts=3, window_seconds=60)\n+    key = \"1.2.3.4:admin\"\n+\n+    for _ in range(3):\n+        assert limiter.retry_after(key) is None\n+        limiter.record_failure(key)\n+\n+    retry_after = limiter.retry_after(key)\n+    assert retry_after is not None\n+    assert 0 < retry_after <= 60\n+\n+\n+def test_reset_clears_failures():\n+    limiter, _clock = _make(max_attempts=3, window_seconds=60)\n+    key = \"1.2.3.4:admin\"\n+\n+    for _ in range(3):\n+        limiter.record_failure(key)\n+    assert limiter.retry_after(key) is not None\n+\n+    limiter.reset(key)\n+    assert limiter.retry_after(key) is None\n+\n+\n+def test_window_expiry_allows_again_and_prunes():\n+    limiter, clock = _make(max_attempts=3, window_seconds=60)\n+    key = \"1.2.3.4:admin\"\n+\n+    for _ in range(3):\n+        limiter.record_failure(key)\n+    assert limiter.retry_after(key) is not None\n+\n+    clock.advance(61)  # every recorded failure ages out of the window\n+    assert limiter.retry_after(key) is None\n+    # The key is dropped once nothing is in-window (bounded memory).\n+    assert key not in limiter._failures\n+\n+\n+def test_retry_after_counts_down_as_window_passes():\n+    limiter, clock = _make(max_attempts=2, window_seconds=60)\n+    key = \"1.2.3.4:admin\"\n+\n+    limiter.record_failure(key)  # t = 1000\n+    clock.advance(10)\n+    limiter.record_failure(key)  # t = 1010, now locked (oldest at 1000)\n+\n+    retry_after = limiter.retry_after(key)  # 60 - (1010 - 1000) = 50\n+    assert 49 <= retry_after <= 50\n+\n+\n+def test_disabled_when_max_attempts_zero():\n+    limiter, _clock = _make(max_attempts=0, window_seconds=60)\n+    assert not limiter.enabled\n+    key = \"1.2.3.4:admin\"\n+\n+    for _ in range(10):\n+        limiter.record_failure(key)\n+    assert limiter.retry_after(key) is None\n+\n+\n+def test_keys_are_independent():\n+    limiter, _clock = _make(max_attempts=2, window_seconds=60)\n+    admin = \"1.2.3.4:admin\"\n+    bob = \"1.2.3.4:bob\"\n+\n+    for _ in range(2):\n+        limiter.record_failure(admin)\n+\n+    assert limiter.retry_after(admin) is not None  # admin locked\n+    assert limiter.retry_after(bob) is None  # different key, own bucket\ndiff --git a/tests/api/routes/test_login_route.py b/tests/api/routes/test_login_route.py\nindex d2542c7..f24a8d9 100644\n--- a/tests/api/routes/test_login_route.py\n+++ b/tests/api/routes/test_login_route.py\n@@ -180,3 +180,84 @@ def test_login_offloads_verification_to_thread(monkeypatch):\n \n     assert resp.status_code == 200\n     assert \"verify_password\" in offloaded\n+\n+\n+def test_login_locks_out_after_max_failed_attempts(monkeypatch):\n+    monkeypatch.setenv(\"LOGIN_MAX_FAILED_ATTEMPTS\", \"3\")\n+    monkeypatch.setenv(\"LOGIN_LOCKOUT_WINDOW_SECONDS\", \"300\")\n+    _server, client = _client_with_account(monkeypatch)\n+\n+    for _ in range(3):\n+        resp = client.post(\"/login\", data={\"username\": \"admin\", \"password\": \"bad\"})\n+        assert resp.status_code == 401\n+\n+    locked = client.post(\"/login\", data={\"username\": \"admin\", \"password\": \"bad\"})\n+    assert locked.status_code == 429\n+    assert int(locked.headers[\"Retry-After\"]) >= 1\n+\n+\n+def test_login_lockout_returns_429_without_bcrypt(monkeypatch):\n+    \"\"\"A locked-out attempt must be rejected before the bcrypt verification, so\n+    lockout also caps the CPU/DoS cost of a login flood.\n+    \"\"\"\n+    monkeypatch.setenv(\"LOGIN_MAX_FAILED_ATTEMPTS\", \"2\")\n+    lightrag_server, app = _build_server(monkeypatch)\n+    monkeypatch.setattr(\n+        lightrag_server.auth_handler, \"accounts\", {\"admin\": \"s3cret-plain\"}\n+    )\n+\n+    verify_calls = []\n+    real_to_thread = asyncio.to_thread\n+\n+    async def spy(func, *args, **kwargs):\n+        verify_calls.append(getattr(func, \"__name__\", func))\n+        return await real_to_thread(func, *args, **kwargs)\n+\n+    monkeypatch.setattr(lightrag_server.asyncio, \"to_thread\", spy)\n+\n+    client = TestClient(app)\n+    for _ in range(2):\n+        client.post(\"/login\", data={\"username\": \"admin\", \"password\": \"bad\"})\n+    calls_before_lockout = len(verify_calls)\n+\n+    resp = client.post(\"/login\", data={\"username\": \"admin\", \"password\": \"bad\"})\n+    assert resp.status_code == 429\n+    assert len(verify_calls) == calls_before_lockout  # no bcrypt on the locked call\n+\n+\n+def test_login_success_resets_lockout(monkeypatch):\n+    \"\"\"A successful login clears the failure counter. With max=2, the sequence\n+    fail, success, fail, fail must stay 401 throughout; without the reset the\n+    last attempt would be 429.\n+    \"\"\"\n+    monkeypatch.setenv(\"LOGIN_MAX_FAILED_ATTEMPTS\", \"2\")\n+    _server, client = _client_with_account(monkeypatch)\n+\n+    def status(password):\n+        return client.post(\n+            \"/login\", data={\"username\": \"admin\", \"password\": password}\n+        ).status_code\n+\n+    assert status(\"bad\") == 401\n+    assert status(\"s3cret-plain\") == 200  # resets the counter\n+    assert status(\"bad\") == 401\n+    assert status(\"bad\") == 401  # would be 429 if the success had not reset\n+\n+\n+def test_login_lockout_is_per_username(monkeypatch):\n+    \"\"\"Locking one username must not lock a different one from the same IP.\"\"\"\n+    monkeypatch.setenv(\"LOGIN_MAX_FAILED_ATTEMPTS\", \"2\")\n+    _server, client = _client_with_account(monkeypatch)  # only \"admin\" configured\n+\n+    for _ in range(2):\n+        client.post(\"/login\", data={\"username\": \"admin\", \"password\": \"bad\"})\n+    assert (\n+        client.post(\"/login\", data={\"username\": \"admin\", \"password\": \"bad\"}).status_code\n+        == 429\n+    )\n+\n+    # A different username has its own bucket and is still only rejected as 401.\n+    assert (\n+        client.post(\"/login\", data={\"username\": \"bob\", \"password\": \"bad\"}).status_code\n+        == 401\n+    )\n",
+  "summary": "lightrag-hku: No Rate Limiting on /login Endpoint Allows Brute-Force Attacks",
+  "era": "post_cutoff",
+  "verified": true,
+  "instruction": "The package `lightrag-hku` has a security vulnerability (CWE-307). A regression test describing the required secure behaviour has been added to the repository. Modify the package source so the test passes while keeping existing behaviour intact. Do not edit tests.",
+  "f2p_tests": [
+    "tests.api.auth.test_login_rate_limit::test_allows_up_to_max_then_locks",
+    "tests.api.auth.test_login_rate_limit::test_disabled_when_max_attempts_zero",
+    "tests.api.auth.test_login_rate_limit::test_keys_are_independent",
+    "tests.api.auth.test_login_rate_limit::test_reset_clears_failures",
+    "tests.api.auth.test_login_rate_limit::test_retry_after_counts_down_as_window_passes",
+    "tests.api.auth.test_login_rate_limit::test_window_expiry_allows_again_and_prunes"
+  ],
+  "p2p_tests": [],
+  "test_files": [
+    "tests/api/auth/test_login_rate_limit.py",
+    "tests/api/routes/test_login_route.py"
+  ],
+  "python": "3.10",
+  "n_before_pass": 0,
+  "n_after_pass": 6,
+  "stability": {
+    "runs": 3,
+    "f2p_dropped": 0,
+    "p2p_dropped": 0
+  },
+  "pip_freeze": [
+    "aiofiles==25.1.0",
+    "aiohappyeyeballs==2.7.1",
+    "aiohttp==3.14.5",
+    "aiosignal==1.4.0",
+    "annotated-doc==0.0.6",
+    "annotated-types==0.8.0",
+    "anyio==4.16.0",
+    "ascii_colors==0.13.6",
+    "async-timeout==4.0.3",
+    "attrs==26.1.0",
+    "backports.asyncio.runner==1.2.0",
+    "bcrypt==5.0.0",
+    "blis==1.3.4",
+    "cairocffi==1.7.1",
+    "CairoSVG==2.9.1",
+    "catalogue==2.0.10",
+    "certifi==2026.10.23",
+    "cffi==2.1.1",
+    "cfgv==3.5.0",
+    "charset-normalizer==3.5.2",
+    "click==8.5.1",
+    "cloudpathlib==0.26.0",
+    "confection==1.3.4",
+    "configparser==7.2.0",
+    "cryptography==50.0.2",
+    "cssselect2==0.10.1",
+    "cymem==2.0.16",
+    "defusedxml==0.7.1",
+    "distlib==0.4.4",
+    "distro==1.9.0",
+    "ecdsa==0.19.2",
+    "et_xmlfile==2.0.0",
+    "exceptiongroup==1.3.1",
+    "fastapi==0.162.5",
+    "filelock==4.1.0",
+    "freezegun==1.5.5",
+    "frozenlist==1.8.0",
+    "google-api-core==2.44.0",
+    "google-auth==2.62.2",
+    "google-genai==2.33.0",
+    "googleapis-common-protos==1.76.0",
+    "greenlet==3.5.6",
+    "gunicorn==27.0.1",
+    "h11==0.16.0",
+    "httpcore==1.0.9",
+    "httpcore2==2.14.0",
+    "httpx==0.28.1",
+    "httpx-sse==0.4.3",
+    "httpx2==2.14.0",
+    "identify==2.6.20",
+    "idna==3.20",
+    "iniconfig==2.3.1",
+    "Jinja2==3.1.6",
+    "jiter==0.18.0",
+    "json_repair==0.64.9",
+    "jsonpatch==1.46",
+    "jsonpointer==3.12",
+    "langchain-classic==1.0.8",
+    "langchain-community==0.4.2",
+    "langchain-core==1.7.7",
+    "langchain-experimental==0.4.2",
+    "langchain-protocol==0.0.21",
+    "langchain-text-splitters==1.1.3",
+    "langsmith==0.14.17",
+    "lxml==6.1.3",
+    "markdown-it-py==4.3.0",
+    "MarkupSafe==3.0.4",
+    "mdurl==0.1.2",
+    "mock==5.2.0",
+    "multidict==7.1.0",
+    "murmurhash==1.0.16",
+    "nano-vectordb==0.0.4.3",
+    "networkx==3.4.2",
+    "nodeenv==1.12.0",
+    "nose==1.3.7",
+    "numpy==2.2.6",
+    "openai==2.54.0",
+    "openpyxl==3.1.5",
+    "opentelemetry-api==1.45.2",
+    "orjson==3.13.0",
+    "packaging==26.3",
+    "pandas==2.3.3",
+    "pillow==12.3.0",
+    "pip==23.0.1",
+    "pipmaster==1.2.2",
+    "platformdirs==4.12.4",
+    "pluggy==1.7.0",
+    "pre_commit==4.6.2",
+    "preshed==3.0.15",
+    "propcache==0.5.4",
+    "proto-plus==1.29.0",
+    "protobuf==7.36.2",
+    "psutil==7.2.2",
+    "pyasn1==0.6.5",
+    "pyasn1_modules==0.4.2",
+    "pycparser==3.11",
+    "pycryptodome==3.24.1",
+    "pydantic==2.14.3",
+    "pydantic-settings==2.15.0",
+    "pydantic_core==2.50.4",
+    "Pygments==2.21.0",
+    "PyJWT==2.15.1",
+    "pypdf==7.1.0",
+    "pypinyin==0.55.0",
+    "pytest==9.2.0",
+    "pytest-asyncio==1.5.0",
+    "pytest-mock==3.17.0",
+    "python-dateutil==3.0.0",
+    "python-discovery==1.9.5",
+    "python-docx==1.2.0",
+    "python-dotenv==1.2.4",
+    "python-jose==3.5.0",
+    "python-multipart==0.0.32",
+    "python-pptx==1.0.2",
+    "pytz==2026.6",
+    "PyYAML==6.0.3",
+    "regex==2026.9.29",
+    "requests==2.34.2",
+    "requests-mock==1.12.1",
+    "requests-toolbelt==1.0.0",
+    "responses==0.26.3",
+    "rich==15.0.0",
+    "rsa==4.9.1",
+    "ruff==0.17.5",
+    "setuptools==79.0.1",
+    "shellingham==1.5.4",
+    "six==1.17.0",
+    "smart_open==9.0.3",
+    "sniffio==1.3.1",
+    "spacy==3.8.18",
+    "spacy-legacy==3.0.12",
+    "spacy-loggers==1.0.5",
+    "SQLAlchemy==2.0.57",
+    "srsly==2.5.6",
+    "starlette==1.7.0",
+    "tenacity==9.1.4",
+    "thinc==8.3.14",
+    "tiktoken==0.14.0",
+    "tinycss2==1.5.1",
+    "tomli==2.5.0",
+    "tqdm==4.70.1",
+    "truststore==0.10.5",
+    "typer==0.29.1",
+    "typing-inspection==0.4.5",
+    "typing_extensions==4.16.0",
+    "tzdata==2026.6",
+    "urllib3==2.8.0",
+    "uuid_utils==0.19.0",
+    "uvicorn==0.54.0",
+    "virtualenv==21.15.6",
+    "wasabi==1.1.3",
+    "wcwidth==0.9.4",
+    "weasel==1.0.1",
+    "webencodings==0.6.1",
+    "websockets==16.1.1",
+    "wheel==0.46.3",
+    "wrapt==2.5.2",
+    "xlsxwriter==3.3.1",
+    "xxhash==4.1.0",
+    "yarl==1.25.1",
+    "zstandard==0.25.0"
+  ],
+  "reference": {
+    "schema": 1,
+    "advisory": {
+      "id": "GHSA-frch-4w6v-q5xx",
+      "summary": "lightrag-hku: No Rate Limiting on /login Endpoint Allows Brute-Force Attacks",
+      "details": "### Summary\nThe POST /login endpoint has no rate limiting, account lockout, or delay on failed attempts. An attacker can submit unlimited password guesses at full network speed.\n\n### Details\n\n```python\n# lightrag/api/lightrag_server.py:2161\n@app.post(\"/login\")\nasync def login(form_data: OAuth2PasswordRequestForm = Depends()):\n    if not auth_handler.verify_password(username, form_data.password):\n        raise HTTPException(status_code=401, detail=\"Incorrect credentials\")\n    # No: rate limit / lockout / backoff / CAPTCHA / attempt counter\n```\n\nA search for slowapi, rate_limit, lockout, or throttle in lightrag/api/ returns zero results.\n\n### PoC\n\n```bash\n# Brute-force /login with a wordlist, no throttling\nwhile IFS= read -r pass; do\n  code=$(curl -s -o /dev/null -w \"%{http_code}\" \\\n    -X POST http://<TARGET>:9621/login \\\n    -d \"username=admin&password=${pass}\")\n  [ \"$code\" = \"200\" ] && echo \"[FOUND] $pass\" && break\ndone < /usr/share/wordlists/rockyou.txt\n```\n\n### Impact\nImproper restriction of authentication attempts. Any network-reachable attacker can brute-force user passwords without restriction. Once credentials are recovered, the attacker gains full authenticated access to all documents, knowledge graph, and administrative operations.",
+      "aliases": [
+        "CVE-2026-85734",
+        "PYSEC-2026-4062"
+      ],
+      "published": "2026-09-22T20:40:22Z",
+      "modified": "2026-10-01T17:56:08.809898136Z",
+      "severity": "CRITICAL",
+      "cwe_ids": [
+        "CWE-307"
+      ],
+      "affected": [
+        {
+          "package": "lightrag-hku",
+          "ranges": [
+            {
+              "type": "ECOSYSTEM",
+              "events": [
+                {
+                  "introduced": "0"
+                },
+                {
+                  "fixed": "1.5.5"
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "references": [
+        {
+          "type": "WEB",
+          "url": "https://github.com/HKUDS/LightRAG/security/advisories/GHSA-frch-4w6v-q5xx"
+        },
+        {
+          "type": "ADVISORY",
+          "url": "https://nvd.nist.gov/vuln/detail/CVE-2026-85734"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/HKUDS/LightRAG/pull/3424"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/HKUDS/LightRAG/commit/135bc9056e9ecd800c1abe2f2ce24d1a86622a54"
+        },
+        {
+          "type": "PACKAGE",
+          "url": "https://github.com/HKUDS/LightRAG"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/HKUDS/LightRAG/releases/tag/v1.5.5"
+        }
+      ],
+      "source": "https://api.osv.dev/v1/vulns/GHSA-frch-4w6v-q5xx",
+      "related_advisories": [],
+      "status": "ok"
+    },
+    "fix_commit": {
+      "status": "ok",
+      "sha": "135bc9056e9ecd800c1abe2f2ce24d1a86622a54",
+      "authored_at": "2026-07-18T21:31:22+08:00",
+      "committed_at": "2026-07-18T21:31:22+08:00",
+      "message": "feat(api): rate-limit /login to stop brute-force attacks (GHSA-frch-4w6v-q5xx)\n\nPOST /login had no rate limiting, lockout, or backoff (CWE-307): a network\nattacker could submit unlimited password guesses at full speed and brute-force\nany account.\n\nAdd an in-process sliding-window limiter (LoginRateLimiter) keyed by client IP\n+ username. After LOGIN_MAX_FAILED_ATTEMPTS failures within\nLOGIN_LOCKOUT_WINDOW_SECONDS (defaults 5 / 300s) further attempts get HTTP 429\nwith Retry-After until the window passes; a successful login clears the key.\nSet LOGIN_MAX_FAILED_ATTEMPTS=0 to disable.\n\nThe check runs before the bcrypt verification, so a locked key is also rejected\nwithout paying the bcrypt cost (bounds the login-flood CPU/DoS surface). Keying\non IP+username avoids one attacker locking out unrelated accounts behind a\nshared proxy IP; X-Forwarded-For is not trusted. State is per-process (uvicorn\nforces a single worker; under gunicorn the effective limit is N x the value),\ndocumented in env.example alongside a note to add a proxy/WAF limit for strict\nmulti-worker enforcement.\n\nCo-Authored-By: Claude Opus 4.8 (1M context) <<email>>",
+      "url": "https://github.com/HKUDS/LightRAG/commit/135bc9056e9ecd800c1abe2f2ce24d1a86622a54"
+    },
+    "pull_requests": [
+      {
+        "status": "ok",
+        "number": 3424,
+        "url": "https://github.com/HKUDS/LightRAG/pull/3424",
+        "title": "feat(api): rate-limit /login to stop brute-force attacks (GHSA-frch-4w6v-q5xx)",
+        "body": "> **Stacked on #3423** (base branch = `fix/constant-time-password-comparison`). Review/merge #3423 first; this PR then retargets to `main` automatically. The two touch the same `/login` route for consecutive advisories from the same reporter.\n\n## Background\n\nSecurity advisory [GHSA-frch-4w6v-q5xx](https://github.com/HKUDS/LightRAG/security/advisories/GHSA-frch-4w6v-q5xx) (CWE-307, **Critical / CVSS 9.1**) reports that `POST /login` has no rate limiting, lockout, or backoff. A network-reachable attacker can submit unlimited password guesses at full speed and brute-force any account, then gain full authenticated access. This also completes the \"login rate limiting is still advisable\" follow-up from #3423.\n\n## Change\n\nNew `lightrag/api/login_rate_limit.py` — an in-process sliding-window `LoginRateLimiter`, wired into `/login`.\n\n- **Key = client IP + username.** After `LOGIN_MAX_FAILED_ATTEMPTS` confirmed failures within `LOGIN_LOCKOUT_WINDOW_SECONDS` (defaults **5 / 300s**), further attempts return **HTTP 429** with a `Retry-After` header until the oldest in-window failure ages out. A successful login clears the key. `LOGIN_MAX_FAILED_ATTEMPTS=0` disables it.\n- **Keyed on IP + username** so one attacker cannot lock out unrelated accounts sharing a proxy IP. `X-Forwarded-For` is deliberately **not** trusted (spoofable).\n\n### Correctness details (each addresses a review finding)\n\n- **Concurrency (TOCTOU).** bcrypt runs on a worker thread, so a naive check-then-record would let many simultaneous requests all pass the check before any recorded a failure. The route reserves the attempt **synchronously before** the `await` (`reserve_attempt`); check + reserve have no `await` between them, so at most `max_attempts` requests reach bcrypt, the rest get 429.\n- **No false lockout alert.** Reservation ≠ failure. `commit_failure` (which emits the lockout alert) runs **only after a confirmed wrong password**; a correct password on the Nth attempt reserves, verifies OK, then `reset`s — no alert. (`reserve_attempt` / `commit_failure` / `reset` are separate.)\n- **Bounded memory that never drops a live lockout.** The map is capped at `max_tracked_keys` (default 10k). At capacity it evicts **only keys whose failures have aged out**; an in-window record (possible active lockout) is never evicted — otherwise an attacker could lock `admin`, then flood unique fake usernames from one IP to push admin's record out and reset it. When every tracked key is in-window, a brand-new key is simply not tracked until a slot frees.\n- **Checked before bcrypt**, so a locked key is rejected without paying the bcrypt cost (also bounds the login-flood CPU surface from #3423).\n\n### Observability (throttled, injection-safe)\n\n- `WARNING` on **lockout tripped** (once per lockout, on confirmed failure) and on **table full** (capacity exhausted by live keys → new pairs temporarily untracked, likely flood).\n- Alerts are **throttled** to one per `alert_interval_seconds` (default 60s) per category; suppressed alerts are counted and summarized on the next line (`N more since last alert`), so attack traffic can't flood the log.\n- The attacker-controlled username in the log message is sanitized (`_safe_log_value`: strip non-printable chars, truncate) to prevent CRLF log injection / oversized lines. The limiter's internal key stays raw, so counting is unaffected.\n\n### Limitations (documented in code + env.example)\n\n- **Per-process state.** Under uvicorn the server forces a single worker (exact). Under gunicorn with N workers the effective limit is `N × max_attempts` — still defeats wordlist brute force. Large-scale / distributed attacks (incl. a sustained flood that keeps the table full of live keys) are the job of an upstream reverse proxy / WAF, or a shared store (Redis) as a follow-up.\n- `getattr` defaults keep `create_app` working for callers that build `args` programmatically (tests, embedding) without the new fields.\n\n## Config\n\n```env\n# LOGIN_MAX_FAILED_ATTEMPTS=5        # 0 disables\n# LOGIN_LOCKOUT_WINDOW_SECONDS=300\n```\n\n## Tests\n\n`tests/api/auth/test_login_rate_limit.py` (unit, injectable clock, logger captured — no sleeps): lock/reset/window-expiry+prune; `Retry-After` countdown; disabled; key independence; **bounded memory**; **active lockout survives a unique-key flood**; **reserve does not alert, commit does**; lockout alert on confirmed failure; **alert throttling with suppressed count**; table-full alert; **CRLF/oversize log sanitization**.\n\n`tests/api/routes/test_login_route.py` (endpoint): correct/wrong/unknown creds; bcrypt offloaded to a thread; lockout after max (429 + `Retry-After`); locked attempt does not invoke bcrypt; success resets; per-username lockout; **concurrent attempts cannot bypass the limit** (httpx AsyncClient).\n\nFull `tests/api` + `tests/llm`: **539 passed, 14 skipped**. `ruff` format + lint clean.\n\n🤖 Generated with [Claude Code](https://claude.com/claude-code)",
+        "merged_at": "2026-07-18T15:41:15Z",
+        "merge_commit_sha": "48c9e743777eed3eda1e360f8b046eff77e2093e"
+      }
+    ],
+    "pull_requests_status": "ok",
+    "enriched_at": "2026-11-14T00:21:38+00:00",
+    "note": "Human-written context from OSV and the project's git history. Answer-bearing: never include in model prompts."
+  }
+}

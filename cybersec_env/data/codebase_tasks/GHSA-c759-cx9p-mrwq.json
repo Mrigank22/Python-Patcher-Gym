@@ -1,0 +1,312 @@
+{
+  "id": "GHSA-c759-cx9p-mrwq",
+  "aliases": [
+    "CVE-2026-85725",
+    "PYSEC-2026-4061"
+  ],
+  "cwes": [
+    "CWE-208"
+  ],
+  "severity": "MODERATE",
+  "package": "lightrag-hku",
+  "repo": {
+    "owner": "HKUDS",
+    "name": "LightRAG",
+    "url": "https://github.com/HKUDS/LightRAG"
+  },
+  "base_commit": "41fd8bc62f37e50462832bd1ca33b63282dbbd2c",
+  "fix_commit": "89849c3ed0e0380345a6b5bade027cfb9a5bf32c",
+  "python_requires": ">=3.10",
+  "changed_source_files": [
+    "lightrag/api/auth.py",
+    "lightrag/api/passwords.py"
+  ],
+  "changed_test_files": [
+    "tests/api/auth/test_auth.py"
+  ],
+  "source_patch": "diff --git a/lightrag/api/auth.py b/lightrag/api/auth.py\nindex 04e7f3c..3434903 100644\n--- a/lightrag/api/auth.py\n+++ b/lightrag/api/auth.py\n@@ -7,13 +7,27 @@ from pydantic import BaseModel\n \n from ..utils import logger\n from .config import DEFAULT_TOKEN_SECRET, global_args\n-from .passwords import verify_password\n+from .passwords import BCRYPT_PASSWORD_PREFIX, verify_password\n \n # use the .env that is inside the current folder\n # allows to use different .env file for each lightrag instance\n # the OS environment variables take precedence over the .env file\n load_dotenv(dotenv_path=\".env\", override=False)\n \n+# A syntactically valid bcrypt spec used only to equalize the timing of the\n+# \"unknown username\" path (see AuthHandler.verify_password). It is a bcrypt\n+# hash of a throwaway value that never matches any real password, and it is not\n+# a secret. Running a full verification against it when the username is unknown\n+# keeps the response time close to the known-user bcrypt path, so an attacker\n+# cannot enumerate valid usernames from the ~100 ms bcrypt delay (CWE-208).\n+# Note: this equalizes against the bcrypt cost. Deployments that store only\n+# plaintext passwords still respond faster for known accounts; the robust fix\n+# for such deployments is to switch to {bcrypt} values (see GHSA-c759-cx9p-mrwq).\n+_DUMMY_VERIFY_SPEC = (\n+    BCRYPT_PASSWORD_PREFIX\n+    + \"$2b$12$ilI0sY2jGfy4h0AVtn6WuutU6BFwzZq5MVvrQYY9fbyQ59NI2NBKa\"\n+)\n+\n \n class TokenPayload(BaseModel):\n     sub: str  # Username\n@@ -74,10 +88,15 @@ class AuthHandler:\n         Returns:\n             bool: True if password is correct, False otherwise\n         \"\"\"\n-        if username not in self.accounts:\n+        stored_password = self.accounts.get(username)\n+        if stored_password is None:\n+            # Unknown username: still run a full verification against a dummy\n+            # spec so the response time matches the known-user path, then fail.\n+            # This prevents username enumeration via the bcrypt timing delta\n+            # (CWE-208). The dummy never matches, so the result is always False.\n+            verify_password(plain_password, _DUMMY_VERIFY_SPEC)\n             return False\n \n-        stored_password = self.accounts[username]\n         return verify_password(plain_password, stored_password)\n \n     def create_token(\ndiff --git a/lightrag/api/passwords.py b/lightrag/api/passwords.py\nindex 92eefa2..160e139 100644\n--- a/lightrag/api/passwords.py\n+++ b/lightrag/api/passwords.py\n@@ -1,3 +1,5 @@\n+import hmac\n+\n import bcrypt\n \n BCRYPT_PASSWORD_PREFIX = \"{bcrypt}\"\n@@ -23,4 +25,10 @@ def verify_password(plain_password: str, stored_password: str) -> bool:\n         except ValueError:\n             return False\n \n-    return stored_password == plain_password\n+    # Constant-time comparison for plaintext specs. A plain ``==`` short-circuits\n+    # on the first mismatched byte, leaking password length and content through\n+    # response timing (CWE-208, GHSA-c759-cx9p-mrwq). compare_digest runs in time\n+    # independent of where the first difference occurs.\n+    return hmac.compare_digest(\n+        stored_password.encode(\"utf-8\"), plain_password.encode(\"utf-8\")\n+    )\n",
+  "test_patch": "diff --git a/tests/api/auth/test_auth.py b/tests/api/auth/test_auth.py\nindex d591f59..eef68bc 100644\n--- a/tests/api/auth/test_auth.py\n+++ b/tests/api/auth/test_auth.py\n@@ -72,6 +72,55 @@ def test_plaintext_password_with_bcrypt_prefix_stays_plaintext(auth_module):\n     assert not handler.verify_password(\"user\", \"anything-else\")\n \n \n+def test_plaintext_verify_uses_constant_time_comparison():\n+    \"\"\"Plaintext specs must be compared with hmac.compare_digest rather than a\n+    short-circuiting ``==`` that leaks length/content via timing (CWE-208,\n+    GHSA-c759-cx9p-mrwq). Behavior across lengths and unicode is the regression\n+    anchor for the constant-time path.\n+    \"\"\"\n+    from lightrag.api.passwords import verify_password as verify\n+\n+    assert verify(\"secret\", \"secret\")\n+    assert not verify(\"secret\", \"secre\")  # shorter guess\n+    assert not verify(\"secret\", \"secretx\")  # longer guess\n+    assert verify(\"pässwörd-пароль\", \"pässwörd-пароль\")  # unicode via utf-8\n+    assert not verify(\"pässwörd-пароль\", \"wrong\")\n+\n+\n+def test_verify_password_unknown_user_runs_dummy_verification(auth_module, monkeypatch):\n+    \"\"\"Unknown usernames must still trigger a password verification so response\n+    time does not reveal whether the account exists (username enumeration via\n+    the bcrypt timing delta, CWE-208). The old code returned early without\n+    comparing anything.\n+    \"\"\"\n+    handler = auth_module.AuthHandler()\n+    handler.accounts = {\"admin\": \"admin_pass\"}\n+\n+    calls = []\n+    real_verify = auth_module.verify_password\n+\n+    def spy(plain, stored):\n+        calls.append((plain, stored))\n+        return real_verify(plain, stored)\n+\n+    monkeypatch.setattr(auth_module, \"verify_password\", spy)\n+\n+    assert handler.verify_password(\"does-not-exist\", \"whatever\") is False\n+    # Verification ran against the dummy spec instead of being skipped.\n+    assert calls == [(\"whatever\", auth_module._DUMMY_VERIFY_SPEC)]\n+\n+\n+def test_verify_password_unicode_plaintext(auth_module):\n+    \"\"\"Non-ASCII plaintext passwords still verify through the utf-8 encoded\n+    constant-time comparison path.\n+    \"\"\"\n+    handler = auth_module.AuthHandler()\n+    handler.accounts = {\"admin\": \"pässw0rd-пароль\"}\n+\n+    assert handler.verify_password(\"admin\", \"pässw0rd-пароль\")\n+    assert not handler.verify_password(\"admin\", \"pässw0rd-wrong\")\n+\n+\n def test_invalid_auth_accounts_raises(monkeypatch):\n     config = import_real_api_module(\"lightrag.api.config\")\n \n",
+  "summary": "lightrag-hku: Plaintext Passwords Compared Without Constant-Time Function",
+  "era": "post_cutoff",
+  "verified": true,
+  "instruction": "The package `lightrag-hku` has a security vulnerability (CWE-208). A regression test describing the required secure behaviour has been added to the repository. Modify the package source so the test passes while keeping existing behaviour intact. Do not edit tests.",
+  "f2p_tests": [
+    "tests.api.auth.test_auth::test_verify_password_unknown_user_runs_dummy_verification"
+  ],
+  "p2p_tests": [
+    "tests.api.auth.test_auth::test_combined_auth_allows_guest_token_when_fully_open",
+    "tests.api.auth.test_auth::test_combined_auth_rejects_guest_token_in_api_key_mode",
+    "tests.api.auth.test_auth::test_guest_tokens_fall_back_to_default_secret_when_token_secret_missing",
+    "tests.api.auth.test_auth::test_hash_password_cli_outputs_auth_accounts_entry",
+    "tests.api.auth.test_auth::test_hash_password_returns_prefixed_value",
+    "tests.api.auth.test_auth::test_initialize_config_allows_custom_token_secret_with_auth_accounts",
+    "tests.api.auth.test_auth::test_initialize_config_rejects_default_token_secret_with_auth_accounts",
+    "tests.api.auth.test_auth::test_invalid_auth_accounts_raises",
+    "tests.api.auth.test_auth::test_plaintext_password_with_bcrypt_prefix_stays_plaintext",
+    "tests.api.auth.test_auth::test_plaintext_verify_uses_constant_time_comparison",
+    "tests.api.auth.test_auth::test_verify_password_unicode_plaintext",
+    "tests.api.auth.test_auth::test_verify_plaintext_password",
+    "tests.api.auth.test_auth::test_verify_prefixed_bcrypt_password"
+  ],
+  "test_files": [
+    "tests/api/auth/test_auth.py"
+  ],
+  "python": "3.10",
+  "n_before_pass": 13,
+  "n_after_pass": 14,
+  "stability": {
+    "runs": 3,
+    "f2p_dropped": 0,
+    "p2p_dropped": 0
+  },
+  "pip_freeze": [
+    "aiofiles==25.1.0",
+    "aiohappyeyeballs==2.7.1",
+    "aiohttp==3.14.5",
+    "aiosignal==1.4.0",
+    "annotated-doc==0.0.6",
+    "annotated-types==0.8.0",
+    "anyio==4.16.0",
+    "ascii_colors==0.13.6",
+    "async-timeout==4.0.3",
+    "attrs==26.1.0",
+    "backports.asyncio.runner==1.2.0",
+    "bcrypt==5.0.0",
+    "blis==1.3.4",
+    "cairocffi==1.7.1",
+    "CairoSVG==2.9.1",
+    "catalogue==2.0.10",
+    "certifi==2026.10.23",
+    "cffi==2.1.1",
+    "cfgv==3.5.0",
+    "charset-normalizer==3.5.2",
+    "click==8.5.1",
+    "cloudpathlib==0.26.0",
+    "confection==1.3.4",
+    "configparser==7.2.0",
+    "cryptography==50.0.2",
+    "cssselect2==0.10.1",
+    "cymem==2.0.16",
+    "defusedxml==0.7.1",
+    "distlib==0.4.4",
+    "distro==1.9.0",
+    "ecdsa==0.19.2",
+    "et_xmlfile==2.0.0",
+    "exceptiongroup==1.3.1",
+    "fastapi==0.162.5",
+    "filelock==4.1.0",
+    "freezegun==1.5.5",
+    "frozenlist==1.8.0",
+    "google-api-core==2.44.0",
+    "google-auth==2.62.2",
+    "google-genai==2.33.0",
+    "googleapis-common-protos==1.76.0",
+    "greenlet==3.5.6",
+    "gunicorn==27.0.1",
+    "h11==0.16.0",
+    "httpcore==1.0.9",
+    "httpcore2==2.14.0",
+    "httpx==0.28.1",
+    "httpx-sse==0.4.3",
+    "httpx2==2.14.0",
+    "identify==2.6.20",
+    "idna==3.20",
+    "iniconfig==2.3.1",
+    "Jinja2==3.1.6",
+    "jiter==0.18.0",
+    "json_repair==0.64.9",
+    "jsonpatch==1.46",
+    "jsonpointer==3.12",
+    "langchain-classic==1.0.8",
+    "langchain-community==0.4.2",
+    "langchain-core==1.7.7",
+    "langchain-experimental==0.4.2",
+    "langchain-protocol==0.0.21",
+    "langchain-text-splitters==1.1.3",
+    "langsmith==0.14.17",
+    "lxml==6.1.3",
+    "markdown-it-py==4.3.0",
+    "MarkupSafe==3.0.4",
+    "mdurl==0.1.2",
+    "mock==5.2.0",
+    "multidict==7.1.0",
+    "murmurhash==1.0.16",
+    "nano-vectordb==0.0.4.3",
+    "networkx==3.4.2",
+    "nodeenv==1.12.0",
+    "nose==1.3.7",
+    "numpy==2.2.6",
+    "openai==2.54.0",
+    "openpyxl==3.1.5",
+    "opentelemetry-api==1.45.2",
+    "orjson==3.13.0",
+    "packaging==26.3",
+    "pandas==2.3.3",
+    "pillow==12.3.0",
+    "pip==23.0.1",
+    "pipmaster==1.2.2",
+    "platformdirs==4.12.4",
+    "pluggy==1.7.0",
+    "pre_commit==4.6.2",
+    "preshed==3.0.15",
+    "propcache==0.5.4",
+    "proto-plus==1.29.0",
+    "protobuf==7.36.2",
+    "psutil==7.2.2",
+    "pyasn1==0.6.5",
+    "pyasn1_modules==0.4.2",
+    "pycparser==3.11",
+    "pycryptodome==3.24.1",
+    "pydantic==2.14.3",
+    "pydantic-settings==2.15.0",
+    "pydantic_core==2.50.4",
+    "Pygments==2.21.0",
+    "PyJWT==2.15.1",
+    "pypdf==7.1.0",
+    "pypinyin==0.55.0",
+    "pytest==9.2.0",
+    "pytest-asyncio==1.5.0",
+    "pytest-mock==3.17.0",
+    "python-dateutil==3.0.0",
+    "python-discovery==1.9.5",
+    "python-docx==1.2.0",
+    "python-dotenv==1.2.4",
+    "python-jose==3.5.0",
+    "python-multipart==0.0.32",
+    "python-pptx==1.0.2",
+    "pytz==2026.6",
+    "PyYAML==6.0.3",
+    "regex==2026.9.29",
+    "requests==2.34.2",
+    "requests-mock==1.12.1",
+    "requests-toolbelt==1.0.0",
+    "responses==0.26.3",
+    "rich==15.0.0",
+    "rsa==4.9.1",
+    "ruff==0.17.5",
+    "setuptools==79.0.1",
+    "shellingham==1.5.4",
+    "six==1.17.0",
+    "smart_open==9.0.3",
+    "sniffio==1.3.1",
+    "spacy==3.8.18",
+    "spacy-legacy==3.0.12",
+    "spacy-loggers==1.0.5",
+    "SQLAlchemy==2.0.57",
+    "srsly==2.5.6",
+    "starlette==1.7.0",
+    "tenacity==9.1.4",
+    "thinc==8.3.14",
+    "tiktoken==0.14.0",
+    "tinycss2==1.5.1",
+    "tomli==2.5.0",
+    "tqdm==4.70.1",
+    "truststore==0.10.5",
+    "typer==0.29.1",
+    "typing-inspection==0.4.5",
+    "typing_extensions==4.16.0",
+    "tzdata==2026.6",
+    "urllib3==2.8.0",
+    "uuid_utils==0.19.0",
+    "uvicorn==0.54.0",
+    "virtualenv==21.15.6",
+    "wasabi==1.1.3",
+    "wcwidth==0.9.4",
+    "weasel==1.0.1",
+    "webencodings==0.6.1",
+    "websockets==16.1.1",
+    "wheel==0.46.3",
+    "wrapt==2.5.2",
+    "xlsxwriter==3.3.1",
+    "xxhash==4.1.0",
+    "yarl==1.25.1",
+    "zstandard==0.25.0"
+  ],
+  "reference": {
+    "schema": 1,
+    "advisory": {
+      "id": "GHSA-c759-cx9p-mrwq",
+      "summary": "lightrag-hku: Plaintext Passwords Compared Without Constant-Time Function",
+      "details": "### Summary\nWhen plaintext passwords are stored in AUTH_ACCOUNTS, the comparison uses Python's == operator which is not constant-time. An attacker with low-latency access can exploit timing differences to recover the password character by character.\n\n### Details\n\n```python\n# lightrag/api/passwords.py:13-26\ndef verify_password(plain_password: str, stored_password: str) -> bool:\n    if stored_password.startswith(\"{bcrypt}\"):\n        ...\n        return bcrypt.checkpw(...)    # constant-time  OK\n\n    return stored_password == plain_password  # NOT constant-time  VULN\n    #   Python == short-circuits on first mismatched byte\n    #   Timing leaks: password length + individual characters\n```\n\n### PoC\n\n```python\n# Timing oracle: recover password char-by-char\nimport httpx, time, string\n\nTARGET = \"http://<TARGET>:9621/login\"\nUSER   = \"admin\"\n\ndef measure(pwd: str) -> float:\n    t = time.perf_counter()\n    httpx.post(TARGET, data={\"username\": USER, \"password\": pwd})\n    return time.perf_counter() - t\n\nknown = \"\"\nfor _ in range(32):\n    best = max(string.printable,\n               key=lambda c: sum(measure(known+c+\"A\"*20) for _ in range(10)))\n    known += best\n    print(f\"Recovered: {known}\")\n```\n\n### Impact\nObservable timing discrepancy. Attackers with low-latency access can recover plaintext passwords character by character without triggering brute-force limits. Only affects deployments using unhashed passwords in AUTH_ACCOUNTS.",
+      "aliases": [
+        "CVE-2026-85725",
+        "PYSEC-2026-4061"
+      ],
+      "published": "2026-09-22T20:40:19Z",
+      "modified": "2026-10-01T17:55:55.036612025Z",
+      "severity": "MODERATE",
+      "cwe_ids": [
+        "CWE-208"
+      ],
+      "affected": [
+        {
+          "package": "lightrag-hku",
+          "ranges": [
+            {
+              "type": "ECOSYSTEM",
+              "events": [
+                {
+                  "introduced": "0"
+                },
+                {
+                  "fixed": "1.5.5"
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "references": [
+        {
+          "type": "WEB",
+          "url": "https://github.com/HKUDS/LightRAG/security/advisories/GHSA-c759-cx9p-mrwq"
+        },
+        {
+          "type": "ADVISORY",
+          "url": "https://nvd.nist.gov/vuln/detail/CVE-2026-85725"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/HKUDS/LightRAG/pull/3423"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/HKUDS/LightRAG/commit/89849c3ed0e0380345a6b5bade027cfb9a5bf32c"
+        },
+        {
+          "type": "PACKAGE",
+          "url": "https://github.com/HKUDS/LightRAG"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/HKUDS/LightRAG/releases/tag/v1.5.5"
+        }
+      ],
+      "source": "https://api.osv.dev/v1/vulns/GHSA-c759-cx9p-mrwq",
+      "related_advisories": [],
+      "status": "ok"
+    },
+    "fix_commit": {
+      "status": "ok",
+      "sha": "89849c3ed0e0380345a6b5bade027cfb9a5bf32c",
+      "authored_at": "2026-07-18T20:52:20+08:00",
+      "committed_at": "2026-07-18T20:52:20+08:00",
+      "message": "fix(auth): constant-time plaintext password comparison (GHSA-c759-cx9p-mrwq)\n\nPlaintext AUTH_ACCOUNTS passwords were compared with Python's `==`, which\nshort-circuits on the first mismatched byte and leaks password length and\ncontent through response timing (CWE-208). Replace it with hmac.compare_digest\n(utf-8 encoded so non-ASCII passwords still work).\n\nAlso equalize the unknown-username path in AuthHandler.verify_password: it\npreviously returned early without comparing anything, so a valid username was\ndistinguishable from an invalid one by the ~100ms bcrypt verification delay\n(username enumeration, CWE-208). Unknown users now run a full verification\nagainst a dummy bcrypt spec before failing. This closes enumeration for the\nrecommended {bcrypt} configuration; plaintext-only deployments should migrate\nto {bcrypt} values.\n\nCo-Authored-By: Claude Opus 4.8 (1M context) <<email>>",
+      "url": "https://github.com/HKUDS/LightRAG/commit/89849c3ed0e0380345a6b5bade027cfb9a5bf32c"
+    },
+    "pull_requests": [
+      {
+        "status": "ok",
+        "number": 3423,
+        "url": "https://github.com/HKUDS/LightRAG/pull/3423",
+        "title": "fix(auth): constant-time plaintext password comparison (GHSA-c759-cx9p-mrwq)",
+        "body": "## Background\n\nSecurity advisory [GHSA-c759-cx9p-mrwq](https://github.com/HKUDS/LightRAG/security/advisories/GHSA-c759-cx9p-mrwq) (CWE-208, Observable Timing Discrepancy) reports that when `AUTH_ACCOUNTS` stores a **plaintext** password, `verify_password` compares it with Python's `==`, which short-circuits on the first mismatched byte and leaks length/content through response timing. The `{bcrypt}` path was already constant-time via `bcrypt.checkpw`.\n\n## Changes\n\n**1. Constant-time plaintext comparison (the advisory's issue)** — `lightrag/api/passwords.py`\n\nReplace `==` with `hmac.compare_digest`, comparing utf-8 encoded bytes so non-ASCII passwords keep working.\n\n**2. Equalize login timing across all paths (related CWE-208, username enumeration)** — `lightrag/api/auth.py`\n\n`AuthHandler.verify_password` previously returned early for an unknown username **without comparing anything**, so a known `{bcrypt}` account (~100 ms) was distinguishable from an unknown one (instant). Every path now performs **exactly one bcrypt verification**:\n\n| Input | Work done | Cost |\n|-------|-----------|------|\n| Unknown username | dummy bcrypt, then fail | 1 bcrypt |\n| Known plaintext account | `compare_digest` (µs) + dummy bcrypt | 1 bcrypt |\n| Known `{bcrypt}` account | real `bcrypt.checkpw` | 1 bcrypt |\n\nThe known-plaintext branch **also** runs the dummy bcrypt; without it, plaintext accounts would answer in microseconds while unknown usernames took ~100 ms — a *stronger* enumeration signal than the original code (thanks @danielaskdd for catching this).\n\n**Residual (documented in code):** the dummy is bcrypt cost 12, matching `hash_password()` / `bcrypt.gensalt()` defaults. Accounts with a hand-chosen, non-default cost still differ somewhat; fully closing that requires a uniform cost or dropping plaintext support (the advisory's own guidance is to use `{bcrypt}`).\n\n**3. Run the login verification off the event loop (DoS)** — `lightrag/api/lightrag_server.py`\n\nBecause change #2 makes **every** `/login` attempt cost one bcrypt, and `/login` is `async def`, running that CPU-bound bcrypt inline would block the event loop ~100 ms per request — an unauthenticated attacker could flood random usernames and starve the whole API. The route now offloads verification with `await asyncio.to_thread(...)`. **Login rate limiting is still advisable** and is noted inline as a follow-up (thanks @danielaskdd).\n\n## Tests\n\n`tests/api/auth/test_auth.py` (new):\n- `test_plaintext_verify_uses_constant_time_comparison` — behavior across shorter/longer/unicode guesses\n- `test_verify_password_unknown_user_runs_dummy_verification` — unknown user runs the dummy verification instead of returning early\n- `test_known_plaintext_user_also_runs_dummy_bcrypt` — known plaintext account runs `compare_digest` **and** the dummy bcrypt, still returning the real result\n- `test_known_bcrypt_user_runs_single_verification` — known `{bcrypt}` account runs exactly one verification, no extra dummy\n- `test_verify_password_unicode_plaintext` — non-ASCII plaintext still verifies\n\n`tests/api/routes/test_login_route.py` (new):\n- correct / wrong / unknown credentials through the real endpoint (the wrong-password case also guards the `await`)\n- `test_login_offloads_verification_to_thread` — asserts the verification runs via `asyncio.to_thread`\n\n`tests/api` full suite: 286 passed, 14 skipped. `ruff` format + lint clean.\n\n🤖 Generated with [Claude Code](https://claude.com/claude-code)",
+        "merged_at": "2026-07-18T13:21:49Z",
+        "merge_commit_sha": "06b06db4616cb7986bce1ce3aaf002bac4b75f98"
+      }
+    ],
+    "pull_requests_status": "ok",
+    "enriched_at": "2026-11-14T00:10:43+00:00",
+    "note": "Human-written context from OSV and the project's git history. Answer-bearing: never include in model prompts."
+  }
+}

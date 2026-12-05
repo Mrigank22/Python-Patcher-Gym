@@ -1,0 +1,259 @@
+{
+  "id": "GHSA-qjxf-f2mg-c6mc",
+  "aliases": [
+    "CVE-2026-31958",
+    "PYSEC-2026-140"
+  ],
+  "cwes": [
+    "CWE-400"
+  ],
+  "severity": "HIGH",
+  "package": "tornado",
+  "repo": {
+    "owner": "tornadoweb",
+    "name": "tornado",
+    "url": "https://github.com/tornadoweb/tornado"
+  },
+  "base_commit": "63d4df4eefa6750bb14efa1ebffe67b8c54fbad4",
+  "fix_commit": "119a195e290c43ad2d63a2cf012c29d43d6ed839",
+  "python_requires": ">= 3.9",
+  "changed_source_files": [
+    "tornado/httputil.py"
+  ],
+  "changed_test_files": [
+    "tornado/test/httputil_test.py"
+  ],
+  "source_patch": "diff --git a/tornado/httputil.py b/tornado/httputil.py\nindex 880186f..c720817 100644\n--- a/tornado/httputil.py\n+++ b/tornado/httputil.py\n@@ -22,6 +22,7 @@ via `tornado.web.RequestHandler.request`.\n import calendar\n import collections.abc\n import copy\n+import dataclasses\n import datetime\n import email.utils\n from functools import lru_cache\n@@ -913,12 +914,90 @@ def _int_or_none(val: str) -> Optional[int]:\n     return int(val)\n \n \n+@dataclasses.dataclass\n+class ParseMultipartConfig:\n+    \"\"\"This class configures the parsing of ``multipart/form-data`` request bodies.\n+\n+    Its primary purpose is to place limits on the size and complexity of request messages\n+    to avoid potential denial-of-service attacks.\n+\n+    .. versionadded:: 6.5.5\n+    \"\"\"\n+\n+    enabled: bool = True\n+    \"\"\"Set this to false to disable the parsing of ``multipart/form-data`` requests entirely.\n+\n+    This may be desirable for applications that do not need to handle this format, since\n+    multipart request have a history of DoS vulnerabilities in Tornado. Multipart requests\n+    are used primarily for ``<input type=\"file\">`` in HTML forms, or in APIs that mimic this\n+    format. File uploads that use the HTTP ``PUT`` method generally do not use the multipart\n+    format.\n+    \"\"\"\n+\n+    max_parts: int = 100\n+    \"\"\"The maximum number of parts accepted in a multipart request.\n+\n+    Each ``<input>`` element in an HTML form corresponds to at least one \"part\".\n+    \"\"\"\n+\n+    max_part_header_size: int = 10 * 1024\n+    \"\"\"The maximum size of the headers for each part of a multipart request.\n+\n+    The header for a part contains the name of the form field and optionally the filename\n+    and content type of the uploaded file.\n+    \"\"\"\n+\n+\n+@dataclasses.dataclass\n+class ParseBodyConfig:\n+    \"\"\"This class configures the parsing of request bodies.\n+\n+    .. versionadded:: 6.5.5\n+    \"\"\"\n+\n+    multipart: ParseMultipartConfig = dataclasses.field(\n+        default_factory=ParseMultipartConfig\n+    )\n+    \"\"\"Configuration for ``multipart/form-data`` request bodies.\"\"\"\n+\n+\n+_DEFAULT_PARSE_BODY_CONFIG = ParseBodyConfig()\n+\n+\n+def set_parse_body_config(config: ParseBodyConfig) -> None:\n+    r\"\"\"Sets the **global** default configuration for parsing request bodies.\n+\n+    This global setting is provided as a stopgap for applications that need to raise the limits\n+    introduced in Tornado 6.5.5, or who wish to disable the parsing of multipart/form-data bodies\n+    entirely. Non-global configuration for this functionality will be introduced in a future\n+    release.\n+\n+    >>> content_type = \"multipart/form-data; boundary=foo\"\n+    >>> multipart_body = b\"--foo--\\r\\n\"\n+    >>> parse_body_arguments(content_type, multipart_body, {}, {})\n+    >>> multipart_config = ParseMultipartConfig(enabled=False)\n+    >>> config = ParseBodyConfig(multipart=multipart_config)\n+    >>> set_parse_body_config(config)\n+    >>> parse_body_arguments(content_type, multipart_body, {}, {})\n+    Traceback (most recent call last):\n+        ...\n+    tornado.httputil.HTTPInputError: ...: multipart/form-data parsing is disabled\n+    >>> set_parse_body_config(ParseBodyConfig())  # reset to defaults\n+\n+    .. versionadded:: 6.5.5\n+    \"\"\"\n+    global _DEFAULT_PARSE_BODY_CONFIG\n+    _DEFAULT_PARSE_BODY_CONFIG = config\n+\n+\n def parse_body_arguments(\n     content_type: str,\n     body: bytes,\n     arguments: Dict[str, List[bytes]],\n     files: Dict[str, List[HTTPFile]],\n     headers: Optional[HTTPHeaders] = None,\n+    *,\n+    config: Optional[ParseBodyConfig] = None,\n ) -> None:\n     \"\"\"Parses a form request body.\n \n@@ -928,6 +1007,8 @@ def parse_body_arguments(\n     and ``files`` parameters are dictionaries that will be updated\n     with the parsed contents.\n     \"\"\"\n+    if config is None:\n+        config = _DEFAULT_PARSE_BODY_CONFIG\n     if content_type.startswith(\"application/x-www-form-urlencoded\"):\n         if headers and \"Content-Encoding\" in headers:\n             raise HTTPInputError(\n@@ -948,10 +1029,15 @@ def parse_body_arguments(\n             )\n         try:\n             fields = content_type.split(\";\")\n+            if fields[0].strip() != \"multipart/form-data\":\n+                # This catches \"Content-Type: multipart/form-dataxyz\"\n+                raise HTTPInputError(\"Invalid content type\")\n             for field in fields:\n                 k, sep, v = field.strip().partition(\"=\")\n                 if k == \"boundary\" and v:\n-                    parse_multipart_form_data(utf8(v), body, arguments, files)\n+                    parse_multipart_form_data(\n+                        utf8(v), body, arguments, files, config=config.multipart\n+                    )\n                     break\n             else:\n                 raise HTTPInputError(\"multipart boundary not found\")\n@@ -964,6 +1050,8 @@ def parse_multipart_form_data(\n     data: bytes,\n     arguments: Dict[str, List[bytes]],\n     files: Dict[str, List[HTTPFile]],\n+    *,\n+    config: Optional[ParseMultipartConfig] = None,\n ) -> None:\n     \"\"\"Parses a ``multipart/form-data`` body.\n \n@@ -976,6 +1064,10 @@ def parse_multipart_form_data(\n        Now recognizes non-ASCII filenames in RFC 2231/5987\n        (``filename*=``) format.\n     \"\"\"\n+    if config is None:\n+        config = _DEFAULT_PARSE_BODY_CONFIG.multipart\n+    if not config.enabled:\n+        raise HTTPInputError(\"multipart/form-data parsing is disabled\")\n     # The standard allows for the boundary to be quoted in the header,\n     # although it's rare (it happens at least for google app engine\n     # xmpp).  I think we're also supposed to handle backslash-escapes\n@@ -987,12 +1079,16 @@ def parse_multipart_form_data(\n     if final_boundary_index == -1:\n         raise HTTPInputError(\"Invalid multipart/form-data: no final boundary found\")\n     parts = data[:final_boundary_index].split(b\"--\" + boundary + b\"\\r\\n\")\n+    if len(parts) > config.max_parts:\n+        raise HTTPInputError(\"multipart/form-data has too many parts\")\n     for part in parts:\n         if not part:\n             continue\n         eoh = part.find(b\"\\r\\n\\r\\n\")\n         if eoh == -1:\n             raise HTTPInputError(\"multipart/form-data missing headers\")\n+        if eoh > config.max_part_header_size:\n+            raise HTTPInputError(\"multipart/form-data part header too large\")\n         headers = HTTPHeaders.parse(part[:eoh].decode(\"utf-8\"), _chars_are_bytes=False)\n         disp_header = headers.get(\"Content-Disposition\", \"\")\n         disposition, disp_params = _parse_header(disp_header)\n@@ -1200,7 +1296,7 @@ def doctests():\n     # type: () -> unittest.TestSuite\n     import doctest\n \n-    return doctest.DocTestSuite()\n+    return doctest.DocTestSuite(optionflags=doctest.ELLIPSIS)\n \n \n _netloc_re = re.compile(r\"^(.+):(\\d+)$\")\n",
+  "test_patch": "diff --git a/tornado/test/httputil_test.py b/tornado/test/httputil_test.py\nindex e7c7b4a..79ea6cc 100644\n--- a/tornado/test/httputil_test.py\n+++ b/tornado/test/httputil_test.py\n@@ -9,6 +9,7 @@ from tornado.httputil import (\n     qs_to_qsl,\n     HTTPInputError,\n     HTTPFile,\n+    ParseMultipartConfig,\n )\n from tornado.escape import utf8, native_str\n from tornado.log import gen_log\n@@ -298,10 +299,45 @@ Foo\n             return time.perf_counter() - start\n \n         d1 = f(1_000)\n+        # Note that headers larger than this are blocked by the default configuration.\n         d2 = f(10_000)\n         if d2 / d1 > 20:\n             self.fail(f\"Disposition param parsing is not linear: {d1=} vs {d2=}\")\n \n+    def test_multipart_config(self):\n+        boundary = b\"1234\"\n+        body = b\"\"\"--1234\n+Content-Disposition: form-data; name=\"files\"; filename=\"ab.txt\"\n+\n+--1234--\"\"\".replace(\n+            b\"\\n\", b\"\\r\\n\"\n+        )\n+        config = ParseMultipartConfig()\n+        args, files = form_data_args()\n+        parse_multipart_form_data(boundary, body, args, files, config=config)\n+        self.assertEqual(files[\"files\"][0][\"filename\"], \"ab.txt\")\n+\n+        config_no_parts = ParseMultipartConfig(max_parts=0)\n+        with self.assertRaises(HTTPInputError) as cm:\n+            parse_multipart_form_data(\n+                boundary, body, args, files, config=config_no_parts\n+            )\n+        self.assertIn(\"too many parts\", str(cm.exception))\n+\n+        config_small_headers = ParseMultipartConfig(max_part_header_size=10)\n+        with self.assertRaises(HTTPInputError) as cm:\n+            parse_multipart_form_data(\n+                boundary, body, args, files, config=config_small_headers\n+            )\n+        self.assertIn(\"header too large\", str(cm.exception))\n+\n+        config_disabled = ParseMultipartConfig(enabled=False)\n+        with self.assertRaises(HTTPInputError) as cm:\n+            parse_multipart_form_data(\n+                boundary, body, args, files, config=config_disabled\n+            )\n+        self.assertIn(\"multipart/form-data parsing is disabled\", str(cm.exception))\n+\n \n class HTTPHeadersTest(unittest.TestCase):\n     def test_multi_line(self):\n",
+  "summary": "Tornado is vulnerable to DoS due to too many multipart parts",
+  "era": "post_cutoff",
+  "verified": true,
+  "instruction": "The package `tornado` has a security vulnerability (CWE-400). A regression test describing the required secure behaviour has been added to the repository. Modify the package source so the test passes while keeping existing behaviour intact. Do not edit tests.",
+  "f2p_tests": [
+    "tornado.test.httputil_test.FormatTimestampTest::test_other_aware_datetime",
+    "tornado.test.httputil_test.FormatTimestampTest::test_struct_time",
+    "tornado.test.httputil_test.FormatTimestampTest::test_time_tuple",
+    "tornado.test.httputil_test.FormatTimestampTest::test_unix_time_float",
+    "tornado.test.httputil_test.FormatTimestampTest::test_unix_time_int",
+    "tornado.test.httputil_test.FormatTimestampTest::test_utc_aware_datetime",
+    "tornado.test.httputil_test.FormatTimestampTest::test_utc_naive_datetime",
+    "tornado.test.httputil_test.FormatTimestampTest::test_utc_naive_datetime_deprecated",
+    "tornado.test.httputil_test.HTTPHeadersTest::test_continuation",
+    "tornado.test.httputil_test.HTTPHeadersTest::test_copy",
+    "tornado.test.httputil_test.HTTPHeadersTest::test_forbidden_ascii_characters",
+    "tornado.test.httputil_test.HTTPHeadersTest::test_invalid_header_names",
+    "tornado.test.httputil_test.HTTPHeadersTest::test_linear_performance",
+    "tornado.test.httputil_test.HTTPHeadersTest::test_multi_line",
+    "tornado.test.httputil_test.HTTPHeadersTest::test_optional_cr",
+    "tornado.test.httputil_test.HTTPHeadersTest::test_pickle_roundtrip",
+    "tornado.test.httputil_test.HTTPHeadersTest::test_setdefault",
+    "tornado.test.httputil_test.HTTPHeadersTest::test_string",
+    "tornado.test.httputil_test.HTTPHeadersTest::test_unicode_newlines",
+    "tornado.test.httputil_test.HTTPHeadersTest::test_unicode_whitespace",
+    "tornado.test.httputil_test.HTTPServerRequestTest::test_body_is_a_byte_string",
+    "tornado.test.httputil_test.HTTPServerRequestTest::test_default_constructor",
+    "tornado.test.httputil_test.HTTPServerRequestTest::test_repr_does_not_contain_headers",
+    "tornado.test.httputil_test.MultipartFormDataTest::test_boundary_starts_and_ends_with_quotes",
+    "tornado.test.httputil_test.MultipartFormDataTest::test_content_disposition_header_without_name_parameter",
+    "tornado.test.httputil_test.MultipartFormDataTest::test_data_after_final_boundary",
+    "tornado.test.httputil_test.MultipartFormDataTest::test_disposition_param_linear_performance",
+    "tornado.test.httputil_test.MultipartFormDataTest::test_file_upload",
+    "tornado.test.httputil_test.MultipartFormDataTest::test_invalid_content_disposition",
+    "tornado.test.httputil_test.MultipartFormDataTest::test_line_does_not_end_with_correct_line_break",
+    "tornado.test.httputil_test.MultipartFormDataTest::test_missing_headers",
+    "tornado.test.httputil_test.MultipartFormDataTest::test_multipart_config",
+    "tornado.test.httputil_test.MultipartFormDataTest::test_non_ascii_filename_raw",
+    "tornado.test.httputil_test.MultipartFormDataTest::test_non_ascii_filename_rfc5987",
+    "tornado.test.httputil_test.MultipartFormDataTest::test_special_filenames",
+    "tornado.test.httputil_test.MultipartFormDataTest::test_unquoted_names",
+    "tornado.test.httputil_test.ParseCookieTest::test_cookie_edgecases",
+    "tornado.test.httputil_test.ParseCookieTest::test_invalid_cookies",
+    "tornado.test.httputil_test.ParseCookieTest::test_python_cookies",
+    "tornado.test.httputil_test.ParseCookieTest::test_unquote",
+    "tornado.test.httputil_test.ParseCookieTest::test_unquote_large",
+    "tornado.test.httputil_test.ParseRequestStartLineTest::test_parse_request_start_line",
+    "tornado.test.httputil_test.QsParseTest::test_parsing",
+    "tornado.test.httputil_test.TestUrlConcat::test_url_concat_dict_params",
+    "tornado.test.httputil_test.TestUrlConcat::test_url_concat_encode_args",
+    "tornado.test.httputil_test.TestUrlConcat::test_url_concat_mult_params",
+    "tornado.test.httputil_test.TestUrlConcat::test_url_concat_multi_same_params",
+    "tornado.test.httputil_test.TestUrlConcat::test_url_concat_multi_same_query_params",
+    "tornado.test.httputil_test.TestUrlConcat::test_url_concat_no_params",
+    "tornado.test.httputil_test.TestUrlConcat::test_url_concat_no_query_params",
+    "tornado.test.httputil_test.TestUrlConcat::test_url_concat_none_params",
+    "tornado.test.httputil_test.TestUrlConcat::test_url_concat_q_with_no_trailing_amp",
+    "tornado.test.httputil_test.TestUrlConcat::test_url_concat_trailing_amp",
+    "tornado.test.httputil_test.TestUrlConcat::test_url_concat_trailing_q",
+    "tornado.test.httputil_test.TestUrlConcat::test_url_concat_with_frag"
+  ],
+  "p2p_tests": [],
+  "test_files": [
+    "tornado/test/httputil_test.py"
+  ],
+  "python": "3.9",
+  "n_before_pass": 0,
+  "n_after_pass": 55,
+  "stability": {
+    "runs": 3,
+    "f2p_dropped": 0,
+    "p2p_dropped": 0
+  },
+  "pip_freeze": [
+    "alabaster==0.7.16",
+    "Babel==2.15.0",
+    "backports.asyncio.runner==1.2.0",
+    "black==24.4.2",
+    "build==1.2.1",
+    "cachetools==5.5.2",
+    "certifi==2024.7.4",
+    "chardet==5.2.0",
+    "charset-normalizer==3.3.2",
+    "click==8.1.7",
+    "colorama==0.4.6",
+    "distlib==0.3.8",
+    "docutils==0.20.1",
+    "exceptiongroup==1.3.1",
+    "filelock==3.18.0",
+    "flake8==7.0.0",
+    "freezegun==1.5.5",
+    "idna==3.7",
+    "imagesize==1.4.1",
+    "importlib_metadata==8.7.1",
+    "iniconfig==2.1.0",
+    "Jinja2==3.1.6",
+    "MarkupSafe==2.1.5",
+    "mccabe==0.7.0",
+    "mock==5.2.0",
+    "mypy==1.10.0",
+    "mypy-extensions==1.0.0",
+    "nose==1.3.7",
+    "packaging==25.0",
+    "pathspec==0.12.1",
+    "pip==23.0.1",
+    "pip-tools==7.4.1",
+    "platformdirs==4.3.8",
+    "pluggy==1.5.0",
+    "pycodestyle==2.11.1",
+    "pyflakes==3.2.0",
+    "Pygments==2.18.0",
+    "pyproject-api==1.9.1",
+    "pyproject_hooks==1.1.0",
+    "pytest==8.4.2",
+    "pytest-asyncio==1.2.0",
+    "pytest-mock==3.15.1",
+    "python-dateutil==3.0.0",
+    "PyYAML==6.0.3",
+    "requests==2.32.3",
+    "requests-mock==1.12.1",
+    "responses==0.26.3",
+    "setuptools==79.0.1",
+    "six==1.17.0",
+    "snowballstemmer==2.2.0",
+    "Sphinx==7.3.7",
+    "sphinx-rtd-theme==2.0.0",
+    "sphinxcontrib-applehelp==1.0.8",
+    "sphinxcontrib-devhelp==1.0.6",
+    "sphinxcontrib-htmlhelp==2.0.5",
+    "sphinxcontrib-jquery==4.1",
+    "sphinxcontrib-jsmath==1.0.1",
+    "sphinxcontrib-qthelp==1.0.7",
+    "sphinxcontrib-serializinghtml==1.1.10",
+    "tomli==2.5.0",
+    "tox==4.26.0",
+    "types-pycurl==7.45.3.20240421",
+    "typing_extensions==4.12.2",
+    "tzdata==2026.6",
+    "urllib3==2.2.2",
+    "virtualenv==20.31.2",
+    "wheel==0.43.0",
+    "zipp==3.23.1"
+  ],
+  "reference": {
+    "schema": 1,
+    "advisory": {
+      "id": "GHSA-qjxf-f2mg-c6mc",
+      "summary": "Tornado is vulnerable to DoS due to too many multipart parts",
+      "details": "In versions of Tornado prior to 6.5.5, the only limit on the number of parts in `multipart/form-data` is the `max_body_size` setting (default 100MB). Since parsing occurs synchronously on the main thread, this creates the possibility of denial-of-service due to the cost of parsing very large multipart bodies with many parts. \n\nTornado 6.5.5 introduces new limits on the size and complexity of multipart bodies, including a default limit of 100 parts per request. These limits are configurable if needed; see `tornado.httputil.ParseMultipartConfig`. It is also now possible to disable `multipart/form-data` parsing entirely if it is not required for the application.",
+      "aliases": [
+        "CVE-2026-31958",
+        "PYSEC-2026-140"
+      ],
+      "published": "2026-03-12T14:19:52Z",
+      "modified": "2026-09-10T03:50:40.522968763Z",
+      "severity": "HIGH",
+      "cwe_ids": [
+        "CWE-400"
+      ],
+      "affected": [
+        {
+          "package": "tornado",
+          "ranges": [
+            {
+              "type": "ECOSYSTEM",
+              "events": [
+                {
+                  "introduced": "0"
+                },
+                {
+                  "fixed": "6.5.5"
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "references": [
+        {
+          "type": "WEB",
+          "url": "https://github.com/tornadoweb/tornado/security/advisories/GHSA-qjxf-f2mg-c6mc"
+        },
+        {
+          "type": "ADVISORY",
+          "url": "https://nvd.nist.gov/vuln/detail/CVE-2026-31958"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/tornadoweb/tornado/commit/119a195e290c43ad2d63a2cf012c29d43d6ed839"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/pypa/advisory-database/tree/main/vulns/tornado/PYSEC-2026-140.yaml"
+        },
+        {
+          "type": "PACKAGE",
+          "url": "https://github.com/tornadoweb/tornado"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/tornadoweb/tornado/releases/tag/v6.5.5"
+        },
+        {
+          "type": "WEB",
+          "url": "https://lists.debian.org/debian-lts-announce/2026/04/msg00000.html"
+        }
+      ],
+      "source": "https://api.osv.dev/v1/vulns/GHSA-qjxf-f2mg-c6mc",
+      "related_advisories": [
+        {
+          "id": "PYSEC-2026-140",
+          "summary": "",
+          "details": "Tornado is a Python web framework and asynchronous networking library. In versions of Tornado prior to 6.5.5, the only limit on the number of parts in multipart/form-data is the max_body_size setting (default 100MB). Since parsing occurs synchronously on the main thread, this creates the possibility of denial-of-service due to the cost of parsing very large multipart bodies with many parts. This vulnerability is fixed in 6.5.5.",
+          "source": "https://api.osv.dev/v1/vulns/PYSEC-2026-140"
+        }
+      ],
+      "status": "ok"
+    },
+    "fix_commit": {
+      "status": "ok",
+      "sha": "119a195e290c43ad2d63a2cf012c29d43d6ed839",
+      "authored_at": "2026-03-03T14:36:14-05:00",
+      "committed_at": "2026-03-10T12:48:22-04:00",
+      "message": "httputil: Add limits on multipart form data parsing\n\nThe new default limits prevent a DoS vulnerability involving\nrequests with many multipart parts. It also adds a defense-in-depth\nlimit on the size of multipart headers, which would have mitigated\nthe vulnerability fixed in 6.5.3.\n\nNew data structures are added to allow users to configure these limits,\nand to disable multipart parsing entirely if they choose. However,\ndue to the complexity of the plumbing required to pass these\nconfiguration options through the stack, the only configuration\nprovided in this commit is the ability to set a global default.",
+      "url": "https://github.com/tornadoweb/tornado/commit/119a195e290c43ad2d63a2cf012c29d43d6ed839"
+    },
+    "pull_requests": [],
+    "pull_requests_status": "ok",
+    "enriched_at": "2026-11-13T18:18:47+00:00",
+    "note": "Human-written context from OSV and the project's git history. Answer-bearing: never include in model prompts."
+  }
+}

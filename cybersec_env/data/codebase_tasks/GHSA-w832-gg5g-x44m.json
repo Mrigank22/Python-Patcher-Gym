@@ -1,0 +1,238 @@
+{
+  "id": "GHSA-w832-gg5g-x44m",
+  "aliases": [
+    "CVE-2025-64481",
+    "PYSEC-2025-73"
+  ],
+  "cwes": [
+    "CWE-601"
+  ],
+  "severity": "LOW",
+  "package": "datasette",
+  "repo": {
+    "owner": "simonw",
+    "name": "datasette",
+    "url": "https://github.com/simonw/datasette"
+  },
+  "base_commit": "295e4a2e87464fc1838d6278308bf151bc14ba73",
+  "fix_commit": "f257ca6edb64848c3b04b54d41e347c54fe57c05",
+  "python_requires": ">=3.10",
+  "changed_source_files": [
+    "datasette/app.py"
+  ],
+  "changed_test_files": [
+    "tests/test_custom_pages.py"
+  ],
+  "source_patch": "diff --git a/datasette/app.py b/datasette/app.py\nindex 09936b3..be50724 100644\n--- a/datasette/app.py\n+++ b/datasette/app.py\n@@ -2150,6 +2150,11 @@ class DatasetteRouter:\n         context = {}\n         if path.endswith(b\"/\"):\n             path = path.rstrip(b\"/\")\n+\n+            # If you redirect with a // at the beginning, you end up with an open redirect, so\n+            # https://my.site//foo/ - will redirect to https://foo\n+            path = re.sub(rb\"^/+\", b\"/\", path)\n+\n             if request.scope[\"query_string\"]:\n                 path += b\"?\" + request.scope[\"query_string\"]\n             await asgi_send_redirect(send, path.decode(\"latin1\"))\n",
+  "test_patch": "diff --git a/tests/test_custom_pages.py b/tests/test_custom_pages.py\nindex f2cfe39..ccc139c 100644\n--- a/tests/test_custom_pages.py\n+++ b/tests/test_custom_pages.py\n@@ -97,3 +97,9 @@ def test_custom_route_pattern_404(custom_pages_client):\n     assert response.status == 404\n     assert \"<h1>Error 404</h1>\" in response.text\n     assert \">Oh no</\" in response.text\n+\n+\n+def test_custom_route_pattern_with_slash_slash_302(custom_pages_client):\n+    response = custom_pages_client.get(\"//nastyOpenRedirect/\")\n+    assert response.status == 302\n+    assert response.headers[\"location\"] == \"/nastyOpenRedirect\"\n",
+  "summary": "Open redirect endpoint in Datasette",
+  "era": "post_cutoff",
+  "verified": true,
+  "instruction": "The package `datasette` has a security vulnerability (CWE-601). A regression test describing the required secure behaviour has been added to the repository. Modify the package source so the test passes while keeping existing behaviour intact. Do not edit tests.",
+  "f2p_tests": [
+    "tests.test_custom_pages::test_custom_route_pattern_with_slash_slash_302"
+  ],
+  "p2p_tests": [
+    "tests.test_custom_pages::test_custom_content_type",
+    "tests.test_custom_pages::test_custom_headers",
+    "tests.test_custom_pages::test_custom_pages_nested",
+    "tests.test_custom_pages::test_custom_pages_view_name",
+    "tests.test_custom_pages::test_custom_pages_with_base_url",
+    "tests.test_custom_pages::test_custom_route_pattern[/route_Sally-<p>Hello from Sally</p>]",
+    "tests.test_custom_pages::test_custom_route_pattern[/topic_python-Topic page for python]",
+    "tests.test_custom_pages::test_custom_route_pattern[/topic_python/info-Slug: info, Topic: python]",
+    "tests.test_custom_pages::test_custom_route_pattern_404",
+    "tests.test_custom_pages::test_custom_status",
+    "tests.test_custom_pages::test_redirect",
+    "tests.test_custom_pages::test_redirect2",
+    "tests.test_custom_pages::test_request_is_available"
+  ],
+  "test_files": [
+    "tests/test_custom_pages.py"
+  ],
+  "python": "3.10",
+  "n_before_pass": 13,
+  "n_after_pass": 14,
+  "stability": {
+    "runs": 3,
+    "f2p_dropped": 0,
+    "p2p_dropped": 0
+  },
+  "pip_freeze": [
+    "aiofiles==25.1.0",
+    "anyio==4.16.0",
+    "asgi-csrf==0.11",
+    "asgiref==3.12.1",
+    "asyncinject==0.7",
+    "backports.asyncio.runner==1.2.0",
+    "beautifulsoup4==4.15.0",
+    "black==25.9.0",
+    "blacken-docs==1.20.0",
+    "certifi==2026.10.23",
+    "cffi==2.1.1",
+    "charset-normalizer==3.5.2",
+    "click==8.5.1",
+    "click-default-group==1.2.4",
+    "cogapp==3.6.0",
+    "cryptography==50.0.2",
+    "exceptiongroup==1.3.1",
+    "execnet==2.1.2",
+    "freezegun==1.5.5",
+    "h11==0.16.0",
+    "httpcore==1.0.9",
+    "httpx==0.28.1",
+    "hupper==1.12.1",
+    "idna==3.20",
+    "iniconfig==2.3.1",
+    "itsdangerous==2.2.0",
+    "janus==2.0.0",
+    "Jinja2==3.1.6",
+    "MarkupSafe==3.0.4",
+    "mergedeep==1.3.4",
+    "mock==5.2.0",
+    "mypy_extensions==1.2.0",
+    "nose==1.3.7",
+    "packaging==26.3",
+    "pathspec==1.1.1",
+    "pip==23.0.1",
+    "platformdirs==4.12.4",
+    "pluggy==1.7.0",
+    "pycparser==3.11",
+    "Pygments==2.21.0",
+    "pytest==9.2.0",
+    "pytest-asyncio==1.5.0",
+    "pytest-mock==3.17.0",
+    "pytest-timeout==2.4.0",
+    "pytest-xdist==3.8.0",
+    "python-dateutil==3.0.0",
+    "python-multipart==0.0.32",
+    "pytokens==0.4.1",
+    "PyYAML==6.0.3",
+    "requests==2.34.2",
+    "requests-mock==1.12.1",
+    "responses==0.26.3",
+    "setuptools==79.0.1",
+    "six==1.17.0",
+    "soupsieve==2.10",
+    "sqlite-fts4==1.0.3",
+    "sqlite-utils==4.2.1",
+    "tabulate==0.10.0",
+    "tomli==2.5.0",
+    "trustme==1.2.1",
+    "typing_extensions==4.16.0",
+    "tzdata==2026.6",
+    "urllib3==2.8.0",
+    "uvicorn==0.54.0",
+    "wheel==0.46.3"
+  ],
+  "reference": {
+    "schema": 1,
+    "advisory": {
+      "id": "GHSA-w832-gg5g-x44m",
+      "summary": "Open redirect endpoint in Datasette",
+      "details": "### Impact\n\nDeployed instances of Datasette prior to `0.65.2` and `1.0a21` include an open redirect vulnerability.\n\nHits to the path `//example.com/foo/bar/` (the trailing slash is required) will redirect the user to `https://example.com/foo/bar`.\n\n### Patches\n\nThis problem has been patched in both Datasette `0.65.2` and `1.0a21`.\n\n### Workarounds\n\nIf Datasette is running behind a proxy that proxy could be configured to replace `//` with `/` in incoming request URLs.",
+      "aliases": [
+        "CVE-2025-64481",
+        "PYSEC-2025-73"
+      ],
+      "published": "2025-11-06T15:13:33Z",
+      "modified": "2026-05-19T20:30:23.793299560Z",
+      "severity": "LOW",
+      "cwe_ids": [
+        "CWE-601"
+      ],
+      "affected": [
+        {
+          "package": "datasette",
+          "ranges": [
+            {
+              "type": "ECOSYSTEM",
+              "events": [
+                {
+                  "introduced": "0"
+                },
+                {
+                  "fixed": "0.65.2"
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "package": "datasette",
+          "ranges": [
+            {
+              "type": "ECOSYSTEM",
+              "events": [
+                {
+                  "introduced": "1.0a0"
+                },
+                {
+                  "fixed": "1.0a21"
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "references": [
+        {
+          "type": "WEB",
+          "url": "https://github.com/simonw/datasette/security/advisories/GHSA-w832-gg5g-x44m"
+        },
+        {
+          "type": "ADVISORY",
+          "url": "https://nvd.nist.gov/vuln/detail/CVE-2025-64481"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/simonw/datasette/issues/2429"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/simonw/datasette/commit/f257ca6edb64848c3b04b54d41e347c54fe57c05"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/pypa/advisory-database/tree/main/vulns/datasette/PYSEC-2025-73.yaml"
+        },
+        {
+          "type": "PACKAGE",
+          "url": "https://github.com/simonw/datasette"
+        }
+      ],
+      "source": "https://api.osv.dev/v1/vulns/GHSA-w832-gg5g-x44m",
+      "related_advisories": [
+        {
+          "id": "PYSEC-2025-73",
+          "summary": "",
+          "details": "Datasette is an open source multi-tool for exploring and publishing data. In versions 0.65.1 and below and 1.0a0 through 1.0a19, deployed instances of Datasette include an open redirect vulnerability. Hits to the path //example.com/foo/bar/ (the trailing slash is required) will redirect the user to https://example.com/foo/bar. This problem has been patched in both Datasette 0.65.2 and 1.0a21. To workaround this issue, if Datasette is running behind a proxy, that proxy could be configured to replace // with / in incoming request URLs.",
+          "source": "https://api.osv.dev/v1/vulns/PYSEC-2025-73"
+        }
+      ],
+      "status": "ok"
+    },
+    "fix_commit": {
+      "status": "ok",
+      "sha": "f257ca6edb64848c3b04b54d41e347c54fe57c05",
+      "authored_at": "2025-11-05T01:04:12Z",
+      "committed_at": "2025-11-04T17:04:12-08:00",
+      "message": "Fix for open redirect - identified in Issue 2429 (#2500)\n\n* Issue 2429 indicates the possiblity of an open redirect\n\nThe 404 processing ends up redirecting a request with multiple path\nslashes to that site, i.e.\n\nhttps://my-site//shedcode.co.uk will redirect to https://shedcode.co.uk\n\nThis commit uses a regular expression to remove the multiple leading\nslashes before redirecting.",
+      "url": "https://github.com/simonw/datasette/commit/f257ca6edb64848c3b04b54d41e347c54fe57c05"
+    },
+    "pull_requests": [
+      {
+        "status": "ok",
+        "number": 2500,
+        "url": "https://github.com/simonw/datasette/pull/2500",
+        "title": "Fix for open redirect - identified in Issue 2429",
+        "body": "The 404 processing ends up redirecting a request with multiple path slashes to that site, i.e.\r\n\r\nhttps://my-site//shedcode.co.uk will redirect to https://shedcode.co.uk\r\n\r\nIdentified in issue #2429 \r\n\r\nThis commit uses a regular expression and a substitution to remove the multiple leading slashes before redirecting.\r\n\r\n<!-- readthedocs-preview datasette start -->\r\n----\r\n📚 Documentation preview 📚: https://datasette--2500.org.readthedocs.build/en/2500/\r\n\r\n<!-- readthedocs-preview datasette end -->",
+        "merged_at": "2025-11-05T01:04:12Z",
+        "merge_commit_sha": "f257ca6edb64848c3b04b54d41e347c54fe57c05"
+      }
+    ],
+    "pull_requests_status": "ok",
+    "enriched_at": "2026-11-13T13:37:05+00:00",
+    "note": "Human-written context from OSV and the project's git history. Answer-bearing: never include in model prompts."
+  }
+}

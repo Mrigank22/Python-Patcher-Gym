@@ -1,0 +1,276 @@
+{
+  "id": "GHSA-w76h-q7c6-jpjp",
+  "aliases": [
+    "CVE-2026-46380",
+    "PYSEC-2026-2427"
+  ],
+  "cwes": [
+    "CWE-918"
+  ],
+  "severity": "MODERATE",
+  "package": "compliance-trestle",
+  "repo": {
+    "owner": "oscal-compass",
+    "name": "compliance-trestle",
+    "url": "https://github.com/oscal-compass/compliance-trestle"
+  },
+  "base_commit": "34ca6adbf5208c05f50ffd4448907c73bbf93194",
+  "fix_commit": "53de5e75332888ea54f5da41d4c7859bb1d608e1",
+  "python_requires": ">=3.10",
+  "changed_source_files": [
+    "trestle/core/remote/cache.py",
+    "trestle/core/remote/security.py"
+  ],
+  "changed_test_files": [
+    "tests/trestle/core/remote/cache_security_test.py",
+    "tests/trestle/core/remote/cache_test.py"
+  ],
+  "source_patch": "diff --git a/trestle/core/remote/cache.py b/trestle/core/remote/cache.py\nindex 8be67e9..55aa40d 100644\n--- a/trestle/core/remote/cache.py\n+++ b/trestle/core/remote/cache.py\n@@ -41,7 +41,7 @@ from trestle.common import const, file_utils\n from trestle.common.err import TrestleError\n from trestle.core import parser\n from trestle.core.base_model import OscalBaseModel\n-from trestle.core.remote.security import PathSecurityValidator\n+from trestle.core.remote.security import PathSecurityValidator, URLSecurityValidator, get_block_private_ips_config\n \n logger = logging.getLogger(__name__)\n \n@@ -236,6 +236,14 @@ class HTTPSFetcher(FetcherBase):\n         \"\"\"Initialize HTTPS fetcher.\"\"\"\n         logger.debug('Initializing HTTPSFetcher')\n         super().__init__(trestle_root, uri)\n+\n+        # Security validation: Check URL for SSRF vulnerabilities\n+        # Always blocks: loopback, link-local, cloud metadata endpoints\n+        # Optionally blocks: RFC 1918 private ranges (based on TRESTLE_BLOCK_PRIVATE_IPS env var)\n+        block_private = get_block_private_ips_config()\n+        self._url_validator = URLSecurityValidator(block_private_ips=block_private)\n+        self._url_validator.validate_url(uri)\n+\n         self._username = None\n         self._password = None\n         u = parse.urlparse(self._uri)\n@@ -300,6 +308,10 @@ class HTTPSFetcher(FetcherBase):\n         PathSecurityValidator.validate_cache_path(self._cached_object_path, self._trestle_cache_path)\n \n     def _do_fetch(self) -> None:\n+        # Re-validate URL before fetch to prevent DNS rebinding attacks\n+        # This closes the TOCTOU window between init and actual request\n+        self._url_validator.validate_url(self._url)\n+\n         auth = None\n         verify = None\n         # This order reflects requests library behavior: REQUESTS_CA_BUNDLE comes first.\n@@ -343,6 +355,14 @@ class SFTPFetcher(FetcherBase):\n         \"\"\"\n         logger.debug(f'initialize SFTPFetcher for uri {uri}')\n         super().__init__(trestle_root, uri)\n+\n+        # Security validation: Check URL for SSRF vulnerabilities\n+        # Always blocks: loopback, link-local, cloud metadata endpoints\n+        # Optionally blocks: RFC 1918 private ranges (based on TRESTLE_BLOCK_PRIVATE_IPS env var)\n+        block_private = get_block_private_ips_config()\n+        self._url_validator = URLSecurityValidator(block_private_ips=block_private)\n+        self._url_validator.validate_url(uri)\n+\n         # Is this a valid URI, however? Username and password are optional, of course.\n         try:\n             u = parse.urlparse(self._uri)\n@@ -384,6 +404,10 @@ class SFTPFetcher(FetcherBase):\n         Authentication relies on the user's private key being either active via ssh-agent or\n         supplied via environment variable SSH_KEY. In the latter case, it must not require a passphrase prompt.\n         \"\"\"\n+        # Re-validate URL before fetch to prevent DNS rebinding attacks\n+        # This closes the TOCTOU window between init and actual request\n+        self._url_validator.validate_url(self._uri)\n+\n         u = parse.urlparse(self._uri)\n         client = paramiko.SSHClient()\n         # Must pick up host keys from the default known_hosts on this environment:\n@@ -400,9 +424,11 @@ class SFTPFetcher(FetcherBase):\n             look_for_keys = True\n \n         username = getpass.getuser() if not u.username else u.username\n+        # u.hostname is guaranteed to be non-None due to earlier validation\n+        hostname = u.hostname if u.hostname else 'localhost'\n         try:\n             client.connect(\n-                u.hostname,\n+                hostname,\n                 username=username,\n                 password=u.password,\n                 pkey=pkey,\ndiff --git a/trestle/core/remote/security.py b/trestle/core/remote/security.py\nindex a4e19bc..9444827 100644\n--- a/trestle/core/remote/security.py\n+++ b/trestle/core/remote/security.py\n@@ -14,18 +14,220 @@\n # See the License for the specific language governing permissions and\n # limitations under the License.\n \"\"\"\n-Security utilities for remote fetching operations.\n+Security validation utilities for remote fetching operations.\n \n-Provides path validation to prevent path traversal attacks.\n+This module provides security controls to prevent SSRF, path traversal,\n+and arbitrary file access vulnerabilities.\n \"\"\"\n \n+import ipaddress\n import logging\n+import os\n import pathlib\n+import socket\n+from typing import Optional, Set\n+from urllib import parse\n \n from trestle.common.err import TrestleError\n \n+\n+def get_block_private_ips_config() -> bool:\n+    \"\"\"Get the TRESTLE_BLOCK_PRIVATE_IPS configuration from environment.\n+\n+    Returns:\n+        True if private IPs should be blocked, False otherwise (default).\n+\n+    The environment variable can be set to:\n+    - 'true', '1', 'yes', 'on' (case-insensitive) to enable blocking\n+    - Any other value or unset to disable blocking (allow private IPs)\n+    \"\"\"\n+    env_value = os.environ.get('TRESTLE_BLOCK_PRIVATE_IPS', '').lower()\n+    return env_value in ('true', '1', 'yes', 'on')\n+\n+\n logger = logging.getLogger(__name__)\n \n+# Always blocked - zero legitimate use for OSCAL fetching\n+# These ranges are blocked regardless of configuration\n+ALWAYS_BLOCKED_NETWORKS = [\n+    ipaddress.ip_network('127.0.0.0/8'),  # Loopback\n+    ipaddress.ip_network('::1/128'),  # IPv6 loopback\n+    ipaddress.ip_network('169.254.0.0/16'),  # Link-local (includes metadata endpoints)\n+    ipaddress.ip_network('fe80::/10'),  # IPv6 link-local\n+]\n+\n+# RFC 1918 private ranges - optionally blocked based on configuration\n+# These are allowed by default to support private GitLab/internal OSCAL repositories\n+PRIVATE_IP_NETWORKS = [\n+    ipaddress.ip_network('10.0.0.0/8'),\n+    ipaddress.ip_network('172.16.0.0/12'),\n+    ipaddress.ip_network('192.168.0.0/16'),\n+    ipaddress.ip_network('fc00::/7'),  # IPv6 unique local\n+]\n+\n+# Cloud metadata endpoints that should be blocked\n+# These are always blocked regardless of configuration\n+METADATA_HOSTNAMES = {\n+    '169.254.169.254',  # AWS, Azure, GCP\n+    'metadata.google.internal',  # GCP\n+    'metadata.azure.com',  # Azure (alternative)\n+    '100.100.100.200',  # Alibaba Cloud\n+}\n+\n+\n+class URLSecurityValidator:\n+    \"\"\"Validates URLs to prevent SSRF attacks.\n+\n+    Implements two-tiered SSRF protection:\n+    1. Always blocked: loopback, link-local, and cloud metadata endpoints\n+    2. Optionally blocked: RFC 1918 private ranges (configurable via block_private_ips)\n+    \"\"\"\n+\n+    def __init__(self, block_private_ips: bool = False, allowed_domains: Optional[Set[str]] = None):\n+        \"\"\"Initialize URL security validator.\n+\n+        Args:\n+            block_private_ips: If True, block RFC 1918 private IP ranges (default: False).\n+                              Always-blocked ranges (loopback, link-local, metadata) are blocked regardless.\n+            allowed_domains: Optional set of allowed domain names. If provided, only these domains are allowed.\n+        \"\"\"\n+        self.block_private_ips = block_private_ips\n+        self.allowed_domains = allowed_domains\n+\n+    def validate_url(self, url: str) -> None:\n+        \"\"\"Validate a URL for security issues.\n+\n+        This method resolves the hostname and validates all resolved IPs to prevent SSRF attacks.\n+\n+        To mitigate DNS rebinding attacks, this validation is called both at initialization and\n+        immediately before each fetch operation, minimizing the TOCTOU window.\n+\n+        Args:\n+            url: The URL to validate\n+\n+        Raises:\n+            TrestleError: If the URL is deemed unsafe\n+        \"\"\"\n+        parsed = self._parse_and_validate_url(url)\n+        # hostname is guaranteed to be non-None by _parse_and_validate_url\n+        hostname = parsed.hostname.lower()  # type: ignore\n+\n+        self._check_metadata_endpoints(hostname)\n+        self._check_domain_allowlist(hostname)\n+\n+        ip_addresses = self._resolve_hostname(hostname)\n+\n+        for ip_str in ip_addresses:\n+            ip_addr = self._parse_ip_address(ip_str, hostname)\n+            self._check_blocked_networks(ip_addr, hostname)\n+            self._check_private_networks(ip_addr, hostname)\n+\n+        self._check_suspicious_ports(parsed, url)\n+\n+    def _parse_and_validate_url(self, url: str) -> parse.ParseResult:\n+        \"\"\"Parse and validate basic URL structure.\"\"\"\n+        try:\n+            parsed = parse.urlparse(url)\n+        except Exception as e:\n+            raise TrestleError(f'Invalid URL format: {url}') from e\n+\n+        if not parsed.scheme or not parsed.hostname:\n+            raise TrestleError(f'URL must include scheme and hostname: {url}')\n+\n+        if parsed.scheme not in ['https', 'sftp']:\n+            raise TrestleError(f'Only HTTPS or SFTP schemes are allowed for remote URLs, got: {parsed.scheme}')\n+\n+        return parsed\n+\n+    def _check_metadata_endpoints(self, hostname: str) -> None:\n+        \"\"\"Check if hostname is a blocked metadata endpoint.\"\"\"\n+        if hostname in METADATA_HOSTNAMES:\n+            raise TrestleError(\n+                f'Access to cloud metadata endpoints is not allowed: {hostname}. '\n+                'This is a security restriction to prevent SSRF attacks.'\n+            )\n+\n+    def _check_domain_allowlist(self, hostname: str) -> None:\n+        \"\"\"Check if hostname is in the allowed domains list.\"\"\"\n+        if self.allowed_domains is not None:\n+            if hostname not in self.allowed_domains:\n+                raise TrestleError(\n+                    f'Domain {hostname} is not in the allowed domains list. '\n+                    f'Allowed domains: {\", \".join(sorted(self.allowed_domains))}'\n+                )\n+\n+    def _resolve_hostname(self, hostname: str) -> list:\n+        \"\"\"Resolve hostname to IP addresses.\"\"\"\n+        try:\n+            addr_info = socket.getaddrinfo(hostname, None)\n+            ip_addresses = [str(info[4][0]) for info in addr_info]\n+        except socket.gaierror as e:\n+            raise TrestleError(f'Unable to resolve hostname {hostname}: {e}') from e\n+\n+        if not ip_addresses:\n+            raise TrestleError(f'No IP addresses resolved for hostname {hostname}')\n+\n+        return ip_addresses\n+\n+    def _parse_ip_address(self, ip_str: str, hostname: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address:\n+        \"\"\"Parse IP address string.\"\"\"\n+        try:\n+            return ipaddress.ip_address(ip_str)\n+        except ValueError as e:\n+            raise TrestleError(f'Invalid IP address {ip_str} for hostname {hostname}: {e}') from e\n+\n+    def _check_blocked_networks(self, ip_addr: ipaddress.IPv4Address | ipaddress.IPv6Address, hostname: str) -> None:\n+        \"\"\"Check if IP is in always-blocked networks (Tier 1).\"\"\"\n+        for network in ALWAYS_BLOCKED_NETWORKS:\n+            if ip_addr in network:\n+                raise TrestleError(\n+                    f'Access to {network} addresses is blocked: {hostname} resolves to {ip_addr}. '\n+                    f'This range includes loopback, link-local, and cloud metadata endpoints. '\n+                    f'This is a security restriction to prevent SSRF attacks.'\n+                )\n+\n+    def _check_private_networks(self, ip_addr: ipaddress.IPv4Address | ipaddress.IPv6Address, hostname: str) -> None:\n+        \"\"\"Check if IP is in private networks (Tier 2).\"\"\"\n+        if self.block_private_ips:\n+            self._block_private_ip(ip_addr, hostname)\n+        else:\n+            self._warn_private_ip(ip_addr, hostname)\n+\n+    def _block_private_ip(self, ip_addr: ipaddress.IPv4Address | ipaddress.IPv6Address, hostname: str) -> None:\n+        \"\"\"Block access to private IP addresses when configured.\"\"\"\n+        for network in PRIVATE_IP_NETWORKS:\n+            if ip_addr in network:\n+                raise TrestleError(\n+                    f'Access to private IP addresses is blocked: {hostname} resolves to {ip_addr} '\n+                    f'which is in private network {network}. '\n+                    f'This is blocked because TRESTLE_BLOCK_PRIVATE_IPS is enabled. '\n+                    f'To allow access to private networks, unset this environment variable.'\n+                )\n+\n+    def _warn_private_ip(self, ip_addr: ipaddress.IPv4Address | ipaddress.IPv6Address, hostname: str) -> None:\n+        \"\"\"Log warning when accessing private IP addresses.\"\"\"\n+        for network in PRIVATE_IP_NETWORKS:\n+            if ip_addr in network:\n+                logger.warning(\n+                    f'Accessing private IP address: {hostname} resolves to {ip_addr} in network {network}. '\n+                    f'This is allowed by default to support private GitLab/internal OSCAL repositories. '\n+                    f'To block private IPs, set TRESTLE_BLOCK_PRIVATE_IPS=true.'\n+                )\n+                break  # Only log once per IP\n+\n+    def _check_suspicious_ports(self, parsed: parse.ParseResult, url: str) -> None:\n+        \"\"\"Check for non-standard ports.\"\"\"\n+        if parsed.port is not None:\n+            if (\n+                parsed.scheme == 'https'\n+                and parsed.port not in [443]\n+                or parsed.scheme == 'sftp'\n+                and parsed.port not in [22]\n+            ):\n+                logger.warning(\n+                    f'Non-standard port {parsed.port} detected in URL {url}. This may indicate a security risk.'\n+                )\n+\n \n class PathSecurityValidator:\n     \"\"\"Validator for ensuring file paths remain within allowed boundaries.\"\"\"\n",
+  "test_patch": "diff --git a/tests/trestle/core/remote/cache_security_test.py b/tests/trestle/core/remote/cache_security_test.py\nindex c5ee2ce..1fcd84b 100644\n--- a/tests/trestle/core/remote/cache_security_test.py\n+++ b/tests/trestle/core/remote/cache_security_test.py\n@@ -16,6 +16,7 @@\n \"\"\"Security tests for cache path traversal vulnerabilities.\"\"\"\n \n import pathlib\n+import socket\n import sys\n \n import pytest\n@@ -24,7 +25,7 @@ import tests.test_utils as test_utils\n \n from trestle.common.err import TrestleError\n from trestle.core.remote.cache import HTTPSFetcher, SFTPFetcher\n-from trestle.core.remote.security import PathSecurityValidator\n+from trestle.core.remote.security import PathSecurityValidator, URLSecurityValidator\n \n \n class TestPathValidation:\n@@ -505,4 +506,206 @@ class TestRealWorldAttackVectors:\n             SFTPFetcher(tmp_path, evil_url)\n \n \n+def test_https_fetcher_blocks_ssrf_aws_metadata(tmp_path: pathlib.Path) -> None:\n+    \"\"\"Test that HTTPSFetcher blocks AWS metadata endpoint.\"\"\"\n+    test_utils.ensure_trestle_config_dir(tmp_path)\n+    with pytest.raises(TrestleError, match='cloud metadata endpoints'):\n+        HTTPSFetcher(tmp_path, 'https://169.254.169.254/latest/meta-data/')\n+\n+\n+def test_https_fetcher_blocks_ssrf_gcp_metadata(tmp_path: pathlib.Path) -> None:\n+    \"\"\"Test that HTTPSFetcher blocks GCP metadata endpoint.\"\"\"\n+    test_utils.ensure_trestle_config_dir(tmp_path)\n+    with pytest.raises(TrestleError, match='cloud metadata endpoints'):\n+        HTTPSFetcher(tmp_path, 'https://metadata.google.internal/computeMetadata/v1/')\n+\n+\n+def test_https_fetcher_blocks_ssrf_localhost(tmp_path: pathlib.Path) -> None:\n+    \"\"\"Test that HTTPSFetcher always blocks localhost (loopback).\"\"\"\n+    test_utils.ensure_trestle_config_dir(tmp_path)\n+    # Loopback is always blocked regardless of TRESTLE_BLOCK_PRIVATE_IPS\n+    with pytest.raises(TrestleError, match='127.0.0.0/8'):\n+        HTTPSFetcher(tmp_path, 'https://127.0.0.1:8080/')\n+\n+\n+def test_https_fetcher_blocks_ssrf_ipv6_loopback(tmp_path: pathlib.Path) -> None:\n+    \"\"\"Test that HTTPSFetcher always blocks IPv6 loopback.\"\"\"\n+    test_utils.ensure_trestle_config_dir(tmp_path)\n+    # IPv6 loopback is always blocked regardless of TRESTLE_BLOCK_PRIVATE_IPS\n+    with pytest.raises(TrestleError, match='::1/128'):\n+        HTTPSFetcher(tmp_path, 'https://[::1]:8080/')\n+\n+\n+def test_https_fetcher_blocks_link_local_169_254(tmp_path: pathlib.Path) -> None:\n+    \"\"\"Test that HTTPSFetcher always blocks link-local 169.254.x.x addresses.\"\"\"\n+    test_utils.ensure_trestle_config_dir(tmp_path)\n+    # Link-local is always blocked (includes metadata endpoints)\n+    with pytest.raises(TrestleError, match='169.254.0.0/16'):\n+        HTTPSFetcher(tmp_path, 'https://169.254.1.1/some/path')\n+\n+\n+def test_https_fetcher_allows_private_network_10_by_default(tmp_path: pathlib.Path) -> None:\n+    \"\"\"Test that HTTPSFetcher allows 10.x.x.x private network IPs by default.\"\"\"\n+    test_utils.ensure_trestle_config_dir(tmp_path)\n+    # RFC 1918 ranges are allowed by default to support private GitLab/internal OSCAL repos\n+    # This should not raise an error (though it will fail to connect in tests)\n+    try:\n+        fetcher = HTTPSFetcher(tmp_path, 'https://10.0.0.1:8500/v1/agent/self')\n+        # If we get here, the security validation passed (connection will fail but that's expected)\n+        assert fetcher is not None\n+    except TrestleError as e:\n+        # Should not be a security error about private IPs\n+        assert '10.0.0.0/8' not in str(e) or 'TRESTLE_BLOCK_PRIVATE_IPS' in str(e)\n+\n+\n+def test_https_fetcher_blocks_private_network_10_when_configured(tmp_path: pathlib.Path, monkeypatch) -> None:\n+    \"\"\"Test that HTTPSFetcher blocks 10.x.x.x when TRESTLE_BLOCK_PRIVATE_IPS is set.\"\"\"\n+    test_utils.ensure_trestle_config_dir(tmp_path)\n+    monkeypatch.setenv('TRESTLE_BLOCK_PRIVATE_IPS', 'true')\n+    with pytest.raises(TrestleError, match='10.0.0.0/8'):\n+        HTTPSFetcher(tmp_path, 'https://10.0.0.1:8500/v1/agent/self')\n+\n+\n+def test_https_fetcher_allows_private_network_192_by_default(tmp_path: pathlib.Path) -> None:\n+    \"\"\"Test that HTTPSFetcher allows 192.168.x.x private network IPs by default.\"\"\"\n+    test_utils.ensure_trestle_config_dir(tmp_path)\n+    try:\n+        fetcher = HTTPSFetcher(tmp_path, 'https://192.168.1.1/admin')\n+        assert fetcher is not None\n+    except TrestleError as e:\n+        assert '192.168.0.0/16' not in str(e) or 'TRESTLE_BLOCK_PRIVATE_IPS' in str(e)\n+\n+\n+def test_https_fetcher_blocks_private_network_192_when_configured(tmp_path: pathlib.Path, monkeypatch) -> None:\n+    \"\"\"Test that HTTPSFetcher blocks 192.168.x.x when TRESTLE_BLOCK_PRIVATE_IPS is set.\"\"\"\n+    test_utils.ensure_trestle_config_dir(tmp_path)\n+    monkeypatch.setenv('TRESTLE_BLOCK_PRIVATE_IPS', 'true')\n+    with pytest.raises(TrestleError, match='192.168.0.0/16'):\n+        HTTPSFetcher(tmp_path, 'https://192.168.1.1/admin')\n+\n+\n+def test_https_fetcher_allows_private_network_172_by_default(tmp_path: pathlib.Path) -> None:\n+    \"\"\"Test that HTTPSFetcher allows 172.16-31.x.x private network IPs by default.\"\"\"\n+    test_utils.ensure_trestle_config_dir(tmp_path)\n+    try:\n+        fetcher = HTTPSFetcher(tmp_path, 'https://172.16.0.1/admin')\n+        assert fetcher is not None\n+    except TrestleError as e:\n+        assert '172.16.0.0/12' not in str(e) or 'TRESTLE_BLOCK_PRIVATE_IPS' in str(e)\n+\n+\n+def test_https_fetcher_blocks_private_network_172_when_configured(tmp_path: pathlib.Path, monkeypatch) -> None:\n+    \"\"\"Test that HTTPSFetcher blocks 172.16-31.x.x when TRESTLE_BLOCK_PRIVATE_IPS is set.\"\"\"\n+    test_utils.ensure_trestle_config_dir(tmp_path)\n+    monkeypatch.setenv('TRESTLE_BLOCK_PRIVATE_IPS', 'true')\n+    with pytest.raises(TrestleError, match='172.16.0.0/12'):\n+        HTTPSFetcher(tmp_path, 'https://172.16.0.1/admin')\n+\n+\n+def test_sftp_fetcher_blocks_ssrf_aws_metadata(tmp_path: pathlib.Path) -> None:\n+    \"\"\"Test that SFTPFetcher blocks AWS metadata endpoint.\"\"\"\n+    test_utils.ensure_trestle_config_dir(tmp_path)\n+    with pytest.raises(TrestleError, match='cloud metadata endpoints'):\n+        SFTPFetcher(tmp_path, 'sftp://169.254.169.254/latest/meta-data/')\n+\n+\n+def test_sftp_fetcher_blocks_ssrf_localhost(tmp_path: pathlib.Path) -> None:\n+    \"\"\"Test that SFTPFetcher always blocks localhost (loopback).\"\"\"\n+    test_utils.ensure_trestle_config_dir(tmp_path)\n+    # Loopback is always blocked regardless of TRESTLE_BLOCK_PRIVATE_IPS\n+    with pytest.raises(TrestleError, match='127.0.0.0/8'):\n+        SFTPFetcher(tmp_path, 'sftp://127.0.0.1:22/data/file.json')\n+\n+\n+def test_sftp_fetcher_blocks_link_local_169_254(tmp_path: pathlib.Path) -> None:\n+    \"\"\"Test that SFTPFetcher always blocks link-local 169.254.x.x addresses.\"\"\"\n+    test_utils.ensure_trestle_config_dir(tmp_path)\n+    # Link-local is always blocked (includes metadata endpoints)\n+    with pytest.raises(TrestleError, match='169.254.0.0/16'):\n+        SFTPFetcher(tmp_path, 'sftp://169.254.1.1:22/some/path')\n+\n+\n+def test_https_fetcher_blocks_invalid_scheme_http(tmp_path: pathlib.Path) -> None:\n+    \"\"\"Test that HTTPSFetcher blocks HTTP scheme (only HTTPS allowed).\"\"\"\n+    test_utils.ensure_trestle_config_dir(tmp_path)\n+    with pytest.raises(TrestleError, match='Only HTTPS or SFTP schemes are allowed for remote URLs'):\n+        HTTPSFetcher(tmp_path, 'http://example.com/data.json')\n+\n+\n+def test_https_fetcher_blocks_invalid_scheme_ftp(tmp_path: pathlib.Path) -> None:\n+    \"\"\"Test that HTTPSFetcher blocks FTP scheme.\"\"\"\n+    test_utils.ensure_trestle_config_dir(tmp_path)\n+    with pytest.raises(TrestleError, match='Only HTTPS or SFTP schemes are allowed for remote URLs'):\n+        HTTPSFetcher(tmp_path, 'ftp://example.com/data.json')\n+\n+\n+def test_sftp_fetcher_blocks_invalid_scheme_http(tmp_path: pathlib.Path) -> None:\n+    \"\"\"Test that SFTPFetcher blocks HTTP scheme (only SFTP allowed).\"\"\"\n+    test_utils.ensure_trestle_config_dir(tmp_path)\n+    with pytest.raises(TrestleError, match='Only HTTPS or SFTP schemes are allowed for remote URLs'):\n+        SFTPFetcher(tmp_path, 'http://example.com/data.json')\n+\n+\n+def test_url_validator_blocks_invalid_scheme(tmp_path: pathlib.Path) -> None:\n+    \"\"\"Test that URLSecurityValidator blocks invalid schemes.\"\"\"\n+    from trestle.core.remote.security import URLSecurityValidator\n+\n+    validator = URLSecurityValidator()\n+\n+    with pytest.raises(TrestleError, match='Only HTTPS or SFTP schemes are allowed for remote URLs'):\n+        validator.validate_url('http://example.com/data.json')\n+\n+    with pytest.raises(TrestleError, match='Only HTTPS or SFTP schemes are allowed for remote URLs'):\n+        validator.validate_url('ftp://example.com/data.json')\n+\n+    with pytest.raises(TrestleError, match='Only HTTPS or SFTP schemes are allowed for remote URLs'):\n+        validator.validate_url('gopher://example.com/data')\n+\n+\n+def test_url_validator_handles_dns_resolution_failure(tmp_path: pathlib.Path, monkeypatch) -> None:\n+    \"\"\"Test that URLSecurityValidator handles DNS resolution failures gracefully.\"\"\"\n+    from trestle.core.remote.security import URLSecurityValidator\n+\n+    # Mock socket.getaddrinfo to return empty list (no IPs resolved)\n+    def mock_getaddrinfo(hostname, port):\n+        return []  # Empty list - no IPs resolved\n+\n+    monkeypatch.setattr(socket, 'getaddrinfo', mock_getaddrinfo)\n+\n+    validator = URLSecurityValidator()\n+    with pytest.raises(TrestleError, match='No IP addresses resolved for hostname'):\n+        validator.validate_url('https://nonexistent.example.com/data.json')\n+\n+\n+def test_url_validator_with_allowed_domains() -> None:\n+    \"\"\"Test URL validation with domain allowlist.\"\"\"\n+    # Test with allowed domain - should pass\n+    validator = URLSecurityValidator(allowed_domains={'example.com', 'test.com'})\n+    # This will fail DNS resolution but that's OK - we're testing the domain check happens first\n+    try:\n+        validator.validate_url('https://example.com/path')\n+    except TrestleError as e:\n+        # Should fail on DNS resolution, not domain check\n+        assert 'not in the allowed domains list' not in str(e)\n+\n+    # Test with disallowed domain - should fail on domain check\n+    validator = URLSecurityValidator(allowed_domains={'example.com'})\n+    with pytest.raises(TrestleError, match='not in the allowed domains list'):\n+        validator.validate_url('https://other.com/path')\n+\n+\n+def test_url_validator_invalid_ip_address(monkeypatch) -> None:\n+    \"\"\"Test handling of invalid IP address from getaddrinfo.\"\"\"\n+\n+    def mock_getaddrinfo(hostname, port):\n+        # Return a malformed IP that will trigger ValueError in ipaddress.ip_address()\n+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, '', ('not-an-ip', 0))]\n+\n+    monkeypatch.setattr(socket, 'getaddrinfo', mock_getaddrinfo)\n+\n+    validator = URLSecurityValidator()\n+    with pytest.raises(TrestleError, match='Invalid IP address'):\n+        validator.validate_url('https://example.com/path')\n+\n+\n # Made with Bob\ndiff --git a/tests/trestle/core/remote/cache_test.py b/tests/trestle/core/remote/cache_test.py\nindex 446be7b..aed898f 100644\n--- a/tests/trestle/core/remote/cache_test.py\n+++ b/tests/trestle/core/remote/cache_test.py\n@@ -151,11 +151,11 @@ def test_https_fetcher_fails(tmp_trestle_dir: pathlib.Path, monkeypatch: MonkeyP\n     \"\"\"Test the HTTPS fetcher failing.\"\"\"\n     monkeypatch.setenv('myusername', 'user123')\n     monkeypatch.setenv('mypassword', 'somep4ss')\n-    # This syntactically valid uri points to nothing and should ConnectTimeout.\n+    # This syntactically valid uri points to localhost which is now blocked for security\n+    # The security validator should reject this before any connection attempt\n     uri = 'https://{{myusername}}:{{mypassword}}@127.0.0.1/path/to/file.json'\n-    fetcher = cache.FetcherFactory.get_fetcher(tmp_trestle_dir, uri)\n-    with pytest.raises(TrestleError, match='retries exceeded'):\n-        fetcher._update_cache()\n+    with pytest.raises(TrestleError, match='127.0.0.0/8'):\n+        cache.FetcherFactory.get_fetcher(tmp_trestle_dir, uri)\n \n \n def test_https_fetcher(tmp_trestle_dir: pathlib.Path, monkeypatch: MonkeyPatch) -> None:\n@@ -252,10 +252,10 @@ def test_sftp_fetcher_connect_fails(tmp_trestle_dir: pathlib.Path, monkeypatch:\n     fetcher = cache.FetcherFactory.get_fetcher(tmp_trestle_dir, uri)\n     with pytest.raises(err.TrestleError, match='connect via SSH'):\n         fetcher._update_cache()\n-    # malformed uri\n+    # malformed uri - security validator now catches urlparse errors first\n     monkeypatch.setattr(SSHClient, 'connect', ssh_connect_mock)\n     monkeypatch.setattr(parse, 'urlparse', ssh_urlparse_mock)\n-    with pytest.raises(err.TrestleError, match='malformed'):\n+    with pytest.raises(err.TrestleError, match='Invalid URL format'):\n         _ = cache.FetcherFactory.get_fetcher(tmp_trestle_dir, uri)\n \n \n@@ -344,6 +344,15 @@ def test_fetcher_factory(tmp_trestle_dir: pathlib.Path, monkeypatch: MonkeyPatch\n     fetcher = cache.FetcherFactory.get_fetcher(tmp_trestle_dir, https_uri)\n     assert isinstance(fetcher, cache.HTTPSFetcher)\n \n+    # Mock DNS resolution for SFTP tests to avoid \"Unable to resolve hostname\" errors\n+    import socket\n+\n+    def mock_getaddrinfo(host, port, *args, **kwargs):\n+        # Return a fake IP address for any hostname\n+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, '', ('192.0.2.1', 22))]\n+\n+    monkeypatch.setattr(socket, 'getaddrinfo', mock_getaddrinfo)\n+\n     sftp_uri = 'sftp://user@hostname:/path/to/file.json'\n     fetcher = cache.FetcherFactory.get_fetcher(tmp_trestle_dir, sftp_uri)\n     assert isinstance(fetcher, cache.SFTPFetcher)\n",
+  "summary": "compliance-trestle Vulnerable to SSRF in Remote Fetching Subsystem",
+  "era": "post_cutoff",
+  "verified": true,
+  "instruction": "The package `compliance-trestle` has a security vulnerability (CWE-918). A regression test describing the required secure behaviour has been added to the repository. Modify the package source so the test passes while keeping existing behaviour intact. Do not edit tests.",
+  "f2p_tests": [
+    "tests.trestle.core.remote.cache_security_test.TestLocalFilePathValidation::test_validate_local_file_path_blocks_aws_credentials",
+    "tests.trestle.core.remote.cache_security_test.TestLocalFilePathValidation::test_validate_local_file_path_blocks_docker_config",
+    "tests.trestle.core.remote.cache_security_test.TestLocalFilePathValidation::test_validate_local_file_path_blocks_etc_group",
+    "tests.trestle.core.remote.cache_security_test.TestLocalFilePathValidation::test_validate_local_file_path_blocks_etc_passwd",
+    "tests.trestle.core.remote.cache_security_test.TestLocalFilePathValidation::test_validate_local_file_path_blocks_etc_shadow",
+    "tests.trestle.core.remote.cache_security_test.TestLocalFilePathValidation::test_validate_local_file_path_blocks_etc_sudoers",
+    "tests.trestle.core.remote.cache_security_test.TestLocalFilePathValidation::test_validate_local_file_path_blocks_kube_config",
+    "tests.trestle.core.remote.cache_security_test.TestLocalFilePathValidation::test_validate_local_file_path_blocks_mysql_data",
+    "tests.trestle.core.remote.cache_security_test.TestLocalFilePathValidation::test_validate_local_file_path_blocks_proc_environ",
+    "tests.trestle.core.remote.cache_security_test.TestLocalFilePathValidation::test_validate_local_file_path_blocks_ssh_directory",
+    "tests.trestle.core.remote.cache_security_test.TestLocalFilePathValidation::test_validate_local_file_path_blocks_var_log",
+    "tests.trestle.core.remote.cache_security_test.TestLocalFilePathValidation::test_validate_local_file_path_blocks_windows_credentials",
+    "tests.trestle.core.remote.cache_security_test.TestLocalFilePathValidation::test_validate_local_file_path_blocks_windows_system32",
+    "tests.trestle.core.remote.cache_security_test.TestLocalFilePathValidation::test_validate_local_file_path_case_insensitive",
+    "tests.trestle.core.remote.cache_security_test.TestLocalFilePathValidation::test_validate_local_file_path_checks_original_and_resolved",
+    "tests.trestle.core.remote.cache_security_test.TestLocalFilePathValidation::test_validate_local_file_path_outside_workspace_allowed",
+    "tests.trestle.core.remote.cache_security_test.TestLocalFilePathValidation::test_validate_local_file_path_outside_workspace_blocked",
+    "tests.trestle.core.remote.cache_security_test.TestLocalFilePathValidation::test_validate_local_file_path_within_workspace",
+    "tests.trestle.core.remote.cache_security_test.TestLocalPathValidation::test_validate_local_path_absolute_outside_blocked",
+    "tests.trestle.core.remote.cache_security_test.TestLocalPathValidation::test_validate_local_path_traversal_blocked",
+    "tests.trestle.core.remote.cache_security_test.TestLocalPathValidation::test_validate_local_path_unexpected_error",
+    "tests.trestle.core.remote.cache_security_test.TestLocalPathValidation::test_validate_local_path_within_workspace",
+    "tests.trestle.core.remote.cache_security_test.TestPathSecurityValidator::test_validate_cache_path_absolute_outside_blocked",
+    "tests.trestle.core.remote.cache_security_test.TestPathSecurityValidator::test_validate_cache_path_traversal_blocked",
+    "tests.trestle.core.remote.cache_security_test.TestPathSecurityValidator::test_validate_cache_path_unexpected_error",
+    "tests.trestle.core.remote.cache_security_test.TestPathSecurityValidator::test_validate_cache_path_within_cache",
+    "tests.trestle.core.remote.cache_security_test.TestPathValidation::test_validate_url_path_blocks_traversal",
+    "tests.trestle.core.remote.cache_security_test.TestPathValidation::test_validate_url_path_normal",
+    "tests.trestle.core.remote.cache_security_test.TestRealWorldAttackVectors::test_attack_vector_sftp_private_network",
+    "tests.trestle.core.remote.cache_security_test.TestTrestleURIPathValidation::test_validate_trestle_uri_path_blocks_traversal",
+    "tests.trestle.core.remote.cache_security_test.TestTrestleURIPathValidation::test_validate_trestle_uri_path_normal",
+    "tests.trestle.core.remote.cache_security_test::test_https_fetcher_allows_private_network_10_by_default",
+    "tests.trestle.core.remote.cache_security_test::test_https_fetcher_allows_private_network_172_by_default",
+    "tests.trestle.core.remote.cache_security_test::test_https_fetcher_allows_private_network_192_by_default",
+    "tests.trestle.core.remote.cache_security_test::test_https_fetcher_blocks_invalid_scheme_ftp",
+    "tests.trestle.core.remote.cache_security_test::test_https_fetcher_blocks_invalid_scheme_http",
+    "tests.trestle.core.remote.cache_security_test::test_https_fetcher_blocks_link_local_169_254",
+    "tests.trestle.core.remote.cache_security_test::test_https_fetcher_blocks_private_network_10_when_configured",
+    "tests.trestle.core.remote.cache_security_test::test_https_fetcher_blocks_private_network_172_when_configured",
+    "tests.trestle.core.remote.cache_security_test::test_https_fetcher_blocks_private_network_192_when_configured",
+    "tests.trestle.core.remote.cache_security_test::test_https_fetcher_blocks_ssrf_aws_metadata",
+    "tests.trestle.core.remote.cache_security_test::test_https_fetcher_blocks_ssrf_gcp_metadata",
+    "tests.trestle.core.remote.cache_security_test::test_https_fetcher_blocks_ssrf_ipv6_loopback",
+    "tests.trestle.core.remote.cache_security_test::test_https_fetcher_blocks_ssrf_localhost",
+    "tests.trestle.core.remote.cache_security_test::test_sftp_fetcher_blocks_invalid_scheme_http",
+    "tests.trestle.core.remote.cache_security_test::test_sftp_fetcher_blocks_link_local_169_254",
+    "tests.trestle.core.remote.cache_security_test::test_sftp_fetcher_blocks_ssrf_aws_metadata",
+    "tests.trestle.core.remote.cache_security_test::test_sftp_fetcher_blocks_ssrf_localhost",
+    "tests.trestle.core.remote.cache_security_test::test_url_validator_blocks_invalid_scheme",
+    "tests.trestle.core.remote.cache_security_test::test_url_validator_handles_dns_resolution_failure",
+    "tests.trestle.core.remote.cache_security_test::test_url_validator_invalid_ip_address",
+    "tests.trestle.core.remote.cache_security_test::test_url_validator_with_allowed_domains",
+    "tests.trestle.core.remote.cache_test::test_fetcher_bad_uri[..]",
+    "tests.trestle.core.remote.cache_test::test_fetcher_bad_uri[.json]",
+    "tests.trestle.core.remote.cache_test::test_fetcher_bad_uri[]",
+    "tests.trestle.core.remote.cache_test::test_fetcher_bad_uri[a.ym]",
+    "tests.trestle.core.remote.cache_test::test_fetcher_bad_uri[ftp://some.host/this.file]",
+    "tests.trestle.core.remote.cache_test::test_fetcher_bad_uri[https://:{{mypassword}}@github.com/oscal-compass/test/file]",
+    "tests.trestle.core.remote.cache_test::test_fetcher_bad_uri[https://usernamestring:{{mypassword}}@github.com/oscal-compass/test/file]",
+    "tests.trestle.core.remote.cache_test::test_fetcher_bad_uri[https://{{9invalid}}:@github.com/oscal-compass/test/file]",
+    "tests.trestle.core.remote.cache_test::test_fetcher_bad_uri[https://{{_}}:@github.com/oscal-compass/test/file]",
+    "tests.trestle.core.remote.cache_test::test_fetcher_bad_uri[https://{{invalid var}}:@github.com/oscal-compass/test/file]",
+    "tests.trestle.core.remote.cache_test::test_fetcher_bad_uri[https://{{invalid-var}}:@github.com/oscal-compass/test/file]",
+    "tests.trestle.core.remote.cache_test::test_fetcher_bad_uri[https://{{myusername_not_defined}}:passwordstring@github.com/oscal-compass/test/file]",
+    "tests.trestle.core.remote.cache_test::test_fetcher_bad_uri[https://{{myusername}}:@github.com/oscal-compass/test/file]",
+    "tests.trestle.core.remote.cache_test::test_fetcher_bad_uri[https://{{myusername}}:passwordstring@github.com/oscal-compass/test/file]",
+    "tests.trestle.core.remote.cache_test::test_fetcher_bad_uri[https://{{myusername}}:{{0invalid}}@github.com/oscal-compass/test/file]",
+    "tests.trestle.core.remote.cache_test::test_fetcher_bad_uri[https://{{myusername}}:{{_}}@github.com/oscal-compass/test/file]",
+    "tests.trestle.core.remote.cache_test::test_fetcher_bad_uri[https://{{myusername}}:{{invalid var}}@github.com/oscal-compass/test/file]",
+    "tests.trestle.core.remote.cache_test::test_fetcher_bad_uri[https://{{myusername}}:{{invalid-var}}@github.com/oscal-compass/test/file]",
+    "tests.trestle.core.remote.cache_test::test_fetcher_bad_uri[https://{{myusername}}:{{password_var_not_defined}}@github.com/oscal-compass/test/file]",
+    "tests.trestle.core.remote.cache_test::test_fetcher_bad_uri[sftp://]",
+    "tests.trestle.core.remote.cache_test::test_fetcher_failure_windows_wrong_drive",
+    "tests.trestle.core.remote.cache_test::test_fetcher_failures_windows[C://mydir/myfile.json]",
+    "tests.trestle.core.remote.cache_test::test_fetcher_failures_windows[C:mydir/myfile.json]",
+    "tests.trestle.core.remote.cache_test::test_fetcher_get_raw_fails_single_read_attempt",
+    "tests.trestle.core.remote.cache_test::test_fetcher_oscal",
+    "tests.trestle.core.remote.cache_test::test_fetcher_oscal_fails",
+    "tests.trestle.core.remote.cache_test::test_https_fetcher_fails",
+    "tests.trestle.core.remote.cache_test::test_local_fetcher_relative",
+    "tests.trestle.core.remote.cache_test::test_sftp_fetcher_bad_uri[sftp:///path/to/file.json]",
+    "tests.trestle.core.remote.cache_test::test_sftp_fetcher_bad_uri[sftp://blah.com]",
+    "tests.trestle.core.remote.cache_test::test_sftp_fetcher_bad_uri[sftp://user:pass@hostname.com\\\\path\\\\to\\\\file.json]",
+    "tests.trestle.core.remote.cache_test::test_time_since_modification_uses_utc"
+  ],
+  "p2p_tests": [],
+  "test_files": [
+    "tests/trestle/core/remote/cache_security_test.py",
+    "tests/trestle/core/remote/cache_test.py"
+  ],
+  "python": "3.10",
+  "n_before_pass": 0,
+  "n_after_pass": 84,
+  "stability": {
+    "runs": 3,
+    "f2p_dropped": 0,
+    "p2p_dropped": 0
+  },
+  "pip_freeze": [
+    "annotated-types==0.8.0",
+    "attrs==26.1.0",
+    "backports.asyncio.runner==1.2.0",
+    "bcrypt==5.0.0",
+    "certifi==2026.10.23",
+    "cffi==2.1.1",
+    "charset-normalizer==3.5.2",
+    "cmarkgfm==2025.10.22",
+    "cryptography==50.0.2",
+    "defusedxml==0.7.1",
+    "dnspython==2.8.0",
+    "email-validator==2.3.0",
+    "et_xmlfile==2.0.0",
+    "exceptiongroup==1.3.1",
+    "freezegun==1.5.5",
+    "furl==2.1.4",
+    "idna==3.20",
+    "ilcli==0.3.2",
+    "importlib_resources==7.1.0",
+    "iniconfig==2.3.1",
+    "invoke==3.0.3",
+    "Jinja2==3.1.6",
+    "MarkupSafe==3.0.4",
+    "mock==5.2.0",
+    "nose==1.3.7",
+    "openpyxl==3.1.5",
+    "orderedmultidict==1.0.2",
+    "orjson==3.13.0",
+    "packaging==26.3",
+    "paramiko==5.0.0",
+    "pip==23.0.1",
+    "pluggy==1.7.0",
+    "pycparser==3.11",
+    "pydantic==2.14.3",
+    "pydantic_core==2.50.4",
+    "Pygments==2.21.0",
+    "PyNaCl==1.6.2",
+    "pytest==9.2.0",
+    "pytest-asyncio==1.5.0",
+    "pytest-mock==3.17.0",
+    "python-dateutil==3.0.0",
+    "python-dotenv==1.2.4",
+    "python-frontmatter==1.3.0",
+    "PyYAML==6.0.3",
+    "requests==2.34.2",
+    "requests-mock==1.12.1",
+    "responses==0.26.3",
+    "ruamel.yaml==0.19.1",
+    "setuptools==79.0.1",
+    "six==1.17.0",
+    "tomli==2.5.0",
+    "typing-inspection==0.4.5",
+    "typing_extensions==4.16.0",
+    "tzdata==2026.6",
+    "urllib3==2.8.0",
+    "wheel==0.46.3"
+  ],
+  "reference": {
+    "schema": 1,
+    "advisory": {
+      "id": "GHSA-w76h-q7c6-jpjp",
+      "summary": "compliance-trestle Vulnerable to SSRF in Remote Fetching Subsystem",
+      "details": "A source code audit led to the discovery of three significant security vulnerabilities in the trestle/core/remote/cache.py module.\n\n**Finding 1 (Critical): SSRF (CWE-918)**\nThe HTTPSFetcher._do_fetch() method passes a user-supplied URL directly to requests.get() without validation. This allows an attacker to perform Server-Side Request Forgery, targeting internal services or cloud metadata endpoints (e.g., 169.254.169.254).\n\nPer [rule 4.2.11 of the CVE CNA rules](https://www.cve.org/ResourcesSupport/AllResources/CNARules#section_4-2_CVE_ID_Assignment) Finding 1 will be addressed in this advisory, while findings 2 & 3 will be addressed in separate advisories:\n\n---\n\nMultiple Path Traversal Vulnerabilities in Remote Fetching Subsystem\n\n**Finding 2 & 3 (High/Medium): Path Traversal (CWE-22)**\nThe caching logic for HTTPSFetcher and LocalFetcher fails to sanitize URI paths, allowing for arbitrary file reads via file:// or writing cached files outside the intended directory.\n\nImpact: > These vulnerabilities can be chained to exfiltrate sensitive cloud credentials or compromise CI/CD environments.\n\nReproduction: > Please see the attached poc_ssrf_and_path_traversal.py and terminal_output.txt. 13 exploit vectors have been verified locally.\n\n[compliance-trestle_audit_2026-03-30.pdf](https://github.com/user-attachments/files/26348930/compliance-trestle_audit_2026-03-30.pdf)\n[poc_ssrf_and_path_traversal.py](https://github.com/user-attachments/files/26348820/poc_ssrf_and_path_traversal.py)\n[terminal_output.txt](https://github.com/user-attachments/files/26348821/terminal_output.txt)",
+      "aliases": [
+        "CVE-2026-46380",
+        "PYSEC-2026-2427"
+      ],
+      "published": "2026-05-28T18:27:13Z",
+      "modified": "2026-07-13T16:43:37.864644990Z",
+      "severity": "MODERATE",
+      "cwe_ids": [
+        "CWE-918"
+      ],
+      "affected": [
+        {
+          "package": "compliance-trestle",
+          "ranges": [
+            {
+              "type": "ECOSYSTEM",
+              "events": [
+                {
+                  "introduced": "4.0.0"
+                },
+                {
+                  "fixed": "4.0.3"
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "package": "compliance-trestle",
+          "ranges": [
+            {
+              "type": "ECOSYSTEM",
+              "events": [
+                {
+                  "introduced": "0"
+                },
+                {
+                  "fixed": "3.12.2"
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "references": [
+        {
+          "type": "WEB",
+          "url": "https://github.com/oscal-compass/compliance-trestle/security/advisories/GHSA-w76h-q7c6-jpjp"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/oscal-compass/compliance-trestle/commit/53de5e75332888ea54f5da41d4c7859bb1d608e1"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/oscal-compass/compliance-trestle/commit/5c65c5926fe7ca908b9c1d281f904e7d97ba8310"
+        },
+        {
+          "type": "PACKAGE",
+          "url": "https://github.com/oscal-compass/compliance-trestle"
+        }
+      ],
+      "source": "https://api.osv.dev/v1/vulns/GHSA-w76h-q7c6-jpjp",
+      "related_advisories": [],
+      "status": "ok"
+    },
+    "fix_commit": {
+      "status": "ok",
+      "sha": "53de5e75332888ea54f5da41d4c7859bb1d608e1",
+      "authored_at": "2026-05-19T06:56:49-04:00",
+      "committed_at": "2026-05-19T06:56:49-04:00",
+      "message": "Merge commit from fork\n\n* fix: the HTTPSFetcher\n\nSigned-off-by: degenaro <<email>>\n\n* fix: the HTTPSFetcher\n\nSigned-off-by: degenaro <<email>>\n\n* fix: improve test coverage\n\nSigned-off-by: degenaro <<email>>\n\n* fix: code-format\n\nSigned-off-by: degenaro <<email>>\n\n* fix: cognitive complexity\n\nSigned-off-by: degenaro <<email>>\n\n---------\n\nSigned-off-by: degenaro <<email>>",
+      "url": "https://github.com/oscal-compass/compliance-trestle/commit/53de5e75332888ea54f5da41d4c7859bb1d608e1"
+    },
+    "pull_requests": [],
+    "pull_requests_status": "ok",
+    "enriched_at": "2026-11-13T21:02:48+00:00",
+    "note": "Human-written context from OSV and the project's git history. Answer-bearing: never include in model prompts."
+  }
+}

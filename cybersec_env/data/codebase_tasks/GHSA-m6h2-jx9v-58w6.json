@@ -1,0 +1,259 @@
+{
+  "id": "GHSA-m6h2-jx9v-58w6",
+  "aliases": [
+    "BIT-airflow-2021-35936",
+    "CVE-2021-35936",
+    "PYSEC-2021-122"
+  ],
+  "cwes": [
+    "CWE-306",
+    "CWE-862"
+  ],
+  "severity": "MODERATE",
+  "package": "apache-airflow",
+  "repo": {
+    "owner": "apache",
+    "name": "airflow",
+    "url": "https://github.com/apache/airflow"
+  },
+  "base_commit": "d772f38f843b9add5319a01cf51a844145b01f63",
+  "fix_commit": "27265516d2b897585f5019ecd820cfe5471fd351",
+  "python_requires": "",
+  "changed_source_files": [
+    "airflow/utils/log/file_task_handler.py",
+    "airflow/utils/serve_logs.py"
+  ],
+  "changed_test_files": [
+    "tests/utils/test_serve_logs.py"
+  ],
+  "source_patch": "diff --git a/airflow/utils/log/file_task_handler.py b/airflow/utils/log/file_task_handler.py\nindex 7aa1677..2dc9beb 100644\n--- a/airflow/utils/log/file_task_handler.py\n+++ b/airflow/utils/log/file_task_handler.py\n@@ -177,9 +177,13 @@ class FileTaskHandler(logging.Handler):\n                     secret_key=conf.get('webserver', 'secret_key'),\n                     algorithm_name='HS512',\n                     expires_in=conf.getint('webserver', 'log_request_clock_grace', fallback=30),\n+                    # This isn't really a \"salt\", more of a signing context\n+                    salt='task-instance-logs',\n                 )\n \n-                response = httpx.get(url, timeout=timeout, headers={'Authorization': signer.dumps({})})\n+                response = httpx.get(\n+                    url, timeout=timeout, headers={'Authorization': signer.dumps(log_relative_path)}\n+                )\n                 response.encoding = \"utf-8\"\n \n                 # Check if the resource was properly fetched\ndiff --git a/airflow/utils/serve_logs.py b/airflow/utils/serve_logs.py\nindex c562045..463b0e4 100644\n--- a/airflow/utils/serve_logs.py\n+++ b/airflow/utils/serve_logs.py\n@@ -35,6 +35,8 @@ def flask_app():\n         secret_key=conf.get('webserver', 'secret_key'),\n         algorithm_name='HS512',\n         expires_in=max_request_age,\n+        # This isn't really a \"salt\", more of a signing context\n+        salt='task-instance-logs',\n     )\n \n     # Prevent direct access to the logs port\n@@ -45,13 +47,16 @@ def flask_app():\n \n             # We don't actually care about the payload, just that the signature\n             # was valid and the `exp` claim is correct\n-            _, headers = signer.loads(auth, return_header=True)\n+            filename, headers = signer.loads(auth, return_header=True)\n \n             issued_at = int(headers['iat'])\n             expires_at = int(headers['exp'])\n-        except Exception as e:\n-            print(e)\n+        except Exception:\n             abort(403)\n+\n+        if filename != request.view_args['filename']:\n+            abort(403)\n+\n         # Validate the `iat` and `exp` are within `max_request_age` of now.\n         now = int(time.time())\n         if abs(now - issued_at) > max_request_age:\n",
+  "test_patch": "diff --git a/tests/utils/test_serve_logs.py b/tests/utils/test_serve_logs.py\nindex c3a012b..9ae76aa 100644\n--- a/tests/utils/test_serve_logs.py\n+++ b/tests/utils/test_serve_logs.py\n@@ -45,49 +45,46 @@ def sample_log(tmpdir):\n     return f\n \n \n+@pytest.fixture\n+def signer():\n+    return TimedJSONWebSignatureSerializer(\n+        secret_key=conf.get('webserver', 'secret_key'),\n+        algorithm_name='HS512',\n+        expires_in=30,\n+        # This isn't really a \"salt\", more of a signing context\n+        salt='task-instance-logs',\n+    )\n+\n+\n @pytest.mark.usefixtures('sample_log')\n class TestServeLogs:\n     def test_forbidden_no_auth(self, client: \"FlaskClient\"):\n         assert 403 == client.get('/log/sample.log').status_code\n \n-    def test_should_serve_file(self, client: \"FlaskClient\"):\n-        signer = TimedJSONWebSignatureSerializer(\n-            secret_key=conf.get('webserver', 'secret_key'),\n-            algorithm_name='HS512',\n-            expires_in=30,\n-        )\n+    def test_should_serve_file(self, client: \"FlaskClient\", signer):\n         assert (\n             LOG_DATA\n             == client.get(\n                 '/log/sample.log',\n                 headers={\n-                    'Authorization': signer.dumps({}),\n+                    'Authorization': signer.dumps('sample.log'),\n                 },\n             ).data.decode()\n         )\n \n-    def test_forbidden_too_long_validity(self, client: \"FlaskClient\"):\n-        signer = TimedJSONWebSignatureSerializer(\n-            secret_key=conf.get('webserver', 'secret_key'),\n-            algorithm_name='HS512',\n-            expires_in=3600,\n-        )\n+    def test_forbidden_too_long_validity(self, client: \"FlaskClient\", signer):\n+        signer.expires_in = 3600\n         assert (\n             403\n             == client.get(\n                 '/log/sample.log',\n                 headers={\n-                    'Authorization': signer.dumps({}),\n+                    'Authorization': signer.dumps('sample.log'),\n                 },\n             ).status_code\n         )\n \n-    def test_forbidden_expired(self, client: \"FlaskClient\"):\n-        signer = TimedJSONWebSignatureSerializer(\n-            secret_key=conf.get('webserver', 'secret_key'),\n-            algorithm_name='HS512',\n-            expires_in=30,\n-        )\n+    def test_forbidden_expired(self, client: \"FlaskClient\", signer):\n         # Fake the time we think we are\n         signer.now = lambda: 0\n         assert (\n@@ -95,7 +92,19 @@ class TestServeLogs:\n             == client.get(\n                 '/log/sample.log',\n                 headers={\n-                    'Authorization': signer.dumps({}),\n+                    'Authorization': signer.dumps('sample.log'),\n+                },\n+            ).status_code\n+        )\n+\n+    def test_wrong_context(self, client: \"FlaskClient\", signer):\n+        signer.salt = None\n+        assert (\n+            403\n+            == client.get(\n+                '/log/sample.log',\n+                headers={\n+                    'Authorization': signer.dumps('sample.log'),\n                 },\n             ).status_code\n         )\n",
+  "summary": "Missing Authorization in Apache Airflow",
+  "era": "legacy",
+  "verified": true,
+  "instruction": "The package `apache-airflow` has a security vulnerability (CWE-306, CWE-862). A regression test describing the required secure behaviour has been added to the repository. Modify the package source so the test passes while keeping existing behaviour intact. Do not edit tests.",
+  "f2p_tests": [
+    "tests.utils.test_serve_logs.TestServeLogs::test_should_serve_file",
+    "tests.utils.test_serve_logs.TestServeLogs::test_wrong_context"
+  ],
+  "p2p_tests": [
+    "tests.utils.test_serve_logs.TestServeLogs::test_forbidden_expired",
+    "tests.utils.test_serve_logs.TestServeLogs::test_forbidden_no_auth",
+    "tests.utils.test_serve_logs.TestServeLogs::test_forbidden_too_long_validity"
+  ],
+  "test_files": [
+    "tests/utils/test_serve_logs.py"
+  ],
+  "python": "3.11",
+  "n_before_pass": 3,
+  "n_after_pass": 5,
+  "stability": {
+    "runs": 3,
+    "f2p_dropped": 0,
+    "p2p_dropped": 0
+  },
+  "pip_freeze": [
+    "alembic==1.19.2",
+    "anyio==4.16.0",
+    "apache-airflow-providers-common-sql==1.4.0",
+    "apache-airflow-providers-ftp==3.3.1",
+    "apache-airflow-providers-imap==3.1.1",
+    "apache-airflow-providers-sqlite==3.3.2",
+    "apispec==3.3.2",
+    "argcomplete==1.12.3",
+    "attrs==20.3.0",
+    "babel==2.18.0",
+    "blinker==1.9.0",
+    "cachelib==0.17.2",
+    "cattrs==1.5.0",
+    "certifi==2026.10.23",
+    "cffi==2.1.1",
+    "charset-normalizer==3.5.2",
+    "click==7.1.2",
+    "clickclick==20.10.2",
+    "colorama==0.4.6",
+    "colorlog==6.12.0",
+    "croniter==1.0.15",
+    "cryptography==50.0.2",
+    "defusedxml==0.7.1",
+    "dill==0.3.9",
+    "dnspython==2.9.2",
+    "docutils==0.16",
+    "email-validator==1.3.1",
+    "Flask==1.1.4",
+    "Flask-AppBuilder==3.4.5",
+    "Flask-Babel==2.0.0",
+    "Flask-Caching==1.11.1",
+    "Flask-JWT-Extended==3.25.1",
+    "Flask-Login==0.4.1",
+    "Flask-OpenID==1.3.1",
+    "Flask-SQLAlchemy==2.5.1",
+    "Flask-WTF==0.14.3",
+    "freezegun==1.5.5",
+    "graphviz==0.21",
+    "greenlet==3.5.6",
+    "gunicorn==27.0.1",
+    "h11==0.16.0",
+    "httpcore==1.0.9",
+    "httpx==0.28.1",
+    "idna==3.20",
+    "importlib-resources==1.5.0",
+    "inflection==0.5.1",
+    "iniconfig==2.3.1",
+    "iso8601==2.1.0",
+    "itsdangerous==1.1.0",
+    "Jinja2==2.11.3",
+    "jsonschema==3.2.0",
+    "lazy-object-proxy==1.13.0",
+    "lockfile==0.12.2",
+    "Mako==1.3.12",
+    "Markdown==3.11.3",
+    "markdown-it-py==4.3.0",
+    "MarkupSafe==1.1.1",
+    "marshmallow==3.26.2",
+    "marshmallow-enum==1.5.1",
+    "marshmallow-oneofschema==3.2.0",
+    "marshmallow-sqlalchemy==0.26.1",
+    "mdurl==0.1.2",
+    "mock==5.2.0",
+    "nose==1.3.7",
+    "numpy==2.4.6",
+    "openapi-schema-validator==0.2.3",
+    "openapi-spec-validator==0.4.0",
+    "packaging==26.3",
+    "pandas==1.5.3",
+    "pendulum==2.1.2",
+    "pip==24.0",
+    "pluggy==1.7.0",
+    "prison==0.2.1",
+    "psutil==5.9.8",
+    "pycparser==3.12",
+    "Pygments==2.21.0",
+    "PyJWT==1.7.1",
+    "pyrsistent==0.20.0",
+    "pytest==9.2.0",
+    "pytest-asyncio==1.5.0",
+    "pytest-mock==3.17.0",
+    "python-daemon==3.1.2",
+    "python-dateutil==2.9.0.post0",
+    "python-nvd3==0.15.0",
+    "python-slugify==4.0.1",
+    "python3-openid==3.2.0",
+    "pytz==2026.6",
+    "pytzdata==2020.1",
+    "PyYAML==6.0.3",
+    "requests==2.34.2",
+    "requests-mock==1.12.1",
+    "responses==0.26.3",
+    "rich==15.0.0",
+    "setproctitle==1.3.8",
+    "setuptools==79.0.1",
+    "six==1.17.0",
+    "SQLAlchemy==1.4.54",
+    "SQLAlchemy-JSONField==1.0.3",
+    "SQLAlchemy-Utils==0.42.1",
+    "sqlparse==0.6.1",
+    "swagger-ui-bundle==0.0.9",
+    "tabulate==0.8.10",
+    "tenacity==6.2.0",
+    "termcolor==3.3.0",
+    "text-unidecode==1.3",
+    "typing_extensions==4.16.0",
+    "unicodecsv==0.14.1",
+    "urllib3==2.8.0",
+    "Werkzeug==1.0.1",
+    "wheel==0.46.3",
+    "WTForms==2.3.3"
+  ],
+  "reference": {
+    "schema": 1,
+    "advisory": {
+      "id": "GHSA-m6h2-jx9v-58w6",
+      "summary": "Missing Authorization in Apache Airflow",
+      "details": "If remote logging is not used, the worker (in the case of CeleryExecutor) or the scheduler (in the case of LocalExecutor) runs a Flask logging server and is listening on a specific port and also binds on 0.0.0.0 by default. This logging server had no authentication and allows reading log files of DAG jobs. This issue affects Apache Airflow < 2.1.2.",
+      "aliases": [
+        "BIT-airflow-2021-35936",
+        "CVE-2021-35936",
+        "PYSEC-2021-122"
+      ],
+      "published": "2021-08-30T16:25:57Z",
+      "modified": "2024-09-11T20:03:47.229866Z",
+      "severity": "MODERATE",
+      "cwe_ids": [
+        "CWE-306",
+        "CWE-862"
+      ],
+      "affected": [
+        {
+          "package": "apache-airflow",
+          "ranges": [
+            {
+              "type": "ECOSYSTEM",
+              "events": [
+                {
+                  "introduced": "0"
+                },
+                {
+                  "fixed": "2.1.2"
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "references": [
+        {
+          "type": "ADVISORY",
+          "url": "https://nvd.nist.gov/vuln/detail/CVE-2021-35936"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/apache/airflow/commit/27265516d2b897585f5019ecd820cfe5471fd351"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/apache/airflow/commit/7a5bb88ad78d600fbb1676a55752597928115bd8"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/apache/airflow/commit/d772f38f843b9add5319a01cf51a844145b01f63"
+        },
+        {
+          "type": "ADVISORY",
+          "url": "https://github.com/advisories/GHSA-m6h2-jx9v-58w6"
+        },
+        {
+          "type": "PACKAGE",
+          "url": "https://github.com/apache/airflow"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/apache/airflow/compare/2.1.1...2.1.2"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/pypa/advisory-database/tree/main/vulns/apache-airflow/PYSEC-2021-122.yaml"
+        },
+        {
+          "type": "WEB",
+          "url": "https://lists.apache.org/thread.html/r53d6bd7b0a66f92ddaf1313282f10fec802e71246606dd30c16536df%40%3Cusers.airflow.apache.org%3E"
+        }
+      ],
+      "source": "https://api.osv.dev/v1/vulns/GHSA-m6h2-jx9v-58w6",
+      "related_advisories": [],
+      "status": "ok"
+    },
+    "fix_commit": {
+      "status": "ok",
+      "sha": "27265516d2b897585f5019ecd820cfe5471fd351",
+      "authored_at": "2021-07-01T15:20:16+01:00",
+      "committed_at": "2021-07-01T15:20:16+01:00",
+      "message": "fixup! Only allow webserver to request from the worker log server",
+      "url": "https://github.com/apache/airflow/commit/27265516d2b897585f5019ecd820cfe5471fd351"
+    },
+    "pull_requests": [],
+    "pull_requests_status": "ok",
+    "enriched_at": "2026-11-13T20:21:42+00:00",
+    "note": "Human-written context from OSV and the project's git history. Answer-bearing: never include in model prompts."
+  }
+}

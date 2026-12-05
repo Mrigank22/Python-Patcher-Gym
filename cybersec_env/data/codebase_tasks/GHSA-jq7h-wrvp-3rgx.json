@@ -1,0 +1,210 @@
+{
+  "id": "GHSA-jq7h-wrvp-3rgx",
+  "aliases": [],
+  "cwes": [
+    "CWE-613"
+  ],
+  "severity": "HIGH",
+  "package": "pyload-ng",
+  "repo": {
+    "owner": "pyload",
+    "name": "pyload",
+    "url": "https://github.com/pyload/pyload"
+  },
+  "base_commit": "8abfe4f434c28a49c7954ff7aa1124d001cdbf6b",
+  "fix_commit": "3e726ba271a6b1015e3a0ea6dc7e46a8f71a62ad",
+  "python_requires": "",
+  "changed_source_files": [
+    "src/pyload/core/api/__init__.py",
+    "src/pyload/core/database/user_database.py",
+    "src/pyload/webui/app/__init__.py",
+    "src/pyload/webui/app/blueprints/json_blueprint.py",
+    "src/pyload/webui/app/helpers.py"
+  ],
+  "changed_test_files": [
+    "tests/integration/test_session_invalidation.py",
+    "tests/unit/test_api_session_cleanup.py"
+  ],
+  "source_patch": "diff --git a/src/pyload/core/api/__init__.py b/src/pyload/core/api/__init__.py\nindex 707a88b..8b8f62a 100644\n--- a/src/pyload/core/api/__init__.py\n+++ b/src/pyload/core/api/__init__.py\n@@ -152,6 +152,14 @@ class Api:\n         # API key cache\n         self._apikey_cache = {}  # Format: {apikey: (timestamp, data)}\n         self._apikey_cache_lock = RLock()\n+        self._session_invalidator = None\n+\n+    def set_session_invalidator(self, invalidator: Optional[Callable[[str], int]]) -> None:\n+        self._session_invalidator = invalidator\n+\n+    def _invalidate_user_sessions(self, user: str) -> None:\n+        if self._session_invalidator is not None:\n+            self._session_invalidator(user)\n \n     def _required_http_method_for_api(self, func_name: str) -> Optional[str]:\n         \"\"\"\n@@ -1640,7 +1648,10 @@ class Api:\n                 for apikey in keys_to_delete:\n                     del self._apikey_cache[apikey]\n \n-        return self.pyload.db.remove_user(user)\n+        removed = self.pyload.db.remove_user(user)\n+        if removed:\n+            self._invalidate_user_sessions(user)\n+        return removed\n \n     @legacy(\"changePassword\")\n     @post\n@@ -1648,13 +1659,17 @@ class Api:\n         \"\"\"\n         changes password for specific user.\n         \"\"\"\n-        return self.pyload.db.change_password(user, oldpw, newpw)\n+        changed = self.pyload.db.change_password(user, oldpw, newpw)\n+        if changed:\n+            self._invalidate_user_sessions(user)\n+        return changed\n \n     @legacy(\"setUserPermission\")\n     @post\n     def set_user_permission(self, user: str, permission: int, role: int) -> None:\n-        self.pyload.db.set_permission(user, permission)\n-        self.pyload.db.set_role(user, role)\n+        changed = self.pyload.db.set_user_permission(user, permission, role)\n+        if changed:\n+            self._invalidate_user_sessions(user)\n \n     def generate_apikey(self, user: str, password: str, name: str = \"API Key\", expires: Optional[int] = None) -> dict[str, Any]:\n         \"\"\"\ndiff --git a/src/pyload/core/database/user_database.py b/src/pyload/core/database/user_database.py\nindex de6caf9..9f088d9 100644\n--- a/src/pyload/core/database/user_database.py\n+++ b/src/pyload/core/database/user_database.py\n@@ -203,6 +203,30 @@ class UserDatabaseMethods:\n         \"\"\"\n         self.c.execute(\"UPDATE users SET role=? WHERE name=?\", (role, username))\n \n+    @style.queue\n+    def set_user_permission(self, username, perms, role):\n+        \"\"\"\n+        Update a user's permission flags and role atomically.\n+\n+        Returns whether an existing user's authorization values changed.\n+        \"\"\"\n+        self.c.execute(\n+            \"SELECT permission, role FROM users WHERE name=?\",\n+            (username,),\n+        )\n+        current = self.c.fetchone()\n+        if not current:\n+            return False\n+\n+        if current == (perms, role):\n+            return False\n+\n+        self.c.execute(\n+            \"UPDATE users SET permission=?, role=? WHERE name=?\",\n+            (perms, role, username),\n+        )\n+        return True\n+\n     @style.queue\n     def user_exists(self, username):\n         \"\"\"\ndiff --git a/src/pyload/webui/app/__init__.py b/src/pyload/webui/app/__init__.py\nindex 2f8a513..16daf75 100644\n--- a/src/pyload/webui/app/__init__.py\n+++ b/src/pyload/webui/app/__init__.py\n@@ -19,6 +19,7 @@ from .extensions import EXTENSIONS, THEMES\n from .filters import TEMPLATE_FILTERS\n from .globals import TEMPLATE_GLOBALS\n from .handlers import ERROR_HANDLERS\n+from .helpers import clear_all_user_sessions\n from .processors import CONTEXT_PROCESSORS\n \n \n@@ -111,6 +112,8 @@ class App:\n     def _configure_session(cls, app, path_prefix):\n         api = app.config[\"PYLOAD_API\"]\n \n+        api.set_session_invalidator(lambda user: clear_all_user_sessions(user))\n+\n         use_ssl = api.get_config_value(\"webui\", \"use_ssl\")\n         webui_port = api.get_config_value(\"webui\", \"port\")\n         cookie_prefix = f\"{'' if use_ssl is False else '__Host-' if path_prefix == r'/' else '__Secure-'}\"\ndiff --git a/src/pyload/webui/app/blueprints/json_blueprint.py b/src/pyload/webui/app/blueprints/json_blueprint.py\nindex cf02f78..0891b57 100644\n--- a/src/pyload/webui/app/blueprints/json_blueprint.py\n+++ b/src/pyload/webui/app/blueprints/json_blueprint.py\n@@ -9,7 +9,7 @@ from werkzeug.utils import secure_filename\n from pyload.core.api import Role\n from pyload.core.utils import format, fs\n \n-from ..helpers import clear_all_user_sessions, get_permission, login_required, permlist, render_template, set_permission\n+from ..helpers import get_permission, login_required, permlist, render_template, set_permission\n \n bp = flask.Blueprint(\"json\", __name__)\n \n@@ -360,7 +360,6 @@ def change_password(user_login, user_curpw, user_newpw):\n     if not done:\n         return jsonify(False), 403  #: Wrong password\n \n-    clear_all_user_sessions(user_login)\n     return jsonify(True)\n \n @bp.route(\"/json/add_user\", methods=[\"POST\"], endpoint=\"add_user\")\n@@ -410,21 +409,18 @@ def update_users(update_data):\n         users[name][\"role\"] = userdata.role\n \n     s = flask.session\n+    current_user = s[\"name\"]\n     for name in list(users):\n-        was_changed = False\n         data = users[name]\n         if update_data.get(f\"{name}|delete\"):\n-            if name != s[\"name\"]:\n+            if name != current_user:\n                 api.remove_user(name)\n                 del users[name]\n-                clear_all_user_sessions(name)\n             continue\n         if update_data.get(f\"{name}|admin\"):\n-            was_changed = was_changed or data[\"role\"] != 0\n             data[\"role\"] = 0\n             data[\"perms\"][\"admin\"] = True\n-        elif name != s[\"name\"]:  #: deny removing 'self' admin role\n-            was_changed = was_changed or data[\"role\"] != 1\n+        elif name != current_user:  #: deny removing 'self' admin role\n             data[\"role\"] = 1\n             data[\"perms\"][\"admin\"] = False\n \n@@ -436,12 +432,10 @@ def update_users(update_data):\n             data[\"perms\"][perm] = True\n \n         new_permission = set_permission(data[\"perms\"])\n-        was_changed = was_changed or data[\"permission\"] != new_permission\n+        new_permission = set_permission(data[\"perms\"])\n         data[\"permission\"] = new_permission\n \n         api.set_user_permission(name, data[\"permission\"], data[\"role\"])\n-        if was_changed:\n-            clear_all_user_sessions(name)\n \n     return jsonify(True)\n \ndiff --git a/src/pyload/webui/app/helpers.py b/src/pyload/webui/app/helpers.py\nindex 8bf9331..427453c 100644\n--- a/src/pyload/webui/app/helpers.py\n+++ b/src/pyload/webui/app/helpers.py\n@@ -113,31 +113,34 @@ def clear_session(session=flask.session, permanent=True):\n \n \n def clear_all_user_sessions(username):\n-    session_dir = flask.current_app.config['SESSION_FILE_DIR']\n+    if flask.has_request_context() and flask.session.get(\"name\") == username:\n+        clear_session()\n+\n+    session_dir = flask.current_app.config[\"SESSION_FILE_DIR\"]\n+    serializer = flask.current_app.session_interface.serializer\n     sessions_cleared = 0\n \n     def _read_session_file(filepath):\n-        session_data = {}\n-\n-        if os.path.exists(filepath):\n-            with open(filepath, 'rb') as f:\n-                timeout_bytes = f.read(4)  # Read the 4-byte timeout header\n-                if len(timeout_bytes) == 4:\n-                    # timeout = struct.unpack(\"I\", timeout_bytes)[0]   # little-endian unsigned int\n-                    session_data = flask.current_app.session_interface.serializer.decode(f.read())\n-\n-        return session_data\n-\n-    if os.path.exists(session_dir):\n-        for filename in os.listdir(session_dir):\n-            filepath = os.path.join(session_dir, filename)\n-            try:\n-                session_info = _read_session_file(filepath)\n-                if isinstance(session_info, dict) and session_info.get(\"name\") == username:\n-                    os.remove(filepath)\n-                    sessions_cleared += 1\n-            except Exception:\n+        with open(filepath, \"rb\") as f:\n+            timeout_bytes = f.read(4)\n+            if len(timeout_bytes) != 4:\n+                raise ValueError(f\"Invalid session file header: {filepath}\")\n+            return serializer.decode(f.read())\n+\n+    try:\n+        entries = os.scandir(session_dir)\n+    except FileNotFoundError:\n+        return sessions_cleared\n+\n+    with entries:\n+        for entry in entries:\n+            if not entry.is_file(follow_symlinks=False):\n                 continue\n+            filepath = entry.path\n+            session_info = _read_session_file(filepath)\n+            if isinstance(session_info, dict) and session_info.get(\"name\") == username:\n+                os.remove(filepath)\n+                sessions_cleared += 1\n \n     return sessions_cleared\n \n",
+  "test_patch": "diff --git a/tests/integration/test_session_invalidation.py b/tests/integration/test_session_invalidation.py\nnew file mode 100644\nindex 0000000..8d97b5d\n--- /dev/null\n+++ b/tests/integration/test_session_invalidation.py\n@@ -0,0 +1,114 @@\n+\"\"\"Regression tests for invalidating Flask sessions after REST account changes.\"\"\"\n+\n+import time\n+\n+API_KEY_HEADER = \"X-API-KEY\"\n+\n+\n+def _create_logged_in_user(app, client, api_key, username, password):\n+    response = client.post(\n+        \"/api/add_user\",\n+        query_string={\"user\": username, \"newpw\": password},\n+        headers={API_KEY_HEADER: api_key},\n+    )\n+    assert response.status_code == 200\n+\n+    user_client = app.test_client()\n+    response = user_client.post(\n+        \"/login\",\n+        data={\"username\": username, \"password\": password},\n+        follow_redirects=True,\n+    )\n+    assert response.status_code == 200\n+    return user_client\n+\n+\n+def _remove_user(client, api_key, username):\n+    response = client.post(\n+        \"/api/remove_user\",\n+        query_string={\"user\": username},\n+        headers={API_KEY_HEADER: api_key},\n+    )\n+    assert response.status_code == 200\n+\n+\n+def test_set_user_permission_invalidates_logged_in_user(\n+    app, api_key, resilient_client\n+):\n+    app.config.update({\"WTF_CSRF_ENABLED\": False})\n+    username = f\"session_role_test_{int(time.time() * 1000)}\"\n+    password = \"initial_password\"\n+    user_client = _create_logged_in_user(\n+        app, resilient_client, api_key, username, password\n+    )\n+\n+    try:\n+        response = user_client.get(\"/api/get_userdir\")\n+        assert response.status_code == 200\n+\n+        response = resilient_client.post(\n+            \"/api/set_user_permission\",\n+            query_string={\"user\": username, \"permission\": 0, \"role\": 1},\n+            headers={API_KEY_HEADER: api_key},\n+        )\n+        assert response.status_code == 200\n+\n+        response = user_client.get(\"/api/get_userdir\")\n+        assert response.status_code == 401\n+    finally:\n+        _remove_user(resilient_client, api_key, username)\n+\n+\n+def test_set_user_permission_invalidates_the_current_session(\n+    app, api_key, resilient_client\n+):\n+    app.config.update({\"WTF_CSRF_ENABLED\": False})\n+    username = f\"session_self_role_test_{int(time.time() * 1000)}\"\n+    user_client = _create_logged_in_user(\n+        app, resilient_client, api_key, username, \"initial_password\"\n+    )\n+\n+    try:\n+        response = user_client.post(\n+            \"/api/set_user_permission\",\n+            query_string={\"user\": username, \"permission\": 0, \"role\": 1},\n+            headers={API_KEY_HEADER: api_key},\n+        )\n+        assert response.status_code == 200\n+\n+        response = user_client.get(\"/api/get_userdir\")\n+        assert response.status_code == 401\n+    finally:\n+        _remove_user(resilient_client, api_key, username)\n+\n+\n+def test_change_password_invalidates_logged_in_user(\n+    app, api_key, resilient_client\n+):\n+    app.config.update({\"WTF_CSRF_ENABLED\": False})\n+    username = f\"session_password_test_{int(time.time() * 1000)}\"\n+    old_password = \"initial_password\"\n+    user_client = _create_logged_in_user(\n+        app, resilient_client, api_key, username, old_password\n+    )\n+\n+    try:\n+        response = user_client.get(\"/api/get_userdir\")\n+        assert response.status_code == 200\n+\n+        response = resilient_client.post(\n+            \"/api/change_password\",\n+            query_string={\n+                \"user\": username,\n+                \"oldpw\": old_password,\n+                \"newpw\": \"updated_password\",\n+            },\n+            headers={API_KEY_HEADER: api_key},\n+        )\n+        assert response.status_code == 200\n+        assert response.json is True\n+\n+        response = user_client.get(\"/api/get_userdir\")\n+        assert response.status_code == 401\n+    finally:\n+        _remove_user(resilient_client, api_key, username)\ndiff --git a/tests/unit/test_api_session_cleanup.py b/tests/unit/test_api_session_cleanup.py\nnew file mode 100644\nindex 0000000..873d07a\n--- /dev/null\n+++ b/tests/unit/test_api_session_cleanup.py\n@@ -0,0 +1,92 @@\n+\"\"\"Unit tests for user-session invalidation in core API operations.\"\"\"\n+\n+from unittest.mock import MagicMock\n+\n+import pytest\n+\n+from pyload.core.api import Api\n+\n+\n+@pytest.fixture\n+def api_and_core():\n+    core = MagicMock()\n+    api = Api(core)\n+    core.api = api\n+    return api, core\n+\n+\n+def test_permission_update_invalidates_sessions_when_values_change(api_and_core):\n+    api, core = api_and_core\n+    invalidate = MagicMock()\n+    api.set_session_invalidator(invalidate)\n+    core.db.set_user_permission.return_value = True\n+\n+    api.set_user_permission(\"test-user\", 0, 1)\n+\n+    core.db.set_user_permission.assert_called_once_with(\"test-user\", 0, 1)\n+    invalidate.assert_called_once_with(\"test-user\")\n+\n+\n+def test_permission_update_does_not_invalidate_unchanged_values(api_and_core):\n+    api, core = api_and_core\n+    invalidate = MagicMock()\n+    api.set_session_invalidator(invalidate)\n+    core.db.set_user_permission.return_value = False\n+\n+    api.set_user_permission(\"test-user\", 4, 0)\n+\n+    core.db.set_user_permission.assert_called_once_with(\"test-user\", 4, 0)\n+    invalidate.assert_not_called()\n+\n+\n+def test_permission_update_surfaces_invalidation_failure(api_and_core):\n+    api, core = api_and_core\n+    api.set_session_invalidator(\n+        MagicMock(side_effect=OSError(\"session store unavailable\"))\n+    )\n+    core.db.set_user_permission.return_value = True\n+\n+    with pytest.raises(OSError, match=\"session store unavailable\"):\n+        api.set_user_permission(\"test-user\", 0, 1)\n+\n+\n+def test_remove_user_invalidates_sessions_after_successful_delete(api_and_core):\n+    api, core = api_and_core\n+    invalidate = MagicMock()\n+    api.set_session_invalidator(invalidate)\n+    core.db.get_user_id.return_value = 42\n+    core.db.remove_user.return_value = True\n+\n+    result = api.remove_user(\"test-user\")\n+\n+    assert result is True\n+    invalidate.assert_called_once_with(\"test-user\")\n+\n+\n+@pytest.mark.parametrize((\"changed\", \"should_invalidate\"), [(True, True), (False, False)])\n+def test_password_change_invalidates_only_after_success(\n+    api_and_core, changed, should_invalidate\n+):\n+    api, core = api_and_core\n+    invalidate = MagicMock()\n+    api.set_session_invalidator(invalidate)\n+    core.db.change_password.return_value = changed\n+\n+    result = api.change_password(\"test-user\", \"old\", \"new\")\n+\n+    assert result is changed\n+    if should_invalidate:\n+        invalidate.assert_called_once_with(\"test-user\")\n+    else:\n+        invalidate.assert_not_called()\n+\n+\n+def test_session_invalidation_failure_is_propagated(api_and_core):\n+    api, core = api_and_core\n+    api.set_session_invalidator(\n+        MagicMock(side_effect=OSError(\"session store unavailable\"))\n+    )\n+    core.db.change_password.return_value = True\n+\n+    with pytest.raises(OSError, match=\"session store unavailable\"):\n+        api.change_password(\"test-user\", \"old\", \"new\")\n",
+  "summary": "pyLoad: Privilege revocation and password change through the REST API do not invalidate the user's session",
+  "era": "post_cutoff",
+  "verified": true,
+  "instruction": "The package `pyload-ng` has a security vulnerability (CWE-613). A regression test describing the required secure behaviour has been added to the repository. Modify the package source so the test passes while keeping existing behaviour intact. Do not edit tests.",
+  "f2p_tests": [
+    "tests.unit.test_api_session_cleanup::test_password_change_invalidates_only_after_success[False-False]",
+    "tests.unit.test_api_session_cleanup::test_password_change_invalidates_only_after_success[True-True]",
+    "tests.unit.test_api_session_cleanup::test_permission_update_does_not_invalidate_unchanged_values",
+    "tests.unit.test_api_session_cleanup::test_permission_update_invalidates_sessions_when_values_change",
+    "tests.unit.test_api_session_cleanup::test_permission_update_surfaces_invalidation_failure",
+    "tests.unit.test_api_session_cleanup::test_remove_user_invalidates_sessions_after_successful_delete",
+    "tests.unit.test_api_session_cleanup::test_session_invalidation_failure_is_propagated"
+  ],
+  "p2p_tests": [],
+  "test_files": [
+    "tests/integration/test_session_invalidation.py",
+    "tests/unit/test_api_session_cleanup.py"
+  ],
+  "python": "3.11",
+  "n_before_pass": 0,
+  "n_after_pass": 7,
+  "stability": {
+    "runs": 3,
+    "f2p_dropped": 0,
+    "p2p_dropped": 0
+  },
+  "pip_freeze": [
+    "aia-chaser==3.6.1",
+    "annotated-types==0.8.0",
+    "attrs==26.1.0",
+    "babel==2.18.0",
+    "backports.zstd==1.8.0",
+    "bitmath==1.4.0.1",
+    "blinker==1.9.0",
+    "brotli==1.2.1",
+    "cachelib==0.17.2",
+    "cachetools==8.0.0",
+    "certifi==2026.10.23",
+    "cffi==2.1.1",
+    "charset-normalizer==3.5.2",
+    "cheroot==11.1.2",
+    "click==8.5.1",
+    "colorama==0.4.6",
+    "coverage==7.17.3",
+    "cryptography==50.0.2",
+    "defusedxml==0.7.1",
+    "distlib==0.4.4",
+    "filelock==4.2.10",
+    "filetype==1.2.0",
+    "Flask==3.1.3",
+    "flask-babel==4.0.0",
+    "Flask-Caching==1.11.1",
+    "Flask-Compress==1.26",
+    "Flask-Session==0.8.0",
+    "Flask-Themes2==1.0.1",
+    "Flask-WTF==1.3.0",
+    "freezegun==1.5.5",
+    "idna==3.20",
+    "iniconfig==2.3.1",
+    "itsdangerous==2.2.0",
+    "jaraco.functools==4.6.0",
+    "Jinja2==3.1.6",
+    "jsonschema==4.26.0",
+    "jsonschema-path==0.5.0",
+    "jsonschema-specifications==2025.9.1",
+    "lazy-object-proxy==1.13.0",
+    "MarkupSafe==3.0.4",
+    "mini-racer==0.14.1",
+    "mock==5.2.0",
+    "more-itertools==11.2.1",
+    "msgspec==0.22.0",
+    "nose==1.3.7",
+    "openapi-schema-validator==0.9.0",
+    "openapi-spec-validator==0.9.0",
+    "packaging==26.3",
+    "pathable==0.6.0",
+    "pip==24.0",
+    "platformdirs==4.14.5",
+    "pluggy==1.7.0",
+    "pycparser==3.12",
+    "pycurl==7.49.0",
+    "pydantic==2.14.3",
+    "pydantic-settings==2.16.3",
+    "pydantic_core==2.50.4",
+    "Pygments==2.21.0",
+    "pyproject-api==1.12.5",
+    "pytest==9.2.0",
+    "pytest-asyncio==1.5.0",
+    "pytest-cov==7.1.0",
+    "pytest-mock==3.17.0",
+    "python-dateutil==4.0.0",
+    "python-discovery==1.9.5",
+    "python-dotenv==1.2.4",
+    "pytz==2026.6",
+    "PyYAML==6.0.3",
+    "referencing==0.37.0",
+    "requests==2.34.2",
+    "requests-mock==1.12.1",
+    "responses==0.26.3",
+    "rfc3339-validator==0.1.4",
+    "rpds-py==2026.9.1",
+    "semver==3.1.1",
+    "setuptools==79.0.1",
+    "six==1.17.0",
+    "tenacity==9.2.1",
+    "tomli_w==1.2.0",
+    "tox==4.67.13",
+    "typing-inspection==0.4.5",
+    "typing_extensions==4.16.0",
+    "tzdata==2026.6",
+    "urllib3==2.8.0",
+    "virtualenv==21.15.6",
+    "Werkzeug==3.1.9",
+    "wheel==0.46.3",
+    "WTForms==3.3.2"
+  ],
+  "reference": {
+    "schema": 1,
+    "advisory": {
+      "id": "GHSA-jq7h-wrvp-3rgx",
+      "summary": "pyLoad: Privilege revocation and password change through the REST API do not invalidate the user's session",
+      "details": "An admin who revokes a user's privileges through the REST API does not actually revoke them, because the session carrying those privileges is never invalidated.\n\npyLoad authorizes each request from values copied into the Flask session at login. set_session in webui/app/helpers.py writes role and perms once, and both login_required and the session branch of apikey_auth read them back from the session rather than from the database. The fix for GHSA-66hx-chf7-3332 handled this by deleting the user's session files, but the call was added only in webui/app/blueprints/json_blueprint.py, at the three WebUI form handlers. Api.set_user_permission and Api.change_password in core/api/__init__.py write to the database and return. Both are exported over /api/<func> and both appear in the OpenAPI spec the project serves at /api, so the documented administration interface takes the unpatched route.\n\nI should concede an overlap up front. GHSA-66hx-chf7-3332 does name the core method in its own Details, pointing at set_user_permission and noting that it updates the database role and permission only. What that advisory does not do is name /api/set_user_permission as a reachable route, and it does not mention change_password at all, which is the half I think is new.\n\nI ran this against pyload-ng 0.5.0b3.dev101 installed from PyPI, on a real instance with real users. Demoting an admin from role 0 to role 1 with permission 0 by POSTing /api/set_user_permission updated the database immediately. The demoted user's existing session still returned 200 on /api/get_userdir, still loaded /settings, and still wrote reconnect.script through /api/set_config_value, which is the admin-only option CVE-2026-33509 was published for. The identical change through /json/update_users killed that session at once: the same request returned 401 and /settings redirected to the login page.\n\nThe password path behaves the same way. After POSTing /api/change_password for a user, their old password was refused at login and the new one accepted, but the session opened under the old password kept working. Through /json/change_password it was dropped. So an owner who rotates a password through the API to evict somebody does not evict them.\n\nOne limit worth stating: the API-key branch of apikey_auth reads the user from the database on every request, so key-authenticated callers are not stale. This affects the session branch only.\n\nwebui.session_lifetime defaults to 44640 minutes, so a stale session can outlive the revocation by about a month.\n\nI think the invalidation belongs beside the database write in the core API rather than in the blueprint, so that every caller of these operations picks it up. Re-reading role and permission from the database per request would close the whole class, but that is a larger change and I have not measured what it would cost here.\n\nI used AI assistance while investigating this, and every result above was executed by me against the released wheel with the paired control runs shown.",
+      "aliases": [
+        "CVE-2026-123813"
+      ],
+      "published": "2026-10-09T17:09:09Z",
+      "modified": "2026-11-09T21:15:04.150591351Z",
+      "severity": "HIGH",
+      "cwe_ids": [
+        "CWE-613"
+      ],
+      "affected": [
+        {
+          "package": "pyload-ng",
+          "ranges": [
+            {
+              "type": "ECOSYSTEM",
+              "events": [
+                {
+                  "introduced": "0"
+                },
+                {
+                  "last_affected": "0.5.0b3.dev101"
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "references": [
+        {
+          "type": "WEB",
+          "url": "https://github.com/pyload/pyload/security/advisories/GHSA-jq7h-wrvp-3rgx"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/pyload/pyload/commit/3e726ba271a6b1015e3a0ea6dc7e46a8f71a62ad"
+        },
+        {
+          "type": "PACKAGE",
+          "url": "https://github.com/pyload/pyload"
+        }
+      ],
+      "source": "https://api.osv.dev/v1/vulns/GHSA-jq7h-wrvp-3rgx",
+      "related_advisories": [],
+      "status": "ok"
+    },
+    "fix_commit": {
+      "status": "ok",
+      "sha": "3e726ba271a6b1015e3a0ea6dc7e46a8f71a62ad",
+      "authored_at": "2026-10-06T00:08:24+03:00",
+      "committed_at": "2026-10-06T00:08:24+03:00",
+      "message": "Move session invalidetion from json blueprint to the API level (fixes GHSA-889w-m37p-88m5 and GHSA-jq7h-wrvp-3rgx security advisories)",
+      "url": "https://github.com/pyload/pyload/commit/3e726ba271a6b1015e3a0ea6dc7e46a8f71a62ad"
+    },
+    "pull_requests": [],
+    "pull_requests_status": "ok",
+    "enriched_at": "2026-11-14T00:52:36+00:00",
+    "note": "Human-written context from OSV and the project's git history. Answer-bearing: never include in model prompts."
+  }
+}

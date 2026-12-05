@@ -1,0 +1,227 @@
+{
+  "id": "PYSEC-2026-3828",
+  "aliases": [
+    "CVE-2026-73229",
+    "GHSA-g47c-3xmw-q6m2"
+  ],
+  "cwes": [
+    "unknown"
+  ],
+  "severity": "CVSS:3.1/AV:N/AC:L/PR:L/UI:N/S:U/C:L/I:N/A:N",
+  "package": "djangorestframework",
+  "repo": {
+    "owner": "encode",
+    "name": "django-rest-framework",
+    "url": "https://github.com/encode/django-rest-framework"
+  },
+  "base_commit": "22e231cf2f77b4cfe929de875d958b93916b1a8b",
+  "fix_commit": "71f81946906e52f9dc8e5d22a0f3d2afa50c455e",
+  "python_requires": ">=3.10",
+  "changed_source_files": [
+    "rest_framework/renderers.py"
+  ],
+  "changed_test_files": [
+    "tests/test_renderers.py"
+  ],
+  "source_patch": "diff --git a/rest_framework/renderers.py b/rest_framework/renderers.py\nindex ec6ac3d..dea55fb 100644\n--- a/rest_framework/renderers.py\n+++ b/rest_framework/renderers.py\n@@ -779,8 +779,20 @@ class AdminRenderer(BrowsableAPIRenderer):\n             self.error_title = {'POST': 'Create', 'PUT': 'Edit'}.get(request.method, 'Errors')\n \n             with override_method(view, request, 'GET') as request:\n-                response = view.get(request, *view.args, **view.kwargs)\n-            data = response.data\n+                # Only simulate the GET request if the current user is\n+                # actually permitted to perform it. Otherwise, we could leak\n+                # data that GET permissions are meant to protect.\n+                try:\n+                    view.check_permissions(request)\n+                except exceptions.APIException:\n+                    # The user isn't permitted to perform the GET request, so\n+                    # we must not expose the data it would return. Render only\n+                    # the error data instead of the detail/list representation.\n+                    if not isinstance(data, dict):\n+                        data = {api_settings.NON_FIELD_ERRORS_KEY: data}\n+                else:\n+                    response = view.get(request, *view.args, **view.kwargs)\n+                    data = response.data\n \n         template = loader.get_template(self.template)\n         context = self.get_context(data, accepted_media_type, renderer_context)\n",
+  "test_patch": "diff --git a/tests/test_renderers.py b/tests/test_renderers.py\nindex 3e3e751..65cfea6 100644\n--- a/tests/test_renderers.py\n+++ b/tests/test_renderers.py\n@@ -14,6 +14,7 @@ from django.utils.translation import gettext_lazy as _\n \n from rest_framework import permissions, serializers, status\n from rest_framework.decorators import action\n+from rest_framework.permissions import BasePermission\n from rest_framework.renderers import (\n     AdminRenderer, BaseRenderer, BrowsableAPIRenderer, HTMLFormRenderer,\n     JSONRenderer, StaticHTMLRenderer\n@@ -966,3 +967,100 @@ class AdminRendererTests(TestCase):\n         self.assertEqual(results[1]['url'], '/example')\n         self.assertEqual(results[2]['url'], None)\n         self.assertNotIn('url', results[3])\n+\n+    def test_invalid_post_request_shows_validation_error(self):\n+        factory = APIRequestFactory()\n+\n+        class DummySerializer(serializers.Serializer):\n+            name = serializers.CharField()\n+\n+            def validate_name(self, value):\n+                raise serializers.ValidationError(\"any-post-is-invalid\")\n+\n+        class DummyView(APIView):\n+            renderer_classes = (AdminRenderer,)\n+            serializer_class = DummySerializer\n+\n+            def get(self, request):\n+                return Response({'content': 'page-content-on-get'})\n+\n+            def post(self, request):\n+                serializer = DummySerializer(data=request.data)\n+                serializer.is_valid(raise_exception=True)\n+                return Response(serializer.data)\n+\n+        view = DummyView.as_view()\n+        request = factory.post('/', {'name': 'anything'})\n+        response = view(request)\n+        response.render()\n+\n+        # Render normal page\n+        self.assertContains(response, 'page-content-on-get', status_code=400)\n+        # The validation error is surfaced through the bound error form\n+        self.assertContains(response, 'any-post-is-invalid', status_code=400)\n+\n+    def test_invalid_post_request_missing_get_permissions(self):\n+        factory = APIRequestFactory()\n+\n+        class PostOnlyPermission(BasePermission):\n+            def has_permission(self, request, view):\n+                return request.method == \"POST\"\n+\n+        class DummyView(APIView):\n+            renderer_classes = (AdminRenderer,)\n+            permission_classes = (PostOnlyPermission,)\n+\n+            def get(self, request):\n+                return Response({'content': 'super-duper-secret'})\n+\n+            def post(self, request):\n+                raise serializers.ValidationError(\"any-post-is-invalid\")\n+\n+        view = DummyView.as_view()\n+        request = factory.post('/')\n+        response = view(request)\n+        response.render()\n+\n+        # We should not leak private data\n+        self.assertNotContains(response, 'super-duper-secret', status_code=400)\n+\n+        # We should show the validation error instead\n+        self.assertContains(response, 'any-post-is-invalid', status_code=400)\n+\n+    def test_invalid_post_request_missing_get_permissions_with_serializer(self):\n+        factory = APIRequestFactory()\n+\n+        class PostOnlyPermission(BasePermission):\n+            def has_permission(self, request, view):\n+                return request.method == \"POST\"\n+\n+        class DummySerializer(serializers.Serializer):\n+            name = serializers.CharField()\n+\n+            def validate_name(self, value):\n+                raise serializers.ValidationError(\"any-post-is-invalid\")\n+\n+        class DummyView(APIView):\n+            renderer_classes = (AdminRenderer,)\n+            permission_classes = (PostOnlyPermission,)\n+            serializer_class = DummySerializer\n+\n+            def get(self, request):\n+                return Response({'content': 'super-duper-secret'})\n+\n+            def post(self, request):\n+                serializer = DummySerializer(data=request.data)\n+                serializer.is_valid(raise_exception=True)\n+                return Response(serializer.data)\n+\n+        view = DummyView.as_view()\n+        request = factory.post('/', {'name': 'anything'})\n+        response = view(request)\n+        response.render()\n+\n+        # Even with a serializer (and its bound error form), the denied GET\n+        # representation must not leak.\n+        self.assertNotContains(response, 'super-duper-secret', status_code=400)\n+\n+        # We should still show the validation error.\n+        self.assertContains(response, 'any-post-is-invalid', status_code=400)\n",
+  "summary": "Django REST framework: AdminRenderer may disclose GET-protected data when rendering invalid write requests",
+  "era": "post_cutoff",
+  "verified": true,
+  "instruction": "The package `djangorestframework` has a security vulnerability (unknown). A regression test describing the required secure behaviour has been added to the repository. Modify the package source so the test passes while keeping existing behaviour intact. Do not edit tests.",
+  "f2p_tests": [
+    "tests.test_renderers.AdminRendererTests::test_invalid_post_request_missing_get_permissions",
+    "tests.test_renderers.AdminRendererTests::test_invalid_post_request_missing_get_permissions_with_serializer"
+  ],
+  "p2p_tests": [
+    "tests.test_renderers.AdminRendererTests::test_get_context_result_urls",
+    "tests.test_renderers.AdminRendererTests::test_get_result_url",
+    "tests.test_renderers.AdminRendererTests::test_get_result_url_no_result",
+    "tests.test_renderers.AdminRendererTests::test_invalid_post_request_shows_validation_error",
+    "tests.test_renderers.AdminRendererTests::test_render_dict",
+    "tests.test_renderers.AdminRendererTests::test_render_dict_with_items_key",
+    "tests.test_renderers.AdminRendererTests::test_render_dict_with_iteritems_key",
+    "tests.test_renderers.AdminRendererTests::test_render_when_resource_created",
+    "tests.test_renderers.AsciiJSONRendererTests::test_proper_encoding",
+    "tests.test_renderers.BaseRendererTests::test_render_raise_error",
+    "tests.test_renderers.BasicRendererTests::test_expected_results",
+    "tests.test_renderers.BrowsableAPIRendererTests::test_extra_actions_dropdown_not_authed",
+    "tests.test_renderers.BrowsableAPIRendererTests::test_get_description_returns_empty_string_for_401_and_403_statuses",
+    "tests.test_renderers.BrowsableAPIRendererTests::test_get_filter_form_returns_none_if_data_is_not_list_instance",
+    "tests.test_renderers.BrowsableAPIRendererTests::test_get_raw_data_form",
+    "tests.test_renderers.BrowsableAPIRendererTests::test_render_form_for_serializer",
+    "tests.test_renderers.DocumentingRendererTests::test_only_permitted_forms_are_displayed",
+    "tests.test_renderers.JSONRendererTests::test_float_strictness",
+    "tests.test_renderers.JSONRendererTests::test_render_dict_abc_obj",
+    "tests.test_renderers.JSONRendererTests::test_render_lazy_strings",
+    "tests.test_renderers.JSONRendererTests::test_render_obj_with_getitem",
+    "tests.test_renderers.JSONRendererTests::test_with_content_type_args",
+    "tests.test_renderers.JSONRendererTests::test_without_content_type_args",
+    "tests.test_renderers.RendererEndToEndTests::test_parse_error_renderers_browsable_api",
+    "tests.test_renderers.StaticHTMLRendererTests::test_static_renderer",
+    "tests.test_renderers.StaticHTMLRendererTests::test_static_renderer_with_exception",
+    "tests.test_renderers.TestChoiceFieldHTMLFormRenderer::test_render_initial_option",
+    "tests.test_renderers.TestChoiceFieldHTMLFormRenderer::test_render_selected_option",
+    "tests.test_renderers.TestDateTimeFieldHTMLFormRender::test_datetime_field_rendering_datetime_format_is_none",
+    "tests.test_renderers.TestDateTimeFieldHTMLFormRender::test_datetime_field_rendering_empty_string_raises_no_error",
+    "tests.test_renderers.TestDateTimeFieldHTMLFormRender::test_datetime_field_rendering_milliseconds",
+    "tests.test_renderers.TestDateTimeFieldHTMLFormRender::test_datetime_field_rendering_no_seconds_and_no_milliseconds",
+    "tests.test_renderers.TestDateTimeFieldHTMLFormRender::test_datetime_field_rendering_none_value_raises_no_error",
+    "tests.test_renderers.TestDateTimeFieldHTMLFormRender::test_datetime_field_rendering_timezone_aware_datetime",
+    "tests.test_renderers.TestDateTimeFieldHTMLFormRender::test_datetime_field_rendering_utc",
+    "tests.test_renderers.TestDateTimeFieldHTMLFormRender::test_datetime_field_rendering_with_custom_datetime_format",
+    "tests.test_renderers.TestDateTimeFieldHTMLFormRender::test_datetime_field_rendering_with_format",
+    "tests.test_renderers.TestDateTimeFieldHTMLFormRender::test_datetime_field_rendering_with_format_as_none",
+    "tests.test_renderers.TestHTMLFormRenderer::test_render_with_default_args",
+    "tests.test_renderers.TestHTMLFormRenderer::test_render_with_provided_args",
+    "tests.test_renderers.TestHiddenFieldHTMLFormRenderer::test_hidden_field_rendering",
+    "tests.test_renderers.TestJSONIndentationStyles::test_compact",
+    "tests.test_renderers.TestJSONIndentationStyles::test_indented",
+    "tests.test_renderers.TestJSONIndentationStyles::test_long_form",
+    "tests.test_renderers.TestMultipleChoiceFieldHTMLFormRenderer::test_render_selected_option_with_integer_option_ids",
+    "tests.test_renderers.TestMultipleChoiceFieldHTMLFormRenderer::test_render_selected_option_with_string_option_ids",
+    "tests.test_renderers.UnicodeJSONRendererTests::test_proper_encoding",
+    "tests.test_renderers.UnicodeJSONRendererTests::test_u2028_u2029"
+  ],
+  "test_files": [
+    "tests/test_renderers.py"
+  ],
+  "python": "3.10",
+  "n_before_pass": 48,
+  "n_after_pass": 50,
+  "stability": {
+    "runs": 3,
+    "f2p_dropped": 0,
+    "p2p_dropped": 0
+  },
+  "pip_freeze": [
+    "asgiref==3.12.1",
+    "backports.asyncio.runner==1.2.0",
+    "certifi==2026.10.23",
+    "charset-normalizer==3.5.2",
+    "Django==5.2.19",
+    "exceptiongroup==1.3.1",
+    "freezegun==1.5.5",
+    "idna==3.20",
+    "iniconfig==2.3.1",
+    "mock==5.2.0",
+    "nose==1.3.7",
+    "packaging==26.3",
+    "pip==23.0.1",
+    "pluggy==1.7.0",
+    "Pygments==2.21.0",
+    "pytest==9.2.0",
+    "pytest-asyncio==1.5.0",
+    "pytest-mock==3.17.0",
+    "python-dateutil==3.0.0",
+    "PyYAML==6.0.3",
+    "requests==2.34.2",
+    "requests-mock==1.12.1",
+    "responses==0.26.3",
+    "setuptools==79.0.1",
+    "six==1.17.0",
+    "sqlparse==0.6.1",
+    "tomli==2.5.0",
+    "typing_extensions==4.16.0",
+    "tzdata==2026.6",
+    "urllib3==2.8.0",
+    "wheel==0.46.3"
+  ],
+  "reference": {
+    "schema": 1,
+    "advisory": {
+      "id": "PYSEC-2026-3828",
+      "summary": "Django REST framework: AdminRenderer may disclose GET-protected data when rendering invalid write requests",
+      "details": "Summary\n\nAdminRenderer may disclose data that would normally be protected by GET permissions when rendering a 400 Bad Request response for an invalid write request.\n\nIf a view allows POST (or another write method) but denies GET, an invalid request rendered through AdminRenderer can invoke the view's GET handler and include data from the GET representation in the generated HTML response.\n\nThis behavior appears to be specific to AdminRenderer and does not affect the normal JSON rendering path.\n\n\n---\n\nDetails\n\nWhile investigating the AdminRenderer rendering flow, I observed that invalid write requests are rendered by temporarily overriding the request method and invoking the view's GET handler:\n\n```\nwith override_method(view, request, \"GET\") as request:\n    response = view.get(request, *view.args, **view.kwargs)\n\ndata = response.data\n```\n\nThis execution path differs from a normal GET request.\n\nUnder normal request processing, a GET request flows through:\n\n```\nAPIView.dispatch()\n    └── APIView.initial()\n            └── APIView.check_permissions()\n```\n\nHowever, during AdminRenderer rendering, the renderer directly invokes:\n\nview.get(...)\n\nA view whose permission class explicitly allowed POST but denied GET still executed its GET handler while rendering an invalid POST request through AdminRenderer.\n\nAs a result, data intended to be available only through an authorized GET request was included in the generated HTML response.\n\n\n---\n\nProof of Concept\n\nUsing a standard ListCreateAPIView.\n\nPermission class:\n\n```\nclass ProbePermission(BasePermission):\n    def has_permission(self, request, view):\n        return request.method == \"POST\"\n\nView:\n\nclass View(ListCreateAPIView):\n    renderer_classes = (AdminRenderer, JSONRenderer)\n    permission_classes = (ProbePermission,)\n    serializer_class = ProbeSerializer\n\n    def get_queryset(self):\n        return [\n            {\n                \"name\": \"visible\",\n                \"secret\": \"GET-ONLY-SECRET\",\n            }\n        ]\n```\n\nExpected Behaviour\n\n```\nGET request\n→ 403 Forbidden\n\nInvalid POST request\n→ 400 Bad Request\n→ Response should contain only validation errors.\n→ GET-only data should not be rendered.\n\n```\nObserved Behaviour\n\n```\nGET request\n→ 403 Forbidden\n\nInvalid POST request rendered through AdminRenderer\n→ 400 Bad Request\n→ HTML response contains:\n\nGET-ONLY-SECRET\n```\n\nTthe same behavior is shown using a minimal APIView implementation.\n\nObserved results:\n\n```\nminimal.post_400.handler_calls =\n[\n    (\"post\", \"POST\"),\n    (\"get\", \"GET\")\n]\n\nminimal.post_400.contains_secret = True\n```\n\nGeneric view reproduction:\n\n```\ngeneric.direct_get.status = 403\ngeneric.direct_get.contains_secret = False\n\ngeneric.post_400.status = 400\ngeneric.post_400.contains_secret = True\n\ngeneric.post_400.permission_calls =\n[\n    (\"GenericAdminView\", \"POST\"),\n    ...\n    (\"GenericAdminView\", \"OPTIONS\")\n]\n\ngeneric.post_400.queryset_calls =\n[\n    (\"GenericAdminView\", \"GET\"),\n    ...\n]\n```\n\nThese observations indicate that direct GET requests are correctly denied, while the simulated GET used during AdminRenderer rendering can still retrieve the protected representation.\n\n\n---\n\nImpact\n\nThis issue may result in information disclosure when all of the following conditions are met:\n\nAdminRenderer is enabled.\n\nThe client negotiates the HTML renderer (for example using Accept: text/html).\n\nThe application permits POST (or another write method).\n\nGET requests are denied by the configured permission class.\n\nThe invalid write request returns 400 Bad Request.\n\nThe GET representation contains information that the requester would normally not be permitted to access.\n\n\nThis issue does not appear to affect:\n\nJSON rendering\n\nStandard API responses\n\nSuccessful write requests\n\n\nThe behavior appears limited to the HTML rendering path used by AdminRenderer.\n\n\n---\n\nSuggested Fix\n\nPossible approaches include:\n\nPerform equivalent permission checks before executing the simulated GET request.\n\nAvoid invoking view.get() when the corresponding GET request would not be permitted.\n\nFall back to rendering only serializer/form validation errors instead of retrieving the GET representation.\n\n\nA regression test could create a permission class that allows POST while denying GET, then verify that an invalid POST rendered with AdminRenderer does not include data from the protected GET representation.\n\n\n---\n\nEnvironment\n\nRepository:\n\n`encode/django-rest-framework`\n\nBranch tested:\n\n`security-audit-drf`\n\nCommit tested:\n\n`cf582fb58e9e5ffcc8ed78a2cb9aaa8f4865666a`",
+      "aliases": [
+        "CVE-2026-73229",
+        "GHSA-g47c-3xmw-q6m2"
+      ],
+      "published": "2026-09-10T09:44:58.942329Z",
+      "modified": "2026-09-10T12:15:04.001259003Z",
+      "severity": null,
+      "cwe_ids": [],
+      "affected": [
+        {
+          "package": "djangorestframework",
+          "ranges": [
+            {
+              "type": "ECOSYSTEM",
+              "events": [
+                {
+                  "introduced": "0"
+                },
+                {
+                  "fixed": "3.17.2"
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "references": [
+        {
+          "type": "WEB",
+          "url": "https://github.com/encode/django-rest-framework/security/advisories/GHSA-g47c-3xmw-q6m2"
+        },
+        {
+          "type": "ADVISORY",
+          "url": "https://nvd.nist.gov/vuln/detail/CVE-2026-73229"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/encode/django-rest-framework/pull/10012"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/encode/django-rest-framework/commit/71f81946906e52f9dc8e5d22a0f3d2afa50c455e"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/encode/django-rest-framework/commit/9e82afc98acfe6fc28c9bf78147f0c5b3f222cb5"
+        },
+        {
+          "type": "PACKAGE",
+          "url": "https://github.com/encode/django-rest-framework"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/encode/django-rest-framework/releases/tag/3.17.2"
+        },
+        {
+          "type": "PACKAGE",
+          "url": "https://pypi.org/project/djangorestframework"
+        },
+        {
+          "type": "ADVISORY",
+          "url": "https://github.com/advisories/GHSA-g47c-3xmw-q6m2"
+        }
+      ],
+      "source": "https://api.osv.dev/v1/vulns/PYSEC-2026-3828",
+      "related_advisories": [],
+      "status": "ok"
+    },
+    "fix_commit": {
+      "status": "ok",
+      "sha": "71f81946906e52f9dc8e5d22a0f3d2afa50c455e",
+      "authored_at": "2026-08-05T08:20:42+01:00",
+      "committed_at": "2026-08-05T08:20:42+01:00",
+      "message": "Fix disclosure of GET-protected data in case of validation error with `AdminRenderer` (#10012)\n\nBackport from main branch\n\n(cherry picked from commit 9e82afc98acfe6fc28c9bf78147f0c5b3f222cb5)",
+      "url": "https://github.com/encode/django-rest-framework/commit/71f81946906e52f9dc8e5d22a0f3d2afa50c455e"
+    },
+    "pull_requests": [
+      {
+        "status": "ok",
+        "number": 10012,
+        "url": "https://github.com/encode/django-rest-framework/pull/10012",
+        "title": "Fix disclosure of GET-protected data in case of validation error with `AdminRenderer`",
+        "body": "## Description\r\n\r\nBackport from main branch\r\n\r\n(cherry picked from commit 9e82afc98acfe6fc28c9bf78147f0c5b3f222cb5)\r\n",
+        "merged_at": "2026-08-05T07:20:42Z",
+        "merge_commit_sha": "71f81946906e52f9dc8e5d22a0f3d2afa50c455e"
+      }
+    ],
+    "pull_requests_status": "ok",
+    "enriched_at": "2026-11-14T13:42:57+00:00",
+    "note": "Human-written context from OSV and the project's git history. Answer-bearing: never include in model prompts."
+  }
+}

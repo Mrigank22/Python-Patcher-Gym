@@ -1,0 +1,205 @@
+{
+  "id": "GHSA-r6gq-whwq-mvg9",
+  "aliases": [
+    "CVE-2026-70626",
+    "PYSEC-2026-3732"
+  ],
+  "cwes": [
+    "CWE-59"
+  ],
+  "severity": "HIGH",
+  "package": "nltk",
+  "repo": {
+    "owner": "nltk",
+    "name": "nltk",
+    "url": "https://github.com/nltk/nltk"
+  },
+  "base_commit": "7d8684ae7f7723bdb57a423a501fe9fcd915fbd5",
+  "fix_commit": "1b0e519e2324bc1a273d56edee63e44d0ad85b48",
+  "python_requires": ">=3.10",
+  "changed_source_files": [
+    "nltk/corpus/reader/api.py",
+    "nltk/data.py",
+    "nltk/pathsec.py"
+  ],
+  "changed_test_files": [
+    "nltk/test/unit/test_corpus_reader.py"
+  ],
+  "source_patch": "diff --git a/nltk/corpus/reader/api.py b/nltk/corpus/reader/api.py\nindex 873e157..91de272 100644\n--- a/nltk/corpus/reader/api.py\n+++ b/nltk/corpus/reader/api.py\n@@ -221,21 +221,27 @@ class CorpusReader:\n \n     def open(self, file):\n         \"\"\"\n-        Return an open stream that can be used to read the given file.\n+        Return an open stream for the given file.\n+        Security patched: prevents path traversal and scoped escapes.\n         \"\"\"\n-        # -------- SECURITY PATCH START --------\n-        file = str(file)\n+        # Layer 1: Lexical guard\n+        if os.path.isabs(file) or \"..\" in file.replace(\"\\\\\", \"/\"):\n+            raise ValueError(f\"CorpusReader paths must be relative: {file}\")\n \n-        if os.path.isabs(file):\n-            raise ValueError(\"Absolute paths are not allowed\")\n+        path = self._root.join(file)\n \n-        if \"..\" in file.replace(\"\\\\\", \"/\").split(\"/\"):\n-            raise ValueError(\"Path traversal attempt blocked\")\n-        # -------- SECURITY PATCH END --------\n+        # Layer 2: Scoped resolved guard (Fixes symlink escape test)\n+        from nltk.pathsec import validate_path\n \n-        encoding = self.encoding(file)\n-        stream = self._root.join(file).open(encoding)\n-        return stream\n+        validate_path(path, context=\"CorpusReader\", required_root=self._root)\n+\n+        # --- FIX: Handle dict-based encodings (e.g., UDHR corpus) ---\n+        encoding = self._encoding\n+        if isinstance(encoding, dict):\n+            encoding = encoding.get(file)\n+\n+        # Layer 3: Global sentinel check happens inside path.open()\n+        return path.open(encoding=encoding)\n \n     def encoding(self, file):\n         \"\"\"\ndiff --git a/nltk/data.py b/nltk/data.py\nindex 4b037ff..f6ec1f8 100644\n--- a/nltk/data.py\n+++ b/nltk/data.py\n@@ -1122,18 +1122,20 @@ def _open(resource_url):\n     protocol, path_ = resource_url.split(\":\", 1)\n \n     if protocol == \"nltk\":\n+        # If find() or .open() raises a ValueError (security) or LookupError,\n+        # let it bubble up or handle it based on load() logic.\n         return find(path_).open()\n     elif protocol == \"file\":\n-        import urllib.request\n-\n-        local_path = urllib.request.url2pathname(path_)\n+        local_path = url2pathname(path_)\n         try:\n+            # 1. Attempt to use NLTK's standard search paths (Safe/Normalized)\n             return find(local_path).open()\n-        except LookupError:\n-            # FIX: Use _secure_open to ensure the sentinel validates\n-            # paths that find() cannot resolve.\n+        except (LookupError, ValueError):\n+            # 2. Fallback for absolute paths (e.g., file:///etc/passwd)\n+            # This ensures even direct file access hits the pathsec sentinel.\n             return _secure_open(local_path, \"rb\")\n     else:\n+        # Network protocols (http, https, ftp)\n         return _secure_urlopen(resource_url)\n \n \ndiff --git a/nltk/pathsec.py b/nltk/pathsec.py\nindex 31ca54c..65ebbed 100644\n--- a/nltk/pathsec.py\n+++ b/nltk/pathsec.py\n@@ -7,6 +7,7 @@\n #\n \"\"\"Centralized I/O security sentinel for NLTK.\"\"\"\n \n+\"\"\"Centralized I/O security sentinel for NLTK.\"\"\"\n import builtins\n import ipaddress\n import os\n@@ -32,6 +33,7 @@ def _get_allowed_roots():\n \n     current_paths = []\n     if \"nltk.data\" in sys.modules:\n+        # Accessing nltk.data.path via sys.modules to avoid top-level circularity\n         current_paths = list(getattr(sys.modules[\"nltk.data\"], \"path\", []))\n \n     env_paths = os.environ.get(\"NLTK_DATA\", \"\")\n@@ -41,13 +43,13 @@ def _get_allowed_roots():\n         return _ALLOWED_ROOTS_CACHE\n \n     roots = set()\n-    # FIX: Use os.pathsep for environment variables (Copilot High)\n     for p in current_paths + env_paths.split(os.pathsep):\n         if p:\n             try:\n+                # Handle both string paths and PathPointer objects\n                 raw_p = p.path if hasattr(p, \"path\") else p\n                 roots.add(Path(str(raw_p)).resolve())\n-            except Exception:\n+            except (OSError, ValueError, RuntimeError):\n                 continue\n \n     import tempfile\n@@ -57,7 +59,7 @@ def _get_allowed_roots():\n             p = Path(loc).expanduser().resolve()\n             if p.exists():\n                 roots.add(p)\n-        except Exception:\n+        except (OSError, ValueError, RuntimeError):\n             continue\n \n     _ALLOWED_ROOTS_CACHE = roots\n@@ -65,8 +67,15 @@ def _get_allowed_roots():\n     return roots\n \n \n-def validate_path(path_input, context=\"NLTK\"):\n-    \"\"\"Ensures file access is restricted to allowed data directories.\"\"\"\n+def validate_path(path_input, context=\"NLTK\", required_root=None):\n+    \"\"\"\n+    Ensures file access is restricted to allowed data directories.\n+\n+    :param path_input: The path to validate.\n+    :param context: Diagnostic context for warnings/errors.\n+    :param required_root: If provided, enforces that the path is strictly\n+                          within this specific directory (scoped sandbox).\n+    \"\"\"\n     if isinstance(path_input, int) or not path_input or not str(path_input).strip():\n         return\n     try:\n@@ -77,26 +86,50 @@ def validate_path(path_input, context=\"NLTK\"):\n             if parsed.scheme in (\"http\", \"https\", \"ftp\"):\n                 return\n             if parsed.scheme == \"file\":\n-                raw = urllib.request.url2pathname(parsed.path)\n+                raw = unquote(parsed.path)\n \n-        target = Path(raw).resolve()\n+        # Resolve path to catch symlink escapes\n+        try:\n+            target = Path(raw).resolve()\n+        except (OSError, ValueError):\n+            # Fallback for virtual paths inside ZIPs (e.g. corpora/foo.zip/file.txt)\n+            lower_raw = raw.lower()\n+            if \".zip\" in lower_raw:\n+                zip_idx = lower_raw.find(\".zip\") + 4\n+                target = Path(raw[:zip_idx]).resolve()\n+            else:\n+                target = Path(raw)\n+\n+        # LAYER 1: Scoped Sandbox (PR #3528 Integration)\n+        # This resolves both target and root to block symlink-based escapes.\n+        if required_root:\n+            root_raw = (\n+                required_root.path\n+                if hasattr(required_root, \"path\")\n+                else str(required_root)\n+            )\n+            scoped_root = Path(root_raw).resolve()\n+            if not (target == scoped_root or target.is_relative_to(scoped_root)):\n+                # Raise ValueError to match NLTK's historical CorpusReader error type\n+                raise ValueError(\n+                    f\"Security Violation [{context}]: Path {target} escapes root {scoped_root}\"\n+                )\n \n+        # LAYER 2: Global NLTK_DATA Sandbox\n         allowed_roots = _get_allowed_roots()\n         if any(target == root or target.is_relative_to(root) for root in allowed_roots):\n             return\n \n-        # 5. CWD Fallback (Explicit Opt-In for ENFORCE mode)\n+        # CWD Fallback (Explicit Opt-In for ENFORCE mode)\n         try:\n             cwd = Path(os.getcwd()).resolve()\n             if target == cwd or target.is_relative_to(cwd):\n                 if any(cwd == root for root in allowed_roots):\n                     return\n-\n                 msg = (\n-                    f\"Security Violation [{context}]: CWD access is restricted in ENFORCE mode. \"\n-                    \"To allow local data, use: nltk.data.path.append('.')\"\n+                    f\"Security Violation [{context}]: CWD access restricted in ENFORCE mode. \"\n+                    \"Authorize via: nltk.data.path.append('.')\"\n                 )\n-\n                 if ENFORCE:\n                     raise PermissionError(msg)\n                 else:\n@@ -106,7 +139,7 @@ def validate_path(path_input, context=\"NLTK\"):\n                         stacklevel=3,\n                     )\n                     return\n-        except Exception:\n+        except (OSError, ValueError):\n             pass\n \n         msg = f\"Security Violation [{context}]: Unauthorized path {target}\"\n@@ -116,37 +149,29 @@ def validate_path(path_input, context=\"NLTK\"):\n             warnings.warn(msg, RuntimeWarning, stacklevel=3)\n     except (PermissionError, ValueError):\n         raise\n-    except Exception as e:\n+    except Exception:\n         if ENFORCE:\n-            raise PermissionError(f\"Path validation failed [{context}]: {e}\")\n+            raise\n \n \n def validate_zip_archive(\n     zip_obj_or_path, target_root, specific_member=None, context=\"ZipAudit\"\n ):\n-    \"\"\"Enhanced Zip-Slip protection with null-byte detection.\"\"\"\n+    \"\"\"Enhanced Zip-Slip protection using Pathlib for cross-platform safety.\"\"\"\n     try:\n         target = Path(target_root).resolve()\n-        target_str = str(target)\n-        # Normalize target paths for cross-platform, case-insensitive comparison\n-        target_norm_eq = os.path.normcase(target_str)\n-        # Ensure trailing separator for prefix check (e.g., 'C:\\\\data\\\\')\n-        target_norm_prefix = os.path.normcase(os.path.join(target_str, \"\"))\n \n         def _audit(zf):\n-            members_to_check = (\n+            members = (\n                 [specific_member] if specific_member is not None else zf.namelist()\n             )\n-            for name in members_to_check:\n+            for name in members:\n                 name_str = name.filename if hasattr(name, \"filename\") else str(name)\n                 if \"\\0\" in name_str:\n                     raise ValueError(f\"Null byte in ZIP member: {name_str}\")\n-                member_path_str = os.path.abspath(os.path.join(target_str, name_str))\n-                member_norm = os.path.normcase(member_path_str)\n-                if not (\n-                    member_norm.startswith(target_norm_prefix)\n-                    or member_norm == target_norm_eq\n-                ):\n+\n+                member_path = (target / name_str).resolve()\n+                if not (member_path == target or member_path.is_relative_to(target)):\n                     msg = f\"Security Violation [{context}]: Traversal member '{name_str}' detected.\"\n                     if ENFORCE:\n                         raise PermissionError(msg)\n@@ -160,17 +185,17 @@ def validate_zip_archive(\n                 _audit(zf)\n     except (PermissionError, ValueError):\n         raise\n-    except (OSError, zipfile.BadZipFile) as e:\n+    except (OSError, zipfile.BadZipFile):\n         if ENFORCE:\n-            raise PermissionError(f\"Zip validation failed [{context}]: {e}\") from e\n+            raise PermissionError(\"Zip validation failed\")\n \n \n @lru_cache(maxsize=256)\n def _resolve_hostname(hostname):\n-    \"\"\"Cached hostname resolution to mitigate DNS rebinding (Copilot Medium).\"\"\"\n+    \"\"\"Cached hostname resolution to mitigate DNS rebinding.\"\"\"\n     try:\n         return socket.getaddrinfo(hostname, None, proto=socket.IPPROTO_TCP)\n-    except Exception:\n+    except (OSError, ValueError):\n         return []\n \n \n@@ -180,13 +205,8 @@ def validate_network_url(url_input, context=\"NetworkIO\"):\n         return\n     try:\n         parsed = urlparse(str(url_input))\n-\n-        # FIX: Cross-route file scheme to path validation (Copilot High)\n         if parsed.scheme == \"file\":\n-            validate_path(\n-                urllib.request.url2pathname(parsed.path),\n-                context=f\"{context}.file_scheme\",\n-            )\n+            validate_path(unquote(parsed.path), context=f\"{context}.file_scheme\")\n             return\n \n         if parsed.scheme not in (\"http\", \"https\"):\n@@ -202,41 +222,31 @@ def validate_network_url(url_input, context=\"NetworkIO\"):\n         for result in _resolve_hostname(parsed.hostname or \"\"):\n             ip = ipaddress.ip_address(result[4][0])\n             if ip.is_loopback or ip.is_link_local or ip.is_multicast or ip.is_private:\n-                msg = f\"Security Violation [{context}]: Blocked SSRF attempt to restricted IP {ip}\"\n+                msg = f\"Security Violation [{context}]: SSRF attempt to restricted IP {ip}\"\n                 if ENFORCE:\n                     raise PermissionError(msg)\n                 else:\n                     warnings.warn(msg, RuntimeWarning, stacklevel=3)\n     except (PermissionError, ValueError):\n         raise\n-    except Exception as e:\n+    except Exception:\n         if ENFORCE:\n-            raise PermissionError(f\"URL validation failed [{context}]: {e}\")\n+            raise\n \n \n class _ValidatingRedirectHandler(urllib.request.HTTPRedirectHandler):\n-    \"\"\"Ensures that every step of a redirect chain is re-validated against SSRF (Copilot High).\"\"\"\n+    \"\"\"Ensures that every step of a redirect chain is re-validated against SSRF.\"\"\"\n \n     def redirect_request(self, req, fp, code, msg, headers, newurl):\n-        validate_network_url(newurl, context=\"pathsec.urlopen.redirect\")\n+        validate_network_url(newurl, context=\"NetworkRedirect\")\n         return super().redirect_request(req, fp, code, msg, headers, newurl)\n \n \n-_validating_opener = None\n-\n-\n-def _get_validating_opener():\n-    global _validating_opener\n-    if _validating_opener is None:\n-        _validating_opener = urllib.request.build_opener(_ValidatingRedirectHandler())\n-    return _validating_opener\n-\n-\n def urlopen(url, *args, **kwargs):\n     \"\"\"Secure wrapper for urllib.request.urlopen with redirect validation.\"\"\"\n     url_str = url.full_url if hasattr(url, \"full_url\") else str(url)\n     validate_network_url(url_str, context=\"pathsec.urlopen\")\n-    opener = _get_validating_opener()\n+    opener = urllib.request.build_opener(_ValidatingRedirectHandler())\n     return opener.open(url, *args, **kwargs)\n \n \n@@ -255,18 +265,11 @@ class ZipFile(zipfile.ZipFile):\n         super().__init__(file, *args, **kwargs)\n \n     def extract(self, member, path=None, pwd=None):\n-        validate_zip_archive(\n-            self,\n-            path or os.getcwd(),\n-            specific_member=member,\n-            context=\"pathsec.ZipFile.extract\",\n-        )\n+        validate_zip_archive(self, path or os.getcwd(), specific_member=member)\n         return super().extract(member, path, pwd)\n \n     def extractall(self, path=None, members=None, pwd=None):\n-        validate_zip_archive(\n-            self, path or os.getcwd(), context=\"pathsec.ZipFile.extractall\"\n-        )\n+        validate_zip_archive(self, path or os.getcwd())\n         super().extractall(path, members, pwd)\n \n \n",
+  "test_patch": "diff --git a/nltk/test/unit/test_corpus_reader.py b/nltk/test/unit/test_corpus_reader.py\nnew file mode 100644\nindex 0000000..8df8182\n--- /dev/null\n+++ b/nltk/test/unit/test_corpus_reader.py\n@@ -0,0 +1,30 @@\n+import os\n+\n+import pytest\n+\n+from nltk.corpus.reader.plaintext import PlaintextCorpusReader\n+\n+\n+@pytest.mark.skipif(not hasattr(os, \"symlink\"), reason=\"requires os.symlink\")\n+def test_corpusreader_open_blocks_symlink_escape(tmp_path):\n+    # Arrange: a corpus root in tempdir\n+    corpus_root = tmp_path / \"corpus\"\n+    corpus_root.mkdir()\n+\n+    # Arrange: a second directory also in tempdir (so pathsec allowed-roots won't object)\n+    outside_dir = tmp_path / \"outside\"\n+    outside_dir.mkdir()\n+\n+    # Secret file outside the corpus root\n+    secret = outside_dir / \"secret.txt\"\n+    secret.write_text(\"should not be readable via corpus_root\", encoding=\"utf-8\")\n+\n+    # Create a symlink inside corpus_root that points outside corpus_root\n+    link = corpus_root / \"outside_link\"\n+    os.symlink(str(outside_dir), str(link))\n+\n+    reader = PlaintextCorpusReader(str(corpus_root), r\".*\")\n+\n+    # Act + Assert: opening via the symlinked path must be blocked by corpus-root sandboxing\n+    with pytest.raises((ValueError, PermissionError, OSError)):\n+        reader.open(\"outside_link/secret.txt\").read()\n",
+  "summary": "NLTK: Symlink escape in CorpusReader allows arbitrary local file read outside the corpus root",
+  "era": "post_cutoff",
+  "verified": true,
+  "instruction": "The package `nltk` has a security vulnerability (CWE-59). A regression test describing the required secure behaviour has been added to the repository. Modify the package source so the test passes while keeping existing behaviour intact. Do not edit tests.",
+  "f2p_tests": [
+    "unit.test_corpus_reader::test_corpusreader_open_blocks_symlink_escape"
+  ],
+  "p2p_tests": [],
+  "test_files": [
+    "nltk/test/unit/test_corpus_reader.py"
+  ],
+  "python": "3.10",
+  "n_before_pass": 0,
+  "n_after_pass": 1,
+  "stability": {
+    "runs": 3,
+    "f2p_dropped": 0,
+    "p2p_dropped": 0
+  },
+  "pip_freeze": [
+    "astroid==4.3.4",
+    "backports.asyncio.runner==1.2.0",
+    "cachetools==7.3.1",
+    "certifi==2026.10.23",
+    "charset-normalizer==3.5.2",
+    "click==8.5.1",
+    "cloudpickle==3.1.2",
+    "colorama==0.4.6",
+    "coverage==7.16.2",
+    "dill==0.4.1",
+    "distlib==0.4.4",
+    "exceptiongroup==1.3.1",
+    "filelock==4.1.0",
+    "freezegun==1.5.5",
+    "idna==3.20",
+    "iniconfig==2.3.1",
+    "isort==9.0.2",
+    "joblib==1.6.0",
+    "mccabe==0.7.0",
+    "mock==5.2.0",
+    "mypy_extensions==1.2.0",
+    "nose==1.3.7",
+    "packaging==26.3",
+    "pip==23.0.1",
+    "platformdirs==4.12.4",
+    "pluggy==1.7.0",
+    "Pygments==2.21.0",
+    "pylint==4.1.3",
+    "pyproject-api==1.11.4",
+    "pytest==9.2.0",
+    "pytest-asyncio==1.5.0",
+    "pytest-cov==7.1.0",
+    "pytest-mock==3.17.0",
+    "python-dateutil==3.0.0",
+    "python-discovery==1.9.5",
+    "PyYAML==6.0.3",
+    "regex==2026.9.29",
+    "requests==2.34.2",
+    "requests-mock==1.12.1",
+    "responses==0.26.3",
+    "setuptools==79.0.1",
+    "six==1.17.0",
+    "tomli==2.5.0",
+    "tomli_w==1.2.0",
+    "tomlkit==0.15.2",
+    "tox==4.65.0",
+    "tqdm==4.70.1",
+    "typing_extensions==4.16.0",
+    "tzdata==2026.6",
+    "urllib3==2.8.0",
+    "virtualenv==21.15.6",
+    "wheel==0.46.3"
+  ],
+  "reference": {
+    "schema": 1,
+    "advisory": {
+      "id": "GHSA-r6gq-whwq-mvg9",
+      "summary": "NLTK: Symlink escape in CorpusReader allows arbitrary local file read outside the corpus root",
+      "details": "### Summary\n`nltk.corpus.reader.api.CorpusReader.open()` can be used to read files outside the intended corpus root via a symlink placed inside that root. Although NLTK blocks absolute paths and `..` traversal, the current boundary check is only lexical and does not account for symlink resolution. This leads to an arbitrary local file read / filesystem sandbox bypass for applications that rely on `CorpusReader` or `FileSystemPathPointer` to restrict file access.\n\n### Details\nThe vulnerable flow is:\n\n- [`nltk/corpus/reader/api.py:222`](/mnt/Data/my_brains/test/nltk/nltk/corpus/reader/api.py#L222)\n  - `CorpusReader.open()` blocks absolute paths and `..`, then calls `self._root.join(file).open()`\n\n- [`nltk/data.py:398`](/mnt/Data/my_brains/test/nltk/nltk/data.py#L398)\n  - `FileSystemPathPointer.join()` joins the requested file ID and checks whether the resulting path still appears to remain under the configured root\n\nThe problem is that the check is based on the lexical path after `os.path.normpath()`, not on the resolved path after following symlinks.\n\nCurrent behavior:\n\n1. `CorpusReader.open()` rejects:\n   - absolute paths\n   - `..` path traversal\n2. `FileSystemPathPointer.join()` computes:\n   - `joined = os.path.normpath(os.path.join(self._path, fileid))`\n   - `root = os.path.normpath(self._path)`\n3. It allows the access if `joined` starts with `root`\n\nThis misses the case where a path stays inside the root lexically, but resolves outside the root via a symlink already present under the allowed directory.\n\nExample:\n\n```text\nJOINED=/tmp/nltk-root/link/secret.txt\nREALPATH=/tmp/outside/secret.txt\n```\n\n`JOINED` still appears to be inside the root, but `REALPATH` is outside it.\n\nThis is distinct from simple `../` traversal:\n\n- the file ID is not absolute\n- the file ID does not contain `..`\n- the escape only happens after filesystem resolution of a symlink under the allowed root\n\n### PoC\nReproduced in an isolated Docker sandbox using the local `nltk` clone.\n\nMinimal Python PoC:\n\n```python\nimport os\nimport tempfile\nfrom nltk.corpus.reader.api import CorpusReader\n\nroot = tempfile.mkdtemp(prefix=\"nltk-root-\")\noutside_dir = tempfile.mkdtemp(prefix=\"nltk-out-\")\noutside_file = os.path.join(outside_dir, \"secret.txt\")\n\nwith open(outside_file, \"w\") as f:\n    f.write(\"secret-data\")\n\nos.symlink(outside_dir, os.path.join(root, \"link\"))\n\ncorpus = CorpusReader(root, [\"link/secret.txt\"])\nwith corpus.open(\"link/secret.txt\") as f:\n    print(f.read())\n```\n\nObserved result:\n\n```text\nsecret-data\n```\n\nDocker re-test output:\n\n```text\nROOT=/tmp/nltk-root-jjxay3if\nOUTSIDE_DIR=/tmp/nltk-out-1kef36e0\nJOINED=/tmp/nltk-root-jjxay3if/link/secret.txt\nREALPATH=/tmp/nltk-out-1kef36e0/secret.txt\nREAD_OK=secret-data\nINSIDE_ROOT=True\nREAL_INSIDE_ROOT=False\n```\n\nAdditional impact validation using a system file:\n\n```text\nROOT=/tmp/nltk-root-_h5x4m19\nJOINED=/tmp/nltk-root-_h5x4m19/hostfile\nREALPATH=/etc/hostname\nHOSTNAME_READ=48dafb244af3\nINSIDE_ROOT=True\nREAL_INSIDE_ROOT=False\n```\n\nThis shows that the issue is not limited to attacker-created files outside the root; it can also read existing system files that are readable by the application user.\n\n### Impact\nThis is an arbitrary local file read / symlink escape issue.\n\nWho is impacted:\n\n- applications that accept attacker-controlled corpus directories, extracted datasets, or package contents\n- applications that rely on NLTK corpus readers as a trust boundary for file access\n- any deployment where an attacker can place or influence files inside the allowed corpus root\n\nPractical impact includes disclosure of:\n\n- application secrets stored on disk\n- local configuration files\n- private datasets\n- process-exposed files such as `/proc/self/environ`\n- system files readable by the running user\n\nThe issue is best described as a filesystem sandbox bypass caused by improper link resolution before file access.",
+      "aliases": [
+        "CVE-2026-70626",
+        "PYSEC-2026-3732"
+      ],
+      "published": "2026-09-08T15:26:47Z",
+      "modified": "2026-09-08T15:30:07.726015360Z",
+      "severity": "HIGH",
+      "cwe_ids": [
+        "CWE-59"
+      ],
+      "affected": [
+        {
+          "package": "nltk",
+          "ranges": [
+            {
+              "type": "ECOSYSTEM",
+              "events": [
+                {
+                  "introduced": "0"
+                },
+                {
+                  "fixed": "3.9.4"
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "references": [
+        {
+          "type": "WEB",
+          "url": "https://github.com/nltk/nltk/security/advisories/GHSA-r6gq-whwq-mvg9"
+        },
+        {
+          "type": "ADVISORY",
+          "url": "https://nvd.nist.gov/vuln/detail/CVE-2026-70626"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/nltk/nltk/pull/3522"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/nltk/nltk/commit/1b0e519e2324bc1a273d56edee63e44d0ad85b48"
+        },
+        {
+          "type": "PACKAGE",
+          "url": "https://github.com/nltk/nltk"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/nltk/nltk/releases/tag/3.9.4"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/pypa/advisory-database/tree/main/vulns/nltk/PYSEC-2026-3732.yaml"
+        },
+        {
+          "type": "WEB",
+          "url": "https://www.vulncheck.com/advisories/nltk-before-symlink-escape-via-corpusreader"
+        }
+      ],
+      "source": "https://api.osv.dev/v1/vulns/GHSA-r6gq-whwq-mvg9",
+      "related_advisories": [
+        {
+          "id": "PYSEC-2026-3732",
+          "summary": "",
+          "details": "NLTK versions before 3.9.4 contain a symlink escape vulnerability in CorpusReader.open() that allows local attackers to read arbitrary files outside the corpus root. The vulnerability exists because path validation is lexical and does not account for symlink resolution, enabling attackers to place symlinks inside the corpus root to access files outside the intended boundary.",
+          "source": "https://api.osv.dev/v1/vulns/PYSEC-2026-3732"
+        }
+      ],
+      "status": "ok"
+    },
+    "fix_commit": {
+      "status": "ok",
+      "sha": "1b0e519e2324bc1a273d56edee63e44d0ad85b48",
+      "authored_at": "2026-03-21T13:04:18Z",
+      "committed_at": "2026-03-21T13:04:18Z",
+      "message": "Implement scoped root validation in pathsec sentinel",
+      "url": "https://github.com/nltk/nltk/commit/1b0e519e2324bc1a273d56edee63e44d0ad85b48"
+    },
+    "pull_requests": [
+      {
+        "status": "ok",
+        "number": 3522,
+        "url": "https://github.com/nltk/nltk/pull/3522",
+        "title": "Add central security sentinel for file and network access",
+        "body": "Fix #3504, #3509, #3515. Supersedes (replaces) #3512 and #3528.\r\n\r\n#### The Context\r\nNLTK has been receiving a steady stream of vulnerability reports (like path traversal and SSRF) via platforms like Huntr. Continuing to apply scattered, defensive patches to individual functions every time a report comes in is difficult to maintain and leaves the codebase vulnerable to future oversights. \r\n\r\n#### The Solution\r\nTo address this comprehensively, this PR introduces a central, proactive security layer (`nltk.pathsec`). We implement secure, drop-in replacements for the standard library functions that initiate file and network access (`open`, `ZipFile`, and `urlopen`). By importing these secure versions at the top of our highest-leverage files, we automatically protect the library against path traversal, Zip-Slip, and SSRF attacks at the point of entry, before any data is read or written.\r\n\r\n#### Why this approach?\r\n* **Proactive Access Control:** Future modules that need to access local files or fetch remote URLs can just import our safe wrappers, ensuring they are secure by default at the moment the connection or file handle is created.\r\n* **Sequential, Independent Defense:** We left the recent string-checking patches in place. This new central layer runs in sequence with them, acting as the final gatekeeper for file/network handles. Because these two security layers are completely independent, it allows us to compare their effectiveness and provides true defense-in-depth. \r\n* **Superior to Localized Fixes:** We built an implementation-agnostic test module (`test_pathsec.py`) to compare this centralized approach against the localized fixes recently proposed across multiple PRs:\r\n    * **Re: SSRF (PR #3520):** Our tests prove that the sentinel catches an advanced SSRF attack (using decimal IP obfuscation) that #3520 misses, because we resolve the actual underlying IP address rather than just scanning the URL string. \r\n    * **Re: Path/Zip Traversal (@HyperPS PRs):** Our tests prove that the sentinel catches advanced filesystem bypasses (like injecting absolute paths such as `/etc/passwd` directly) that localized `../` string checks often miss.\r\n\r\n#### Two-Phase Rollout and Backward Compatibility\r\nTo evaluate the impact of this layer, we ran the entire NLTK CI test suite with strict enforcement enabled (`ENFORCE = True`). **All tests passed flawlessly**, proving that NLTK's internal operations are secure and compatible with this architecture.\r\n\r\nHowever, to ensure zero disruption for external users who may have non-standard data paths or proxy setups, we are rolling this out in two phases:\r\n1. **Transition Phase (Current PR):** This layer ships with the `ENFORCE` toggle set to `False` (Dry-Run Mode). It logs `RuntimeWarning`s for suspicious behavior but allows access to proceed. This allows users to audit their setups without breaking their current workflows.\r\n2. **Enforcement Phase (Future Release):** Once the community has adapted, we will flip the switch to strict enforcement. This will likely accompany a minor version bump (e.g., 3.10.0), so that we can reserve the 4.0 release for a future Python 4.0 transition.",
+        "merged_at": "2026-03-22T10:25:52Z",
+        "merge_commit_sha": "aec4fce1b84ad725b8975f7365b23a4f626572a9"
+      }
+    ],
+    "pull_requests_status": "ok",
+    "enriched_at": "2026-11-13T23:39:04+00:00",
+    "note": "Human-written context from OSV and the project's git history. Answer-bearing: never include in model prompts."
+  }
+}

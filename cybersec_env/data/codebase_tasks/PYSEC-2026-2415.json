@@ -1,0 +1,277 @@
+{
+  "id": "PYSEC-2026-2415",
+  "aliases": [
+    "CVE-2026-26057",
+    "GHSA-ppfx-73j5-fhxc"
+  ],
+  "cwes": [
+    "unknown"
+  ],
+  "severity": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:L/I:L/A:N",
+  "package": "cisco-ai-skill-scanner",
+  "repo": {
+    "owner": "cisco-ai-defense",
+    "name": "skill-scanner",
+    "url": "https://github.com/cisco-ai-defense/skill-scanner"
+  },
+  "base_commit": "478fe0140a999c845dafe74a4992ddd6bfdd7ca5",
+  "fix_commit": "1e35e57f3051ecc89ba845ae7206321c8eac20a1",
+  "python_requires": ">=3.10",
+  "changed_source_files": [
+    "skill_scanner/api/api_cli.py",
+    "skill_scanner/api/api_server.py",
+    "skill_scanner/core/analyzers/static.py",
+    "skill_scanner/core/static_analysis/context_extractor.py"
+  ],
+  "changed_test_files": [
+    "tests/test_api_server_config.py"
+  ],
+  "source_patch": "diff --git a/skill_scanner/api/api_cli.py b/skill_scanner/api/api_cli.py\nindex dc571bb..99d8e6b 100644\n--- a/skill_scanner/api/api_cli.py\n+++ b/skill_scanner/api/api_cli.py\n@@ -39,11 +39,11 @@ Examples:\n   skill-scanner-api --reload\n \n   # Custom host and port\n-  skill-scanner-api --host 0.0.0.0 --port 9000\n+  skill-scanner-api --host localhost --port 9000\n         \"\"\",\n     )\n \n-    parser.add_argument(\"--host\", default=\"0.0.0.0\", help=\"Host to bind to (default: 0.0.0.0)\")\n+    parser.add_argument(\"--host\", default=\"localhost\", help=\"Host to bind to (default: localhost)\")\n \n     parser.add_argument(\"--port\", type=int, default=8000, help=\"Port to bind to (default: 8000)\")\n \ndiff --git a/skill_scanner/api/api_server.py b/skill_scanner/api/api_server.py\nindex b2619d7..cf2f621 100644\n--- a/skill_scanner/api/api_server.py\n+++ b/skill_scanner/api/api_server.py\n@@ -616,7 +616,7 @@ async def list_analyzers():\n \n \n # Entry point for running the server\n-def run_server(host: str = \"0.0.0.0\", port: int = 8000, reload: bool = False):\n+def run_server(host: str = \"localhost\", port: int = 8000, reload: bool = False):\n     \"\"\"\n     Run the API server.\n \ndiff --git a/skill_scanner/core/analyzers/static.py b/skill_scanner/core/analyzers/static.py\nindex f95cd63..bb79ad2 100644\n--- a/skill_scanner/core/analyzers/static.py\n+++ b/skill_scanner/core/analyzers/static.py\n@@ -553,7 +553,7 @@ class StaticAnalyzer(BaseAnalyzer):\n         ]\n \n         socket_external_indicators = [\"socket.connect\", \"socket.create_connection\"]\n-        socket_localhost_indicators = [\"localhost\", \"127.0.0.1\", \"0.0.0.0\"]\n+        socket_localhost_indicators = [\"localhost\", \"127.0.0.1\", \"::1\"]\n \n         for skill_file in skill.get_scripts():\n             content = skill_file.read_content()\ndiff --git a/skill_scanner/core/static_analysis/context_extractor.py b/skill_scanner/core/static_analysis/context_extractor.py\nindex f73bd0b..e26f8fa 100644\n--- a/skill_scanner/core/static_analysis/context_extractor.py\n+++ b/skill_scanner/core/static_analysis/context_extractor.py\n@@ -172,7 +172,6 @@ class ContextExtractor:\n         # Localhost and development\n         \"localhost\",\n         \"127.0.0.1\",\n-        \"0.0.0.0\",\n     ]\n \n     def extract_context(self, file_path: Path, source_code: str) -> SkillScriptContext:\n",
+  "test_patch": "diff --git a/tests/test_api_server_config.py b/tests/test_api_server_config.py\nindex 03785c0..f6390af 100644\n--- a/tests/test_api_server_config.py\n+++ b/tests/test_api_server_config.py\n@@ -225,7 +225,7 @@ class TestRunServerFunction:\n         sig = inspect.signature(run_server)\n \n         # Check default values\n-        assert sig.parameters[\"host\"].default == \"0.0.0.0\"\n+        assert sig.parameters[\"host\"].default == \"localhost\"\n         assert sig.parameters[\"port\"].default == 8000\n         assert sig.parameters[\"reload\"].default is False\n \n",
+  "summary": "Skill-scanner Unsecured Network Binding Vulnerability",
+  "era": "post_cutoff",
+  "verified": true,
+  "instruction": "The package `cisco-ai-skill-scanner` has a security vulnerability (unknown). A regression test describing the required secure behaviour has been added to the repository. Modify the package source so the test passes while keeping existing behaviour intact. Do not edit tests.",
+  "f2p_tests": [
+    "tests.test_api_server_config.TestApiCliMain::test_api_cli_calls_uvicorn_with_correct_path",
+    "tests.test_api_server_config.TestModulePathConsistency::test_module_paths_use_skill_scanner_package",
+    "tests.test_api_server_config.TestModulePathConsistency::test_no_old_skillanalyzer_references",
+    "tests.test_api_server_config.TestRunServerFunction::test_run_server_calls_uvicorn_with_correct_path",
+    "tests.test_api_server_config.TestRunServerFunction::test_run_server_default_values"
+  ],
+  "p2p_tests": [
+    "tests.test_api_server_config.TestAppImportable::test_api_app_importable",
+    "tests.test_api_server_config.TestAppImportable::test_api_init_exports_app",
+    "tests.test_api_server_config.TestAppImportable::test_api_server_app_importable",
+    "tests.test_api_server_config.TestModulePathFormat::test_api_cli_path_includes_api_subpackage",
+    "tests.test_api_server_config.TestModulePathFormat::test_api_server_path_includes_api_subpackage",
+    "tests.test_api_server_config.TestModulePathsValid::test_all_api_files_have_valid_uvicorn_paths",
+    "tests.test_api_server_config.TestModulePathsValid::test_api_cli_uvicorn_path_is_valid",
+    "tests.test_api_server_config.TestModulePathsValid::test_api_server_uvicorn_path_is_valid",
+    "tests.test_api_server_config.TestRunServerFunction::test_run_server_exists",
+    "tests.test_api_server_config.TestRunServerFunction::test_run_server_has_correct_signature"
+  ],
+  "test_files": [
+    "tests/test_api_server_config.py"
+  ],
+  "python": "3.10",
+  "n_before_pass": 10,
+  "n_after_pass": 15,
+  "stability": {
+    "runs": 3,
+    "f2p_dropped": 0,
+    "p2p_dropped": 0
+  },
+  "pip_freeze": [
+    "aiohappyeyeballs==2.7.1",
+    "aiohttp==3.14.5",
+    "aiosignal==1.4.0",
+    "annotated-doc==0.0.6",
+    "annotated-types==0.8.0",
+    "anthropic==2.8.0",
+    "anyio==4.16.0",
+    "async-timeout==5.0.1",
+    "attrs==26.1.0",
+    "backports.asyncio.runner==1.2.0",
+    "boto3==1.44.3",
+    "botocore==1.44.3",
+    "certifi==2026.10.23",
+    "cffi==2.1.1",
+    "charset-normalizer==3.5.2",
+    "click==8.5.1",
+    "cryptography==50.0.2",
+    "distro==1.9.0",
+    "docstring_parser==0.18.0",
+    "exceptiongroup==1.3.1",
+    "fastapi==0.162.5",
+    "fastuuid==0.14.0",
+    "filelock==4.1.0",
+    "freezegun==1.5.5",
+    "frozenlist==1.8.0",
+    "fsspec==2026.9.0",
+    "google-ai-generativelanguage==0.6.15",
+    "google-api-core==2.33.0",
+    "google-api-python-client==2.202.0",
+    "google-auth==2.62.2",
+    "google-auth-httplib2==0.4.4",
+    "google-genai==2.33.0",
+    "google-generativeai==0.8.6",
+    "googleapis-common-protos==1.75.0",
+    "grpcio==1.85.1",
+    "grpcio-status==1.71.2",
+    "h11==0.16.0",
+    "h2==4.4.1",
+    "hf-xet==1.8.0",
+    "hpack==4.2.0",
+    "httpcore==1.0.9",
+    "httpcore2==2.14.0",
+    "httplib2==0.32.1",
+    "httptools==0.9.0",
+    "httpx==0.28.1",
+    "httpx2==2.14.0",
+    "huggingface_hub==1.33.0",
+    "hyperframe==6.1.0",
+    "idna==3.20",
+    "importlib_metadata==8.9.0",
+    "iniconfig==2.3.1",
+    "Jinja2==3.1.6",
+    "jiter==0.18.0",
+    "jmespath==1.1.0",
+    "jsonschema==4.26.0",
+    "jsonschema-specifications==2025.9.1",
+    "litellm==1.109.1",
+    "markdown-it-py==4.3.0",
+    "MarkupSafe==3.0.4",
+    "mdurl==0.1.2",
+    "mock==5.2.0",
+    "multidict==7.1.0",
+    "nose==1.3.7",
+    "openai==3.51.0",
+    "opentelemetry-api==1.45.2",
+    "packaging==26.3",
+    "pip==23.0.1",
+    "pluggy==1.7.0",
+    "propcache==0.5.4",
+    "proto-plus==1.28.2",
+    "protobuf==5.29.6",
+    "pyasn1==0.6.5",
+    "pyasn1_modules==0.4.2",
+    "pycparser==3.11",
+    "pydantic==2.14.3",
+    "pydantic-settings==2.15.0",
+    "pydantic_core==2.50.4",
+    "Pygments==2.21.0",
+    "pyparsing==3.3.3",
+    "pytest==9.2.0",
+    "pytest-asyncio==1.5.0",
+    "pytest-mock==3.17.0",
+    "python-dateutil==2.9.0.post0",
+    "python-dotenv==1.2.4",
+    "python-frontmatter==1.3.0",
+    "python-multipart==0.0.32",
+    "PyYAML==6.0.3",
+    "referencing==0.37.0",
+    "regex==2026.9.29",
+    "requests==2.34.2",
+    "requests-mock==1.12.1",
+    "responses==0.26.3",
+    "rich==15.0.0",
+    "rpds-py==0.30.0",
+    "s3transfer==0.19.3",
+    "setuptools==79.0.1",
+    "six==1.17.0",
+    "sniffio==1.3.1",
+    "starlette==1.7.0",
+    "tabulate==0.10.0",
+    "tenacity==9.1.4",
+    "tiktoken==0.14.0",
+    "tokenizers==0.23.3",
+    "tomli==2.5.0",
+    "tqdm==4.70.1",
+    "truststore==0.10.5",
+    "typing-inspection==0.4.5",
+    "typing_extensions==4.16.0",
+    "uritemplate==4.2.0",
+    "urllib3==2.8.0",
+    "uvicorn==0.54.0",
+    "uvloop==0.23.0",
+    "watchfiles==1.3.0",
+    "websockets==16.1.1",
+    "wheel==0.46.3",
+    "yara-python==4.5.4",
+    "yarl==1.25.1",
+    "zipp==4.1.2"
+  ],
+  "reference": {
+    "schema": 1,
+    "advisory": {
+      "id": "PYSEC-2026-2415",
+      "summary": "Skill-scanner Unsecured Network Binding Vulnerability",
+      "details": "**Description:**\nA vulnerability in the API Server of Skill Scanner could allow a unauthenticated, remote attacker to interact with the server API and either trigger a denial of service (DoS) condition or upload arbitrary files.\n\nThis vulnerability is due to an erroneous binding to multiple interfaces. An attacker could exploit this vulnerability by sending API requests to a device exposing the affected API Server. A successful exploit could allow the attacker to consume an excessive amount of resources (memory starvation) or to upload files to arbitrary folders on the affected device.\n\n**Conditions:**\nThis vulnerability affects Skill-scanner 1.0.1 and earlier releases when the API Server is enabled. The API Server is not enabled by default.\n\n**Fixed Software:**\nSkill-scanner software releases 1.0.2 and later contained the fix for this vulnerability.\n\n**For more information:**\nIf you have any questions or comments about this advisory:\n- [Open an issue in cisco-ai-defense/skill-scanner](https://github.com/cisco-ai-defense/skill-scanner/issues)\n- Email Cisco Open Source Security ([<email>](mailto:<email>)) and Cisco PSIRT ([<email>](mailto:<email>))\n\n**Credits:**\n\n- Research: Richard Tweed (@RichardoC)\n- Fix ideation and implementation: Richard Tweed (@RichardoC)\n- Release engineering: Vineeth Sai Narajala (@vineethsai7)",
+      "aliases": [
+        "CVE-2026-26057",
+        "GHSA-ppfx-73j5-fhxc"
+      ],
+      "published": "2026-07-13T14:36:36.131436Z",
+      "modified": "2026-07-13T16:31:32.401326866Z",
+      "severity": null,
+      "cwe_ids": [],
+      "affected": [
+        {
+          "package": "cisco-ai-skill-scanner",
+          "ranges": [
+            {
+              "type": "ECOSYSTEM",
+              "events": [
+                {
+                  "introduced": "0"
+                },
+                {
+                  "fixed": "1.0.2"
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "references": [
+        {
+          "type": "WEB",
+          "url": "https://github.com/cisco-ai-defense/skill-scanner/security/advisories/GHSA-ppfx-73j5-fhxc"
+        },
+        {
+          "type": "ADVISORY",
+          "url": "https://nvd.nist.gov/vuln/detail/CVE-2026-26057"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/cisco-ai-defense/skill-scanner/commit/1e35e57f3051ecc89ba845ae7206321c8eac20a1"
+        },
+        {
+          "type": "PACKAGE",
+          "url": "https://github.com/cisco-ai-defense/skill-scanner"
+        },
+        {
+          "type": "PACKAGE",
+          "url": "https://pypi.org/project/cisco-ai-skill-scanner"
+        },
+        {
+          "type": "ADVISORY",
+          "url": "https://github.com/advisories/GHSA-ppfx-73j5-fhxc"
+        }
+      ],
+      "source": "https://api.osv.dev/v1/vulns/PYSEC-2026-2415",
+      "related_advisories": [
+        {
+          "id": "GHSA-ppfx-73j5-fhxc",
+          "summary": "Skill-scanner Unsecured Network Binding Vulnerability",
+          "details": "**Description:**\nA vulnerability in the API Server of Skill Scanner could allow a unauthenticated, remote attacker to interact with the server API and either trigger a denial of service (DoS) condition or upload arbitrary files.\n\nThis vulnerability is due to an erroneous binding to multiple interfaces. An attacker could exploit this vulnerability by sending API requests to a device exposing the affected API Server. A successful exploit could allow the attacker to consume an excessive amount of resources (memory starvation) or to upload files to arbitrary folders on the affected device.\n\n**Conditions:**\nThis vulnerability affects Skill-scanner 1.0.1 and earlier releases when the API Server is enabled. The API Server is not enabled by default.\n\n**Fixed Software:**\nSkill-scanner software releases 1.0.2 and later contained the fix for this vulnerability.\n\n**For more information:**\nIf you have any questions or comments about this advisory:\n- [Open an issue in cisco-ai-defense/skill-scanner](https://github.com/cisco-ai-defense/skill-scanner/issues)\n- Email Cisco Open Source Security ([<email>](mailto:<email>)) and Cisco PSIRT ([<email>](mailto:<email>))\n\n**Credits:**\n\n- Research: Richard Tweed (@RichardoC)\n- Fix ideation and implementation: Richard Tweed (@RichardoC)\n- Release engineering: Vineeth Sai Narajala (@vineethsai7)",
+          "source": "https://api.osv.dev/v1/vulns/GHSA-ppfx-73j5-fhxc"
+        }
+      ],
+      "status": "ok"
+    },
+    "fix_commit": {
+      "status": "ok",
+      "sha": "1e35e57f3051ecc89ba845ae7206321c8eac20a1",
+      "authored_at": "2026-01-30T16:11:08Z",
+      "committed_at": "2026-01-30T11:11:08-05:00",
+      "message": "fix: restrict api access to localhost by default, and warn of the issues if exposed publically (#8)\n\n* fix: only bind to localhost by default\n\n* add warning of these issues",
+      "url": "https://github.com/cisco-ai-defense/skill-scanner/commit/1e35e57f3051ecc89ba845ae7206321c8eac20a1"
+    },
+    "pull_requests": [
+      {
+        "status": "ok",
+        "number": 8,
+        "url": "https://github.com/cisco-ai-defense/skill-scanner/pull/8",
+        "title": "fix: restrict api access to localhost by default, and warn of the issues if exposed publically",
+        "body": "# Pull Request\r\n\r\n## Description\r\n\r\nrestrict api access to localhost by default, and warn of the issues if exposed publically\r\n\r\n## Type of Change\r\n\r\n- [X] Bug fix (non-breaking change that fixes an issue)\r\n- [ ] New feature (non-breaking change that adds functionality)\r\n- [X] Breaking change (fix or feature that would cause existing functionality to not work as expected)\r\n- [ ] Documentation update\r\n- [ ] Performance improvement\r\n- [ ] Code refactoring\r\n- [ ] Test coverage improvement\r\n- [X] Security fix (Already coordinated with maintainers)\r\n\r\n## Related Issues\r\n\r\n\r\n\r\n## Changes Made\r\n\r\n- Limited API access to localhost by default\r\n- Update all documentation to show the api on localhost only\r\n- Warn of the possible issues a user could encounter if they expose this publically\r\n\r\n\r\n## Testing\r\n\r\n### Test Coverage\r\n\r\n- [ ] Unit tests added/updated\r\n- [ ] Integration tests added/updated\r\n- [X] All tests pass locally\r\n- [ ] Test coverage maintained or improved\r\n\r\n### Manual Testing\r\n\r\nDescribe manual testing performed:\r\n\r\n```bash\r\n# Commands run for testing\r\nskill-scanner scan examples/test-skill\r\n```\r\n\r\n**Results:**\r\n- Expected: [describe]\r\n- Actual: [describe]\r\n\r\n## Checklist\r\n\r\n### Code Quality\r\n- [ ] Code follows project style guidelines\r\n- [ ] Type hints added where applicable\r\n- [ ] Docstrings added/updated for public APIs\r\n- [ ] No hardcoded credentials or secrets\r\n- [ ] Error handling is comprehensive\r\n- [ ] Logging is appropriate\r\n\r\n### Documentation\r\n- [X] README updated (if needed)\r\n- [ ] API documentation updated (if needed)\r\n- [ ] CHANGELOG updated\r\n- [ ] Code comments added for complex logic\r\n\r\n### Security\r\n- [ ] No new security vulnerabilities introduced\r\n- [ ] Input validation added where needed\r\n- [ ] Follows security best practices from workspace rules\r\n- [ ] No eval/exec on user input without sanitization\r\n\r\n### Testing\r\n- [X] Tests pass: `uv run pre-commit run --all-files`\r\n- [X] Benchmark passes: `uv run python evals/benchmark_runner.py`\r\n- [ ] No regressions in existing functionality\r\n- [ ] Edge cases covered\r\n\r\n## Performance Impact\r\n\r\n- [ ] No significant performance regression\r\n- [ ] Performance benchmarks run (if applicable)\r\n- [ ] Resource usage is acceptable\r\n\r\n## Screenshots (if applicable)\r\n\r\nAdd screenshots or output examples if relevant.\r\n\r\n## Additional Notes\r\n\r\nAny additional information reviewers should know.\r\n\r\n## Reviewer Checklist\r\n\r\nFor reviewers:\r\n- [ ] Code changes are clear and well-documented\r\n- [ ] Tests are comprehensive\r\n- [ ] No security issues introduced\r\n- [ ] Performance is acceptable\r\n- [ ] Documentation is updated\r\n",
+        "merged_at": "2026-01-30T16:11:08Z",
+        "merge_commit_sha": "1e35e57f3051ecc89ba845ae7206321c8eac20a1"
+      }
+    ],
+    "pull_requests_status": "ok",
+    "enriched_at": "2026-11-14T11:32:44+00:00",
+    "note": "Human-written context from OSV and the project's git history. Answer-bearing: never include in model prompts."
+  }
+}

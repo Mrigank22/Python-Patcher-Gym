@@ -1,0 +1,369 @@
+{
+  "id": "GHSA-962m-m8jw-8wrr",
+  "aliases": [
+    "CVE-2021-32633",
+    "GHSA-5pr9-v234-jw36",
+    "PYSEC-2021-88"
+  ],
+  "cwes": [
+    "CWE-22"
+  ],
+  "severity": "HIGH",
+  "package": "zope",
+  "repo": {
+    "owner": "zopefoundation",
+    "name": "Zope",
+    "url": "https://github.com/zopefoundation/Zope"
+  },
+  "base_commit": "1746d5affee450a6b95262ce217fd80328e4c62c",
+  "fix_commit": "1f8456bf1f908ea46012537d52bd7e752a532c91",
+  "python_requires": ">= 3.6",
+  "changed_source_files": [
+    "src/Products/PageTemplates/Expressions.py",
+    "src/Products/PageTemplates/expression.py"
+  ],
+  "changed_test_files": [
+    "src/Products/PageTemplates/tests/input/CheckPathTraverse.html",
+    "src/Products/PageTemplates/tests/output/CheckPathTraverse.html",
+    "src/Products/PageTemplates/tests/testChameleonTalesExpressions.py",
+    "src/Products/PageTemplates/tests/testExpressions.py",
+    "src/Products/PageTemplates/tests/testHTMLTests.py"
+  ],
+  "source_patch": "diff --git a/src/Products/PageTemplates/Expressions.py b/src/Products/PageTemplates/Expressions.py\nindex 2a53839..66a748e 100644\n--- a/src/Products/PageTemplates/Expressions.py\n+++ b/src/Products/PageTemplates/Expressions.py\n@@ -17,6 +17,7 @@ for Python expressions, string literals, and paths.\n \"\"\"\n \n import logging\n+import warnings\n \n import OFS.interfaces\n from AccessControl import safe_builtins\n@@ -74,6 +75,14 @@ def boboAwareZopeTraverse(object, path_items, econtext):\n \n     while path_items:\n         name = path_items.pop()\n+\n+        if name == '_':\n+            warnings.warn('Traversing to the name `_` is deprecated '\n+                          'and will be removed in Zope 6.',\n+                          DeprecationWarning)\n+        elif name.startswith('_'):\n+            raise NotFound(name)\n+\n         if OFS.interfaces.ITraversable.providedBy(object):\n             object = object.restrictedTraverse(name)\n         else:\ndiff --git a/src/Products/PageTemplates/expression.py b/src/Products/PageTemplates/expression.py\nindex f651322..bca0864 100644\n--- a/src/Products/PageTemplates/expression.py\n+++ b/src/Products/PageTemplates/expression.py\n@@ -1,5 +1,6 @@\n \"\"\"``chameleon.tales`` expressions.\"\"\"\n \n+import warnings\n from ast import NodeTransformer\n from ast import parse\n \n@@ -61,8 +62,16 @@ class BoboAwareZopeTraverse:\n \n         while path_items:\n             name = path_items.pop()\n+\n+            if name == '_':\n+                warnings.warn('Traversing to the name `_` is deprecated '\n+                              'and will be removed in Zope 6.',\n+                              DeprecationWarning)\n+            elif name.startswith('_'):\n+                raise NotFound(name)\n+\n             if ITraversable.providedBy(base):\n-                base = getattr(base, cls.traverseMethod)(name)\n+                base = getattr(base, cls.traverse_method)(name)\n             else:\n                 base = traversePathElement(base, name, path_items,\n                                            request=request)\n",
+  "test_patch": "diff --git a/src/Products/PageTemplates/tests/input/CheckPathTraverse.html b/src/Products/PageTemplates/tests/input/CheckPathTraverse.html\nnew file mode 100644\nindex 0000000..cd47c46\n--- /dev/null\n+++ b/src/Products/PageTemplates/tests/input/CheckPathTraverse.html\n@@ -0,0 +1,5 @@\n+<html>\n+<body>\n+   <div tal:content=\"context/laf\"></div>\n+</body>\n+</html>\ndiff --git a/src/Products/PageTemplates/tests/output/CheckPathTraverse.html b/src/Products/PageTemplates/tests/output/CheckPathTraverse.html\nnew file mode 100644\nindex 0000000..09c1005\n--- /dev/null\n+++ b/src/Products/PageTemplates/tests/output/CheckPathTraverse.html\n@@ -0,0 +1,5 @@\n+<html>\n+<body>\n+   <div>ok</div>\n+</body>\n+</html>\ndiff --git a/src/Products/PageTemplates/tests/testChameleonTalesExpressions.py b/src/Products/PageTemplates/tests/testChameleonTalesExpressions.py\nindex aa71d65..fd25a55 100644\n--- a/src/Products/PageTemplates/tests/testChameleonTalesExpressions.py\n+++ b/src/Products/PageTemplates/tests/testChameleonTalesExpressions.py\n@@ -1,3 +1,5 @@\n+import unittest\n+\n from ..expression import getEngine\n from . import testHTMLTests\n \n@@ -19,3 +21,8 @@ class ChameleonTalesExpressionTests(testHTMLTests.HTMLTests):\n     #   expressions (e.g. the ``zope.tales`` ``not`` expression\n     #   returns ``int``, that of ``chameleon.tales`` ``bool``\n     PREFIX = \"CH_\"\n+\n+    @unittest.skip('The test in the base class relies on a Zope context with'\n+                   ' the \"random\" module available in expressions')\n+    def test_underscore_traversal(self):\n+        pass\ndiff --git a/src/Products/PageTemplates/tests/testExpressions.py b/src/Products/PageTemplates/tests/testExpressions.py\nindex d2cb167..f877cfb 100644\n--- a/src/Products/PageTemplates/tests/testExpressions.py\n+++ b/src/Products/PageTemplates/tests/testExpressions.py\n@@ -1,6 +1,8 @@\n import unittest\n+import warnings\n \n from AccessControl import safe_builtins\n+from zExceptions import NotFound\n from zope.component.testing import PlacelessSetup\n \n \n@@ -106,8 +108,12 @@ class EngineTestsBase(PlacelessSetup):\n         self.assertTrue(ec.evaluate('x | nothing') is None)\n \n     def test_evaluate_dict_key_as_underscore(self):\n+        # Traversing to the name `_` will raise a DeprecationWarning\n+        # because it will go away in Zope 6.\n         ec = self._makeContext()\n-        self.assertEqual(ec.evaluate('d/_'), 'under')\n+        with warnings.catch_warnings():\n+            warnings.simplefilter('ignore')\n+            self.assertEqual(ec.evaluate('d/_'), 'under')\n \n     def test_evaluate_dict_with_key_from_expansion(self):\n         ec = self._makeContext()\n@@ -220,6 +226,19 @@ class UntrustedEngineTests(EngineTestsBase, unittest.TestCase):\n         ec = self._makeContext()\n         self.assertIs(ec.evaluate('nocall: list'), safe_builtins[\"list\"])\n \n+    def test_underscore_traversal(self):\n+        # Prevent traversal to names starting with an underscore (_)\n+        ec = self._makeContext()\n+\n+        with self.assertRaises(NotFound):\n+            ec.evaluate(\"context/__class__\")\n+\n+        with self.assertRaises(NotFound):\n+            ec.evaluate(\"nocall: random/_itertools/repeat\")\n+\n+        with self.assertRaises(NotFound):\n+            ec.evaluate(\"random/_itertools/repeat/foobar\")\n+\n \n class TrustedEngineTests(EngineTestsBase, unittest.TestCase):\n \ndiff --git a/src/Products/PageTemplates/tests/testHTMLTests.py b/src/Products/PageTemplates/tests/testHTMLTests.py\nindex e113095..79ee58b 100644\n--- a/src/Products/PageTemplates/tests/testHTMLTests.py\n+++ b/src/Products/PageTemplates/tests/testHTMLTests.py\n@@ -26,6 +26,7 @@ from Products.PageTemplates.unicodeconflictresolver import \\\n     DefaultUnicodeEncodingConflictResolver\n from Products.PageTemplates.unicodeconflictresolver import \\\n     PreferredCharsetResolver\n+from zExceptions import NotFound\n from zope.component import provideUtility\n from zope.traversing.adapters import DefaultTraversable\n \n@@ -155,6 +156,15 @@ class HTMLTests(zope.component.testing.PlacelessSetup, unittest.TestCase):\n     def testPathAlt(self):\n         self.assert_expected(self.folder.t, 'CheckPathAlt.html')\n \n+    def testPathTraverse(self):\n+        # need to perform this test with a \"real\" folder\n+        from OFS.Folder import Folder\n+        f = self.folder\n+        self.folder = Folder()\n+        self.folder.t, self.folder.laf = f.t, f.laf\n+        self.folder.laf.write('ok')\n+        self.assert_expected(self.folder.t, 'CheckPathTraverse.html')\n+\n     def testBatchIteration(self):\n         self.assert_expected(self.folder.t, 'CheckBatchIteration.html')\n \n@@ -207,3 +217,18 @@ class HTMLTests(zope.component.testing.PlacelessSetup, unittest.TestCase):\n         provideUtility(PreferredCharsetResolver)\n         t = PageTemplate()\n         self.assert_expected(t, 'UnicodeResolution.html')\n+\n+    def test_underscore_traversal(self):\n+        t = self.folder.t\n+\n+        t.write('<p tal:define=\"p context/__class__\" />')\n+        with self.assertRaises(NotFound):\n+            t()\n+\n+        t.write('<p tal:define=\"p nocall: random/_itertools/repeat\"/>')\n+        with self.assertRaises(NotFound):\n+            t()\n+\n+        t.write('<p tal:content=\"random/_itertools/repeat/foobar\"/>')\n+        with self.assertRaises(NotFound):\n+            t()\n",
+  "summary": "Duplicate Advisory: Path Traversal in Zope",
+  "era": "legacy",
+  "verified": true,
+  "instruction": "The package `zope` has a security vulnerability (CWE-22). A regression test describing the required secure behaviour has been added to the repository. Modify the package source so the test passes while keeping existing behaviour intact. Do not edit tests.",
+  "f2p_tests": [
+    "src.Products.PageTemplates.tests.testChameleonTalesExpressions.ChameleonTalesExpressionTests::testPathTraverse",
+    "src.Products.PageTemplates.tests.testExpressions.UntrustedEngineTests::test_underscore_traversal",
+    "src.Products.PageTemplates.tests.testHTMLTests.HTMLTests::test_underscore_traversal"
+  ],
+  "p2p_tests": [
+    "src.Products.PageTemplates.tests.testChameleonTalesExpressions.ChameleonTalesExpressionTests::testBadExpression",
+    "src.Products.PageTemplates.tests.testChameleonTalesExpressions.ChameleonTalesExpressionTests::testI18nTranslate",
+    "src.Products.PageTemplates.tests.testChameleonTalesExpressions.ChameleonTalesExpressionTests::testImportOldStyleClass",
+    "src.Products.PageTemplates.tests.testChameleonTalesExpressions.ChameleonTalesExpressionTests::testPathNothing",
+    "src.Products.PageTemplates.tests.testChameleonTalesExpressions.ChameleonTalesExpressionTests::testReplaceWithNothing",
+    "src.Products.PageTemplates.tests.testChameleonTalesExpressions.ChameleonTalesExpressionTests::testStringExpressions",
+    "src.Products.PageTemplates.tests.testChameleonTalesExpressions.ChameleonTalesExpressionTests::testWithXMLHeader",
+    "src.Products.PageTemplates.tests.testChameleonTalesExpressions.ChameleonTalesExpressionTests::test_1",
+    "src.Products.PageTemplates.tests.testChameleonTalesExpressions.ChameleonTalesExpressionTests::test_2",
+    "src.Products.PageTemplates.tests.testChameleonTalesExpressions.ChameleonTalesExpressionTests::test_3",
+    "src.Products.PageTemplates.tests.testChameleonTalesExpressions.ChameleonTalesExpressionTests::test_unicode_conflict_resolution",
+    "src.Products.PageTemplates.tests.testExpressions.TrustedEngineTests::test_access_iterator_from_python_expression",
+    "src.Products.PageTemplates.tests.testExpressions.TrustedEngineTests::test_builtin_in_path_expr",
+    "src.Products.PageTemplates.tests.testExpressions.TrustedEngineTests::test_compile",
+    "src.Products.PageTemplates.tests.testExpressions.TrustedEngineTests::test_defer_expression_returns_wrapper",
+    "src.Products.PageTemplates.tests.testExpressions.TrustedEngineTests::test_empty_path_expression_explicit",
+    "src.Products.PageTemplates.tests.testExpressions.TrustedEngineTests::test_empty_path_expression_explicit_with_trailing_whitespace",
+    "src.Products.PageTemplates.tests.testExpressions.TrustedEngineTests::test_empty_path_expression_implicit",
+    "src.Products.PageTemplates.tests.testExpressions.TrustedEngineTests::test_empty_path_expression_implicit_with_trailing_whitespace",
+    "src.Products.PageTemplates.tests.testExpressions.TrustedEngineTests::test_evaluate_alternative_first_missing",
+    "src.Products.PageTemplates.tests.testExpressions.TrustedEngineTests::test_evaluate_dict_key_as_underscore",
+    "src.Products.PageTemplates.tests.testExpressions.TrustedEngineTests::test_evaluate_dict_with_key_from_expansion",
+    "src.Products.PageTemplates.tests.testExpressions.TrustedEngineTests::test_evaluate_simple_path_binding",
+    "src.Products.PageTemplates.tests.testExpressions.TrustedEngineTests::test_evaluate_simple_path_dict_key_int_value",
+    "src.Products.PageTemplates.tests.testExpressions.TrustedEngineTests::test_evaluate_simple_path_dict_key_string_value",
+    "src.Products.PageTemplates.tests.testExpressions.TrustedEngineTests::test_evaluate_with_render_DTML_template",
+    "src.Products.PageTemplates.tests.testExpressions.TrustedEngineTests::test_evaluate_with_render_simple_callable",
+    "src.Products.PageTemplates.tests.testExpressions.TrustedEngineTests::test_evaluate_with_unimplemented_call",
+    "src.Products.PageTemplates.tests.testExpressions.TrustedEngineTests::test_hybrid_with_compound_expression_int_value",
+    "src.Products.PageTemplates.tests.testExpressions.TrustedEngineTests::test_hybrid_with_python_expression_int_value",
+    "src.Products.PageTemplates.tests.testExpressions.TrustedEngineTests::test_hybrid_with_python_expression_type_value_not_called",
+    "src.Products.PageTemplates.tests.testExpressions.TrustedEngineTests::test_hybrid_with_string_expression",
+    "src.Products.PageTemplates.tests.testExpressions.TrustedEngineTests::test_hybrid_with_string_expression_and_expansion",
+    "src.Products.PageTemplates.tests.testExpressions.TrustedEngineTests::test_lazy_expression_returns_wrapper",
+    "src.Products.PageTemplates.tests.testExpressions.TrustedEngineTests::test_list_in_path_expr",
+    "src.Products.PageTemplates.tests.testExpressions.TrustedEngineTests::test_mixed",
+    "src.Products.PageTemplates.tests.testExpressions.TrustedEngineTests::test_open_in_path_expr",
+    "src.Products.PageTemplates.tests.testExpressions.TrustedEngineTests::test_unicode",
+    "src.Products.PageTemplates.tests.testExpressions.UnicodeEncodingConflictResolverTests::testDefaultResolver",
+    "src.Products.PageTemplates.tests.testExpressions.UnicodeEncodingConflictResolverTests::testIgnoringResolver",
+    "src.Products.PageTemplates.tests.testExpressions.UnicodeEncodingConflictResolverTests::testReplacingResolver",
+    "src.Products.PageTemplates.tests.testExpressions.UnicodeEncodingConflictResolverTests::testStrictResolver",
+    "src.Products.PageTemplates.tests.testExpressions.UntrustedEngineTests::test_access_iterator_from_python_expression",
+    "src.Products.PageTemplates.tests.testExpressions.UntrustedEngineTests::test_builtin_in_path_expr",
+    "src.Products.PageTemplates.tests.testExpressions.UntrustedEngineTests::test_compile",
+    "src.Products.PageTemplates.tests.testExpressions.UntrustedEngineTests::test_defer_expression_returns_wrapper",
+    "src.Products.PageTemplates.tests.testExpressions.UntrustedEngineTests::test_empty_path_expression_explicit",
+    "src.Products.PageTemplates.tests.testExpressions.UntrustedEngineTests::test_empty_path_expression_explicit_with_trailing_whitespace",
+    "src.Products.PageTemplates.tests.testExpressions.UntrustedEngineTests::test_empty_path_expression_implicit",
+    "src.Products.PageTemplates.tests.testExpressions.UntrustedEngineTests::test_empty_path_expression_implicit_with_trailing_whitespace",
+    "src.Products.PageTemplates.tests.testExpressions.UntrustedEngineTests::test_evaluate_alternative_first_missing",
+    "src.Products.PageTemplates.tests.testExpressions.UntrustedEngineTests::test_evaluate_dict_key_as_underscore",
+    "src.Products.PageTemplates.tests.testExpressions.UntrustedEngineTests::test_evaluate_dict_with_key_from_expansion",
+    "src.Products.PageTemplates.tests.testExpressions.UntrustedEngineTests::test_evaluate_simple_path_binding",
+    "src.Products.PageTemplates.tests.testExpressions.UntrustedEngineTests::test_evaluate_simple_path_dict_key_int_value",
+    "src.Products.PageTemplates.tests.testExpressions.UntrustedEngineTests::test_evaluate_simple_path_dict_key_string_value",
+    "src.Products.PageTemplates.tests.testExpressions.UntrustedEngineTests::test_evaluate_with_render_DTML_template",
+    "src.Products.PageTemplates.tests.testExpressions.UntrustedEngineTests::test_evaluate_with_render_simple_callable",
+    "src.Products.PageTemplates.tests.testExpressions.UntrustedEngineTests::test_evaluate_with_unimplemented_call",
+    "src.Products.PageTemplates.tests.testExpressions.UntrustedEngineTests::test_hybrid_with_compound_expression_int_value",
+    "src.Products.PageTemplates.tests.testExpressions.UntrustedEngineTests::test_hybrid_with_python_expression_int_value",
+    "src.Products.PageTemplates.tests.testExpressions.UntrustedEngineTests::test_hybrid_with_python_expression_type_value_not_called",
+    "src.Products.PageTemplates.tests.testExpressions.UntrustedEngineTests::test_hybrid_with_string_expression",
+    "src.Products.PageTemplates.tests.testExpressions.UntrustedEngineTests::test_hybrid_with_string_expression_and_expansion",
+    "src.Products.PageTemplates.tests.testExpressions.UntrustedEngineTests::test_lazy_expression_returns_wrapper",
+    "src.Products.PageTemplates.tests.testExpressions.UntrustedEngineTests::test_list_in_path_expr",
+    "src.Products.PageTemplates.tests.testExpressions.UntrustedEngineTests::test_mixed",
+    "src.Products.PageTemplates.tests.testExpressions.UntrustedEngineTests::test_open_in_path_expr",
+    "src.Products.PageTemplates.tests.testExpressions.UntrustedEngineTests::test_unicode",
+    "src.Products.PageTemplates.tests.testExpressions.ZopeContextTests::test_class_conforms_to_ITALExpressionEngine",
+    "src.Products.PageTemplates.tests.testExpressions.ZopeContextTests::test_createErrorInfo_returns_unrestricted_object",
+    "src.Products.PageTemplates.tests.testExpressions.ZopeContextTests::test_instance_conforms_to_ITALExpressionEngine",
+    "src.Products.PageTemplates.tests.testHTMLTests.HTMLTests::testBadExpression",
+    "src.Products.PageTemplates.tests.testHTMLTests.HTMLTests::testBatchIteration",
+    "src.Products.PageTemplates.tests.testHTMLTests.HTMLTests::testBooleanAttributes",
+    "src.Products.PageTemplates.tests.testHTMLTests.HTMLTests::testBooleanAttributesAndDefault",
+    "src.Products.PageTemplates.tests.testHTMLTests.HTMLTests::testDefaultKeywordHandling",
+    "src.Products.PageTemplates.tests.testHTMLTests.HTMLTests::testFancyLoop",
+    "src.Products.PageTemplates.tests.testHTMLTests.HTMLTests::testGlobalsShadowLocals",
+    "src.Products.PageTemplates.tests.testHTMLTests.HTMLTests::testI18nTranslate",
+    "src.Products.PageTemplates.tests.testHTMLTests.HTMLTests::testImportOldStyleClass",
+    "src.Products.PageTemplates.tests.testHTMLTests.HTMLTests::testInterpolationInContent",
+    "src.Products.PageTemplates.tests.testHTMLTests.HTMLTests::testNotExpression",
+    "src.Products.PageTemplates.tests.testHTMLTests.HTMLTests::testPathAlt",
+    "src.Products.PageTemplates.tests.testHTMLTests.HTMLTests::testPathAlternativesWithSpaces",
+    "src.Products.PageTemplates.tests.testHTMLTests.HTMLTests::testPathNothing",
+    "src.Products.PageTemplates.tests.testHTMLTests.HTMLTests::testPathTraverse",
+    "src.Products.PageTemplates.tests.testHTMLTests.HTMLTests::testRepeatVariable",
+    "src.Products.PageTemplates.tests.testHTMLTests.HTMLTests::testReplaceWithNothing",
+    "src.Products.PageTemplates.tests.testHTMLTests.HTMLTests::testSimpleLoop",
+    "src.Products.PageTemplates.tests.testHTMLTests.HTMLTests::testStringExpressions",
+    "src.Products.PageTemplates.tests.testHTMLTests.HTMLTests::testSwitch",
+    "src.Products.PageTemplates.tests.testHTMLTests.HTMLTests::testUnicodeInserts",
+    "src.Products.PageTemplates.tests.testHTMLTests.HTMLTests::testWithXMLHeader",
+    "src.Products.PageTemplates.tests.testHTMLTests.HTMLTests::test_1",
+    "src.Products.PageTemplates.tests.testHTMLTests.HTMLTests::test_2",
+    "src.Products.PageTemplates.tests.testHTMLTests.HTMLTests::test_3",
+    "src.Products.PageTemplates.tests.testHTMLTests.HTMLTests::test_unicode_conflict_resolution"
+  ],
+  "test_files": [
+    "src/Products/PageTemplates/tests/input/CheckPathTraverse.html",
+    "src/Products/PageTemplates/tests/output/CheckPathTraverse.html",
+    "src/Products/PageTemplates/tests/testChameleonTalesExpressions.py",
+    "src/Products/PageTemplates/tests/testExpressions.py",
+    "src/Products/PageTemplates/tests/testHTMLTests.py"
+  ],
+  "python": "3.11",
+  "n_before_pass": 98,
+  "n_after_pass": 101,
+  "stability": {
+    "runs": 3,
+    "f2p_dropped": 0,
+    "p2p_dropped": 0
+  },
+  "pip_freeze": [
+    "AccessControl==7.8",
+    "Acquisition==6.4",
+    "AuthEncoding==6.1",
+    "beautifulsoup4==4.15.0",
+    "BTrees==6.5",
+    "certifi==2026.10.23",
+    "cffi==2.1.1",
+    "Chameleon==4.6.1",
+    "charset-normalizer==3.5.2",
+    "DateTime==6.0",
+    "DocumentTemplate==5.4",
+    "ExtensionClass==6.5",
+    "freezegun==1.5.5",
+    "idna==3.20",
+    "iniconfig==2.3.1",
+    "mock==5.2.0",
+    "MultiMapping==5.1",
+    "multipart==2.0.1",
+    "nose==1.3.7",
+    "packaging==26.3",
+    "PasteDeploy==3.1.0",
+    "Persistence==5.5",
+    "persistent==6.9",
+    "pip==24.0",
+    "pluggy==1.7.0",
+    "pycparser==3.12",
+    "Pygments==2.21.0",
+    "pytest==9.2.0",
+    "pytest-asyncio==1.5.0",
+    "pytest-mock==3.17.0",
+    "python-dateutil==4.0.0",
+    "python-gettext==5.0",
+    "pytz==2026.6",
+    "PyYAML==6.0.3",
+    "requests==2.34.2",
+    "requests-mock==1.12.1",
+    "responses==0.26.3",
+    "RestrictedPython==9.0",
+    "roman==5.2",
+    "setuptools==79.0.1",
+    "soupsieve==4.1",
+    "transaction==5.1",
+    "typing_extensions==4.16.0",
+    "tzdata==2026.6",
+    "urllib3==2.8.0",
+    "waitress==3.0.2",
+    "WebOb==1.8.11",
+    "WebTest==3.0.7",
+    "wheel==0.46.3",
+    "WSGIProxy2==0.5.1",
+    "z3c.pt==5.2",
+    "zc.lockfile==4.1",
+    "ZConfig==4.3",
+    "zExceptions==6.0",
+    "ZODB==6.4",
+    "zodbpickle==4.5",
+    "zope.annotation==6.0",
+    "zope.browser==4.0",
+    "zope.browsermenu==6.0",
+    "zope.browserpage==6.0",
+    "zope.browserresource==6.1",
+    "zope.cachedescriptors==6.0",
+    "zope.component==7.1",
+    "zope.configuration==7.1",
+    "zope.container==7.3",
+    "zope.contentprovider==7.1",
+    "zope.contenttype==6.0",
+    "zope.datetime==6.0",
+    "zope.deferredimport==6.1.1",
+    "zope.deprecation==6.0",
+    "zope.dottedname==7.1",
+    "zope.event==6.2",
+    "zope.exceptions==6.0",
+    "zope.filerepresentation==7.0",
+    "zope.globalrequest==3.0",
+    "zope.hookable==8.4",
+    "zope.i18n==6.0",
+    "zope.i18nmessageid==8.4",
+    "zope.interface==8.7",
+    "zope.lifecycleevent==6.0",
+    "zope.location==6.0",
+    "zope.pagetemplate==6.1",
+    "zope.processlifetime==4.1",
+    "zope.proxy==7.4",
+    "zope.ptresource==6.1",
+    "zope.publisher==8.1",
+    "zope.schema==8.1",
+    "zope.security==8.5",
+    "zope.sequencesort==6.0",
+    "zope.site==6.0",
+    "zope.size==6.0",
+    "zope.structuredtext==6.0",
+    "zope.tal==6.0",
+    "zope.tales==7.0",
+    "zope.testbrowser==8.1",
+    "zope.testing==6.2",
+    "zope.traversing==6.0",
+    "zope.viewlet==6.1"
+  ],
+  "reference": {
+    "schema": 1,
+    "advisory": {
+      "id": "GHSA-962m-m8jw-8wrr",
+      "summary": "Duplicate Advisory: Path Traversal in Zope",
+      "details": "## Duplicate Advisory\nThis advisory has been withdrawn because it is a duplicate of GHSA-5pr9-v234-jw36. This link is maintained to preserve external references.\n\n## Original Description\nZope is an open-source web application server. In Zope versions prior to 4.6 and 5.2, users can access untrusted modules indirectly through Python modules that are available for direct use. By default, only users with the Manager role can add or edit Zope Page Templates through the web, but sites that allow untrusted users to add/edit Zope Page Templates through the web are at risk from this vulnerability. The problem has been fixed in Zope 5.2 and 4.6. As a workaround, a site administrator can restrict adding/editing Zope Page Templates through the web using the standard Zope user/role permission mechanisms. Untrusted users should not be assigned the Zope Manager role and adding/editing Zope Page Templates through the web should be restricted to trusted users only.",
+      "aliases": [
+        "CVE-2021-32633",
+        "GHSA-5pr9-v234-jw36",
+        "PYSEC-2021-88"
+      ],
+      "published": "2021-06-15T16:10:49Z",
+      "modified": "2026-07-09T16:56:33.295188851Z",
+      "severity": "HIGH",
+      "cwe_ids": [
+        "CWE-22"
+      ],
+      "affected": [
+        {
+          "package": "zope",
+          "ranges": [
+            {
+              "type": "ECOSYSTEM",
+              "events": [
+                {
+                  "introduced": "0"
+                },
+                {
+                  "fixed": "4.6"
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "package": "zope",
+          "ranges": [
+            {
+              "type": "ECOSYSTEM",
+              "events": [
+                {
+                  "introduced": "5.0"
+                },
+                {
+                  "fixed": "5.2"
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "references": [
+        {
+          "type": "WEB",
+          "url": "https://github.com/zopefoundation/Zope/security/advisories/GHSA-5pr9-v234-jw36"
+        },
+        {
+          "type": "ADVISORY",
+          "url": "https://nvd.nist.gov/vuln/detail/CVE-2021-32633"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/zopefoundation/Zope/commit/1f8456bf1f908ea46012537d52bd7e752a532c91"
+        },
+        {
+          "type": "WEB",
+          "url": "https://cyllective.com/blog/post/plone-authenticated-rce-cve-2021-32633"
+        },
+        {
+          "type": "PACKAGE",
+          "url": "https://github.com/zopefoundation/Zope"
+        },
+        {
+          "type": "WEB",
+          "url": "http://www.openwall.com/lists/oss-security/2021/05/21/1"
+        },
+        {
+          "type": "WEB",
+          "url": "http://www.openwall.com/lists/oss-security/2021/05/22/1"
+        }
+      ],
+      "source": "https://api.osv.dev/v1/vulns/GHSA-962m-m8jw-8wrr",
+      "related_advisories": [
+        {
+          "id": "GHSA-5pr9-v234-jw36",
+          "summary": "Remote Code Execution via traversal in TAL expressions",
+          "details": "### Impact\nMost Python modules are not available for using in TAL expressions that you can add through-the-web, for example in Zope Page Templates. This restriction avoids file system access, for example via the 'os' module. But some of the untrusted modules are available indirectly through Python modules that are available for direct use.\n\nBy default, you need to have the Manager role to add or edit Zope Page Templates through the web. Only sites that allow untrusted users to add/edit Zope Page Templates through the web are at risk.\n\n### Patches\nThe problem has been fixed in Zope 5.2 and 4.6.\n\n### Workarounds\nA site administrator can restrict adding/editing Zope Page Templates through the web using the standard Zope user/role permission mechanisms. Untrusted users should not be assigned the Zope Manager role and adding/editing Zope Page Templates through the web should be restricted to trusted users only.\n\n### For more information\nIf you have any questions or comments about this advisory:\n* Open an issue in the [Zope issue tracker](https://github.com/zopefoundation/Zope/issues)\n* Email us at [<email>](mailto:<email>)\n",
+          "source": "https://api.osv.dev/v1/vulns/GHSA-5pr9-v234-jw36"
+        },
+        {
+          "id": "PYSEC-2021-88",
+          "summary": "",
+          "details": "Zope is an open-source web application server. In Zope versions prior to 4.6 and 5.2, users can access untrusted modules indirectly through Python modules that are available for direct use. By default, only users with the Manager role can add or edit Zope Page Templates through the web, but sites that allow untrusted users to add/edit Zope Page Templates through the web are at risk from this vulnerability. The problem has been fixed in Zope 5.2 and 4.6. As a workaround, a site administrator can restrict adding/editing Zope Page Templates through the web using the standard Zope user/role permission mechanisms. Untrusted users should not be assigned the Zope Manager role and adding/editing Zope Page Templates through the web should be restricted to trusted users only.",
+          "source": "https://api.osv.dev/v1/vulns/PYSEC-2021-88"
+        }
+      ],
+      "status": "ok"
+    },
+    "fix_commit": {
+      "status": "ok",
+      "sha": "1f8456bf1f908ea46012537d52bd7e752a532c91",
+      "authored_at": "2021-05-21T09:11:02+02:00",
+      "committed_at": "2021-05-21T09:11:02+02:00",
+      "message": "Merge pull request from GHSA-5pr9-v234-jw36\n\n* - Prevent traversal to names starting with ``_`` in TAL expressions\n\n* - include the expressions module\n\n* - simplify test\n\n* - lint fix\n\n* - add DeprecationWarnings for traversal to `_`\n\n* Update src/Products/PageTemplates/tests/testChameleonTalesExpressions.py\n\nCo-authored-by: Michael Howitz <<email>>\n\n* - add missing import\n\n* - added tests for the ``traverse`` method fix\n\n* - change control flow\n\nCo-authored-by: Michael Howitz <<email>>",
+      "url": "https://github.com/zopefoundation/Zope/commit/1f8456bf1f908ea46012537d52bd7e752a532c91"
+    },
+    "pull_requests": [],
+    "pull_requests_status": "ok",
+    "enriched_at": "2026-11-13T21:02:27+00:00",
+    "note": "Human-written context from OSV and the project's git history. Answer-bearing: never include in model prompts."
+  }
+}

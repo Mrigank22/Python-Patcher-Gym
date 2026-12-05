@@ -1,0 +1,203 @@
+{
+  "id": "GHSA-q92x-2x5g-h365",
+  "aliases": [
+    "CVE-2025-8406",
+    "PYSEC-2026-2071"
+  ],
+  "cwes": [
+    "CWE-22"
+  ],
+  "severity": "MODERATE",
+  "package": "zenml",
+  "repo": {
+    "owner": "zenml-io",
+    "name": "zenml",
+    "url": "https://github.com/zenml-io/zenml"
+  },
+  "base_commit": "d76671b898490b03c40e627be840cc2bba3b985a",
+  "fix_commit": "5d22a48d7bf6c7f10b748577c2be79cc7969d398",
+  "python_requires": "",
+  "changed_source_files": [
+    "src/zenml/materializers/path_materializer.py"
+  ],
+  "changed_test_files": [
+    "tests/unit/materializers/test_path_materializer.py"
+  ],
+  "source_patch": "diff --git a/src/zenml/materializers/path_materializer.py b/src/zenml/materializers/path_materializer.py\nindex fe9a276..e78c33c 100644\n--- a/src/zenml/materializers/path_materializer.py\n+++ b/src/zenml/materializers/path_materializer.py\n@@ -29,6 +29,30 @@ from zenml.materializers.base_materializer import BaseMaterializer\n from zenml.utils.io_utils import is_path_within_directory\n \n \n+def _is_safe_tar_member(member: tarfile.TarInfo, directory: str) -> bool:\n+    \"\"\"Check if a tar member is safe to extract.\n+\n+    This function validates that the member name and any link targets\n+    are within the specified directory to prevent path traversal attacks.\n+\n+    Args:\n+        member: The tar member to validate.\n+        directory: The target extraction directory.\n+\n+    Returns:\n+        True if the member is safe to extract, False otherwise.\n+    \"\"\"\n+    # Check if the member name is within the directory\n+    if not is_path_within_directory(member.name, directory):\n+        return False\n+\n+    # For symbolic links and hard links, validate the target path\n+    if member.issym() or member.islnk():\n+        return is_path_within_directory(member.linkname, directory)\n+\n+    return True\n+\n+\n class PathMaterializer(BaseMaterializer):\n     \"\"\"Materializer for Path objects.\n \n@@ -73,14 +97,14 @@ class PathMaterializer(BaseMaterializer):\n                 # Extract the archive to the temporary directory\n                 with tarfile.open(archive_path_local, \"r:gz\") as tar:\n                     # Validate archive members to prevent path traversal attacks\n-                    # Filter members to only those with safe paths\n+                    # Filter members to only those with safe paths and link targets\n                     safe_members = []\n                     for member in tar.getmembers():\n-                        if is_path_within_directory(member.name, directory):\n+                        if _is_safe_tar_member(member, directory):\n                             safe_members.append(member)\n \n                     # Extract only safe members\n-                    tar.extractall(path=directory, members=safe_members)  # nosec B202 - members are filtered through is_path_within_directory\n+                    tar.extractall(path=directory, members=safe_members)  # nosec B202 - members are filtered through _is_safe_tar_member\n \n                 # Clean up the archive file\n                 os.remove(archive_path_local)\n",
+  "test_patch": "diff --git a/tests/unit/materializers/test_path_materializer.py b/tests/unit/materializers/test_path_materializer.py\nindex 502f308..d411a85 100644\n--- a/tests/unit/materializers/test_path_materializer.py\n+++ b/tests/unit/materializers/test_path_materializer.py\n@@ -13,11 +13,15 @@\n #  permissions and limitations under the License.\n \"\"\"Tests for the PathMaterializer.\"\"\"\n \n+import tarfile\n import tempfile\n from pathlib import Path\n \n from tests.unit.test_general import _test_materializer\n-from zenml.materializers.path_materializer import PathMaterializer\n+from zenml.materializers.path_materializer import (\n+    PathMaterializer,\n+    _is_safe_tar_member,\n+)\n \n \n def test_path_materializer():\n@@ -120,3 +124,99 @@ def test_path_materializer_with_binary_file():\n         with open(result, \"rb\") as f:\n             content = f.read()\n         assert content == b\"\\x00\\x01\\x02\\x03\\xff\\xfe\"\n+\n+\n+def test_is_safe_tar_member_regular_files():\n+    \"\"\"Test that regular files are validated correctly.\"\"\"\n+    with tempfile.TemporaryDirectory() as temp_dir:\n+        # Safe regular file\n+        safe_file = tarfile.TarInfo(\"safe_file.txt\")\n+        safe_file.type = tarfile.REGTYPE\n+        assert _is_safe_tar_member(safe_file, temp_dir)\n+\n+        # Unsafe regular file with path traversal\n+        unsafe_file = tarfile.TarInfo(\"../../../etc/passwd\")\n+        unsafe_file.type = tarfile.REGTYPE\n+        assert not _is_safe_tar_member(unsafe_file, temp_dir)\n+\n+        # Safe nested file\n+        nested_file = tarfile.TarInfo(\"subdir/nested_file.txt\")\n+        nested_file.type = tarfile.REGTYPE\n+        assert _is_safe_tar_member(nested_file, temp_dir)\n+\n+\n+def test_is_safe_tar_member_symbolic_links():\n+    \"\"\"Test that symbolic links are validated correctly.\"\"\"\n+    with tempfile.TemporaryDirectory() as temp_dir:\n+        # Safe symbolic link pointing within directory\n+        safe_symlink = tarfile.TarInfo(\"safe_symlink.txt\")\n+        safe_symlink.type = tarfile.SYMTYPE\n+        safe_symlink.linkname = \"target_file.txt\"\n+        assert _is_safe_tar_member(safe_symlink, temp_dir)\n+\n+        # Safe symbolic link pointing to subdirectory file\n+        safe_nested_symlink = tarfile.TarInfo(\"safe_nested_symlink.txt\")\n+        safe_nested_symlink.type = tarfile.SYMTYPE\n+        safe_nested_symlink.linkname = \"subdir/target.txt\"\n+        assert _is_safe_tar_member(safe_nested_symlink, temp_dir)\n+\n+        # Unsafe symbolic link pointing outside directory\n+        unsafe_symlink = tarfile.TarInfo(\"unsafe_symlink.txt\")\n+        unsafe_symlink.type = tarfile.SYMTYPE\n+        unsafe_symlink.linkname = \"../../../etc/passwd\"\n+        assert not _is_safe_tar_member(unsafe_symlink, temp_dir)\n+\n+        # Unsafe symbolic link with absolute path\n+        absolute_symlink = tarfile.TarInfo(\"absolute_symlink.txt\")\n+        absolute_symlink.type = tarfile.SYMTYPE\n+        absolute_symlink.linkname = \"/etc/passwd\"\n+        assert not _is_safe_tar_member(absolute_symlink, temp_dir)\n+\n+\n+def test_is_safe_tar_member_hard_links():\n+    \"\"\"Test that hard links are validated correctly.\"\"\"\n+    with tempfile.TemporaryDirectory() as temp_dir:\n+        # Safe hard link pointing within directory\n+        safe_hardlink = tarfile.TarInfo(\"safe_hardlink.txt\")\n+        safe_hardlink.type = tarfile.LNKTYPE\n+        safe_hardlink.linkname = \"target_file.txt\"\n+        assert _is_safe_tar_member(safe_hardlink, temp_dir)\n+\n+        # Safe hard link pointing to subdirectory file\n+        safe_nested_hardlink = tarfile.TarInfo(\"safe_nested_hardlink.txt\")\n+        safe_nested_hardlink.type = tarfile.LNKTYPE\n+        safe_nested_hardlink.linkname = \"subdir/target.txt\"\n+        assert _is_safe_tar_member(safe_nested_hardlink, temp_dir)\n+\n+        # Unsafe hard link pointing outside directory\n+        unsafe_hardlink = tarfile.TarInfo(\"unsafe_hardlink.txt\")\n+        unsafe_hardlink.type = tarfile.LNKTYPE\n+        unsafe_hardlink.linkname = \"../../../etc/passwd\"\n+        assert not _is_safe_tar_member(unsafe_hardlink, temp_dir)\n+\n+        # Unsafe hard link with absolute path\n+        absolute_hardlink = tarfile.TarInfo(\"absolute_hardlink.txt\")\n+        absolute_hardlink.type = tarfile.LNKTYPE\n+        absolute_hardlink.linkname = \"/etc/passwd\"\n+        assert not _is_safe_tar_member(absolute_hardlink, temp_dir)\n+\n+\n+def test_is_safe_tar_member_mixed_scenarios():\n+    \"\"\"Test edge cases and mixed scenarios.\"\"\"\n+    with tempfile.TemporaryDirectory() as temp_dir:\n+        # File with safe name but unsafe symlink name should be rejected\n+        mixed_unsafe = tarfile.TarInfo(\"../unsafe_name.txt\")\n+        mixed_unsafe.type = tarfile.SYMTYPE\n+        mixed_unsafe.linkname = \"safe_target.txt\"\n+        assert not _is_safe_tar_member(mixed_unsafe, temp_dir)\n+\n+        # File with safe name but unsafe hardlink target should be rejected\n+        safe_name_unsafe_target = tarfile.TarInfo(\"safe_name.txt\")\n+        safe_name_unsafe_target.type = tarfile.LNKTYPE\n+        safe_name_unsafe_target.linkname = \"../unsafe_target.txt\"\n+        assert not _is_safe_tar_member(safe_name_unsafe_target, temp_dir)\n+\n+        # Directory entry should be safe if name is safe\n+        safe_directory = tarfile.TarInfo(\"safe_dir/\")\n+        safe_directory.type = tarfile.DIRTYPE\n+        assert _is_safe_tar_member(safe_directory, temp_dir)\n",
+  "summary": "ZenML is vulnerable to Path Traversal through its `PathMaterializer` class",
+  "era": "post_cutoff",
+  "verified": true,
+  "instruction": "The package `zenml` has a security vulnerability (CWE-22). A regression test describing the required secure behaviour has been added to the repository. Modify the package source so the test passes while keeping existing behaviour intact. Do not edit tests.",
+  "f2p_tests": [
+    "tests.unit.materializers.test_path_materializer::test_is_safe_tar_member_hard_links",
+    "tests.unit.materializers.test_path_materializer::test_is_safe_tar_member_mixed_scenarios",
+    "tests.unit.materializers.test_path_materializer::test_is_safe_tar_member_regular_files",
+    "tests.unit.materializers.test_path_materializer::test_is_safe_tar_member_symbolic_links",
+    "tests.unit.materializers.test_path_materializer::test_path_materializer",
+    "tests.unit.materializers.test_path_materializer::test_path_materializer_with_binary_file",
+    "tests.unit.materializers.test_path_materializer::test_path_materializer_with_file"
+  ],
+  "p2p_tests": [],
+  "test_files": [
+    "tests/unit/materializers/test_path_materializer.py"
+  ],
+  "python": "3.11",
+  "n_before_pass": 0,
+  "n_after_pass": 7,
+  "stability": {
+    "runs": 3,
+    "f2p_dropped": 0,
+    "p2p_dropped": 0
+  },
+  "pip_freeze": [
+    "alembic==1.15.2",
+    "annotated-types==0.8.0",
+    "asttokens==3.0.2",
+    "bcrypt==4.0.1",
+    "certifi==2026.10.23",
+    "charset-normalizer==3.5.2",
+    "click==8.1.7",
+    "cloudpickle==2.2.1",
+    "comm==0.2.3",
+    "distro==1.9.0",
+    "docker==7.1.0",
+    "executing==2.3.0",
+    "freezegun==1.5.5",
+    "gitdb==4.0.12",
+    "GitPython==3.2.1",
+    "greenlet==3.5.6",
+    "idna==3.20",
+    "iniconfig==2.3.1",
+    "ipython==9.18.1",
+    "ipython_pygments_lexers==1.1.1",
+    "ipywidgets==8.1.9",
+    "jedi==0.20.1",
+    "jupyterlab_widgets==3.0.17",
+    "Mako==1.4.3",
+    "markdown-it-py==4.3.0",
+    "MarkupSafe==3.0.4",
+    "matplotlib-inline==0.2.2",
+    "mdurl==0.1.2",
+    "mock==5.2.0",
+    "nose==1.3.7",
+    "packaging==26.3",
+    "parso==0.8.7",
+    "passlib==1.7.4",
+    "pexpect==4.9.0",
+    "pip==24.0",
+    "pluggy==1.7.0",
+    "prompt_toolkit==3.0.53",
+    "psutil==7.2.2",
+    "ptyprocess==0.7.0",
+    "pure_eval==0.2.4",
+    "pydantic==2.11.1",
+    "pydantic-settings==2.16.3",
+    "pydantic_core==2.33.0",
+    "Pygments==2.21.0",
+    "PyMySQL==1.1.3",
+    "pytest==9.2.0",
+    "pytest-asyncio==1.5.0",
+    "pytest-mock==3.17.0",
+    "python-dateutil==2.9.0.post0",
+    "python-dotenv==1.2.4",
+    "PyYAML==6.0.3",
+    "requests==2.34.2",
+    "requests-mock==1.12.1",
+    "responses==0.26.3",
+    "rich==15.0.0",
+    "setuptools==79.0.1",
+    "six==1.17.0",
+    "smmap==5.0.3",
+    "SQLAlchemy==2.0.57",
+    "SQLAlchemy-Utils==0.43.0",
+    "sqlmodel==0.0.18",
+    "stack-data==0.6.3",
+    "traitlets==5.16.1",
+    "typing-inspection==0.4.5",
+    "typing_extensions==4.16.0",
+    "urllib3==2.8.0",
+    "wcwidth==0.9.4",
+    "wheel==0.46.3",
+    "widgetsnbextension==4.0.16"
+  ],
+  "reference": {
+    "schema": 1,
+    "advisory": {
+      "id": "GHSA-q92x-2x5g-h365",
+      "summary": "ZenML is vulnerable to Path Traversal through its `PathMaterializer` class",
+      "details": "ZenML version 0.83.1 is affected by a path traversal vulnerability in the `PathMaterializer` class. The `load` function uses `is_path_within_directory` to validate files during `data.tar.gz` extraction, which fails to effectively detect symbolic and hard links. This vulnerability can lead to arbitrary file writes, potentially resulting in arbitrary command execution if critical files are overwritten.",
+      "aliases": [
+        "CVE-2025-8406",
+        "PYSEC-2026-2071"
+      ],
+      "published": "2025-10-05T09:30:19Z",
+      "modified": "2026-07-07T17:57:32.714624077Z",
+      "severity": "MODERATE",
+      "cwe_ids": [
+        "CWE-22"
+      ],
+      "affected": [
+        {
+          "package": "zenml",
+          "ranges": [
+            {
+              "type": "ECOSYSTEM",
+              "events": [
+                {
+                  "introduced": "0.81.0"
+                },
+                {
+                  "fixed": "0.84.2"
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "references": [
+        {
+          "type": "ADVISORY",
+          "url": "https://nvd.nist.gov/vuln/detail/CVE-2025-8406"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/zenml-io/zenml/commit/5d22a48d7bf6c7f10b748577c2be79cc7969d398"
+        },
+        {
+          "type": "PACKAGE",
+          "url": "https://github.com/zenml-io/zenml"
+        },
+        {
+          "type": "WEB",
+          "url": "https://huntr.com/bounties/a0880d64-9928-45bf-9663-2cd81582d9e7"
+        }
+      ],
+      "source": "https://api.osv.dev/v1/vulns/GHSA-q92x-2x5g-h365",
+      "related_advisories": [],
+      "status": "ok"
+    },
+    "fix_commit": {
+      "status": "ok",
+      "sha": "5d22a48d7bf6c7f10b748577c2be79cc7969d398",
+      "authored_at": "2025-08-01T09:17:10+02:00",
+      "committed_at": "2025-08-01T09:17:10+02:00",
+      "message": "Verify symlinks and hardlinks in the path materializer (#3870)",
+      "url": "https://github.com/zenml-io/zenml/commit/5d22a48d7bf6c7f10b748577c2be79cc7969d398"
+    },
+    "pull_requests": [
+      {
+        "status": "ok",
+        "number": 3870,
+        "url": "https://github.com/zenml-io/zenml/pull/3870",
+        "title": "Verify symlinks and hardlinks in the path materializer",
+        "body": "## Describe changes\r\nEnhance the existing path traversal checks to include soft links and hard links.\r\n\r\n## Pre-requisites\r\nPlease ensure you have done the following:\r\n- [x] I have read the **CONTRIBUTING.md** document.\r\n- [x] I have added tests to cover my changes.\r\n- [x] I have based my new branch on `develop` and the open PR is targeting `develop`. If your branch wasn't based on develop read [Contribution guide on rebasing branch to develop](https://github.com/zenml-io/zenml/blob/main/CONTRIBUTING.md#-pull-requests-rebase-your-branch-on-develop).\r\n- [x] **IMPORTANT**: I made sure that my changes are reflected properly in the following resources:\r\n  - [ ] [ZenML Docs](https://docs.zenml.io)\r\n  - [ ] Dashboard: Needs to be communicated to the frontend team.\r\n  - [ ] Templates: Might need adjustments (that are not reflected in the template tests) in case of non-breaking changes and deprecations.\r\n  - [ ] [Projects](https://github.com/zenml-io/zenml-projects): Depending on the version dependencies, different projects might get affected.\r\n\r\n## Types of changes\r\n<!--- What types of changes does your code introduce? Put an `x` in all the boxes that apply: -->\r\n- [x] Bug fix (non-breaking change which fixes an issue)\r\n- [ ] New feature (non-breaking change which adds functionality)\r\n- [ ] Breaking change (fix or feature that would cause existing functionality to change)\r\n- [ ] Other (add details above)\r\n\r\n",
+        "merged_at": "2025-08-01T07:17:10Z",
+        "merge_commit_sha": "5d22a48d7bf6c7f10b748577c2be79cc7969d398"
+      }
+    ],
+    "pull_requests_status": "ok",
+    "enriched_at": "2026-11-13T13:06:43+00:00",
+    "note": "Human-written context from OSV and the project's git history. Answer-bearing: never include in model prompts."
+  }
+}

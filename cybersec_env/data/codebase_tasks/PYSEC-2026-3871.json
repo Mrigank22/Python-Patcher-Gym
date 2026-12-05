@@ -1,0 +1,202 @@
+{
+  "id": "PYSEC-2026-3871",
+  "aliases": [
+    "CVE-2026-81723",
+    "GHSA-vp2x-qp44-57v7"
+  ],
+  "cwes": [
+    "unknown"
+  ],
+  "severity": "CVSS:3.1/AV:N/AC:H/PR:N/UI:N/S:U/C:N/I:N/A:L",
+  "package": "nltk",
+  "repo": {
+    "owner": "nltk",
+    "name": "nltk",
+    "url": "https://github.com/nltk/nltk"
+  },
+  "base_commit": "13b9c014450fcf9d33edad6a9e95de6b9eaced60",
+  "fix_commit": "7808692d451b962711005d954859bb83aabcf8fa",
+  "python_requires": ">=3.10",
+  "changed_source_files": [
+    "nltk/corpus/reader/pl196x.py",
+    "nltk/corpus/reader/util.py",
+    "nltk/corpus/reader/xmldocs.py",
+    "nltk/stem/porter.py"
+  ],
+  "changed_test_files": [
+    "nltk/test/unit/test_quadratic_dos.py"
+  ],
+  "source_patch": "diff --git a/nltk/corpus/reader/pl196x.py b/nltk/corpus/reader/pl196x.py\nindex c09eb8e..956fa8b 100644\n--- a/nltk/corpus/reader/pl196x.py\n+++ b/nltk/corpus/reader/pl196x.py\n@@ -5,20 +5,28 @@\n # URL: <https://www.nltk.org/>\n # For license information, see LICENSE.TXT\n \n+from nltk import redos\n from nltk.corpus.reader.api import *\n from nltk.corpus.reader.xmldocs import XMLCorpusReader\n from nltk.pathsec import open as pathsec_open\n \n-PARA = re.compile(r\"<p(?: [^>]*){0,1}>(.*?)</p>\")\n-SENT = re.compile(r\"<s(?: [^>]*){0,1}>(.*?)</s>\")\n+# These ``.*?`` patterns are applied with ``findall`` to (untrusted) corpus\n+# blocks. On a malformed block -- e.g. many ``<p>`` with no ``</p>`` -- findall\n+# tries each opening tag as a start and the lazy body scans to the end of the\n+# block, which is O(k*n) = quadratic (CWE-407; part of GHSA-8mpw). Neither the\n+# stdlib nor the ``regex`` optimiser linearises findall's multi-start scan, so\n+# compile them through ``redos`` for a wall-clock backstop that bounds the CPU a\n+# crafted block can burn instead of letting it grow without limit.\n+PARA = redos.compile(r\"<p(?: [^>]*){0,1}>(.*?)</p>\")\n+SENT = redos.compile(r\"<s(?: [^>]*){0,1}>(.*?)</s>\")\n \n-TAGGEDWORD = re.compile(r\"<([wc](?: [^>]*){0,1}>)(.*?)</[wc]>\")\n-WORD = re.compile(r\"<[wc](?: [^>]*){0,1}>(.*?)</[wc]>\")\n+TAGGEDWORD = redos.compile(r\"<([wc](?: [^>]*){0,1}>)(.*?)</[wc]>\")\n+WORD = redos.compile(r\"<[wc](?: [^>]*){0,1}>(.*?)</[wc]>\")\n \n-TYPE = re.compile(r'type=\"(.*?)\"')\n-ANA = re.compile(r'ana=\"(.*?)\"')\n+TYPE = redos.compile(r'type=\"(.*?)\"')\n+ANA = redos.compile(r'ana=\"(.*?)\"')\n \n-TEXTID = re.compile(r'text id=\"(.*?)\"')\n+TEXTID = redos.compile(r'text id=\"(.*?)\"')\n \n \n class TEICorpusView(StreamBackedCorpusView):\n@@ -45,23 +53,47 @@ class TEICorpusView(StreamBackedCorpusView):\n     def read_block(self, stream):\n         block = stream.readlines(self._pagesize)\n         block = concat(block)\n-        while (block.count(\"<text id\") > block.count(\"</text>\")) or block.count(\n-            \"<text id\"\n-        ) == 0:\n+        # Track the '<text id' / '</text>' counts incrementally. Re-running\n+        # ``block.count(...)`` over the whole growing block on every appended\n+        # line is O(n^2) -- a file with no closing '</text>' makes the loop\n+        # swallow the whole file quadratically (CWE-407). Each marker contains\n+        # no newline and ``readline()`` splits on newlines, so a marker can\n+        # never straddle a line boundary and per-line counts are exact.\n+        open_count = block.count(\"<text id\")\n+        close_count = block.count(\"</text>\")\n+        while (open_count > close_count) or (open_count == 0):\n             tmp = stream.readline()\n             if len(tmp) <= 0:\n                 break\n             block += tmp\n+            open_count += tmp.count(\"<text id\")\n+            close_count += tmp.count(\"</text>\")\n \n         block = block.replace(\"\\n\", \"\")\n \n-        textids = TEXTID.findall(block)\n         if self._textids:\n-            for tid in textids:\n-                if tid not in self._textids:\n-                    beg = block.find(tid) - 1\n-                    end = block[beg:].find(\"</text>\") + len(\"</text>\")\n-                    block = block[:beg] + block[beg + end :]\n+            # Keep only the <text> elements whose id is requested, in a single\n+            # forward pass. ``str.find`` with a monotonically advancing cursor is\n+            # O(n) total; the original per-id ``block.find(tid)`` + string rebuild\n+            # was O(k*n) quadratic on many unwanted elements (CWE-407, part of\n+            # GHSA-8mpw).\n+            kept = []\n+            pos = 0\n+            while True:\n+                beg = block.find(\"<text id\", pos)\n+                if beg < 0:\n+                    kept.append(block[pos:])\n+                    break\n+                q1 = block.find('\"', beg)\n+                q2 = block.find('\"', q1 + 1) if q1 >= 0 else -1\n+                tid = block[q1 + 1 : q2] if 0 <= q1 < q2 else \"\"\n+                close = block.find(\"</text>\", beg)\n+                end = len(block) if close < 0 else close + len(\"</text>\")\n+                kept.append(block[pos:beg])\n+                if tid in self._textids:\n+                    kept.append(block[beg:end])\n+                pos = end\n+            block = \"\".join(kept)\n \n         output = []\n         for para_str in PARA.findall(block):\ndiff --git a/nltk/corpus/reader/util.py b/nltk/corpus/reader/util.py\nindex 119264e..8862035 100644\n--- a/nltk/corpus/reader/util.py\n+++ b/nltk/corpus/reader/util.py\n@@ -621,6 +621,14 @@ def read_sexpr_block(stream, block_size=16384, comment_char=None):\n \n     if comment_char:\n         COMMENT = re.compile(\"(?m)^%s.*$\" % re.escape(comment_char))\n+    # When a single s-expression spans more than one block, we grow ``block``\n+    # and re-parse it. Growing by a *fixed* amount re-parses (and, with a\n+    # comment_char, re-substitutes) the whole growing buffer on every step,\n+    # which is O(n^2) on one oversized s-expression (CWE-407). Doubling the read\n+    # size instead makes the number of re-parses O(log n) and the total work a\n+    # geometric sum O(n), with no change to the parsed result (the stream is\n+    # seeked back to the parsed offset regardless of any over-read).\n+    read_size = block_size\n     while True:\n         try:\n             # If we're stripping comments, then make sure our block ends\n@@ -645,7 +653,8 @@ def read_sexpr_block(stream, block_size=16384, comment_char=None):\n             return tokens\n         except ValueError as e:\n             if e.args[0] == \"Block too small\":\n-                next_block = stream.read(block_size)\n+                read_size *= 2  # exponential growth -> O(log n) re-parses, O(n) total\n+                next_block = stream.read(read_size)\n                 if next_block:\n                     block += next_block\n                     continue\ndiff --git a/nltk/corpus/reader/xmldocs.py b/nltk/corpus/reader/xmldocs.py\nindex a0cdb10..a659707 100644\n--- a/nltk/corpus/reader/xmldocs.py\n+++ b/nltk/corpus/reader/xmldocs.py\n@@ -280,16 +280,32 @@ class XMLCorpusView(StreamBackedCorpusView):\n         another block.\n         \"\"\"\n         fragment = \"\"\n+        # Track whether the fragment currently ends inside an unterminated\n+        # '<...' tag, updated over just the newly-read block. While it does, the\n+        # fragment can never be well-formed, so the ``_VALID_XML_RE`` match below\n+        # (which backtracks over ``[^>]*`` across the whole buffer looking for a\n+        # '>') is skipped -- re-running it on every 1 KiB block otherwise makes a\n+        # single oversized tag O(n^2) (CWE-407). Skipping it is behaviour-\n+        # preserving: an in-tag fragment always fails that match anyway.\n+        in_tag = False\n+        last_lt = -1  # absolute index in ``fragment`` of the most recent '<'\n \n         if isinstance(stream, SeekableUnicodeStreamReader):\n             startpos = stream.tell()\n         while True:\n             # Read a block and add it to the fragment.\n+            block_start = len(fragment)\n             xml_block = stream.read(self._BLOCK_SIZE)\n             fragment += xml_block\n+            for offset, ch in enumerate(xml_block):\n+                if ch == \"<\":\n+                    in_tag = True\n+                    last_lt = block_start + offset\n+                elif ch == \">\":\n+                    in_tag = False\n \n             # Do we have a well-formed xml fragment?\n-            if self._VALID_XML_RE.match(fragment):\n+            if not in_tag and self._VALID_XML_RE.match(fragment):\n                 return fragment\n \n             # Do we have a fragment that will never be well-formed?\n@@ -304,9 +320,11 @@ class XMLCorpusView(StreamBackedCorpusView):\n                 raise ValueError(\"Unexpected end of file: tag not closed\")\n \n             # If not, then we must be in the middle of a <..tag..>.\n-            # If appropriate, backtrack to the most recent '<'\n-            # character.\n-            last_open_bracket = fragment.rfind(\"<\")\n+            # If appropriate, backtrack to the most recent '<' character. Use\n+            # the incrementally-tracked index rather than ``fragment.rfind('<')``\n+            # so this stays O(1) per block instead of re-scanning the whole\n+            # growing buffer (CWE-407).\n+            last_open_bracket = last_lt\n             if last_open_bracket > 0:\n                 if self._VALID_XML_RE.match(fragment[:last_open_bracket]):\n                     if isinstance(stream, SeekableUnicodeStreamReader):\ndiff --git a/nltk/stem/porter.py b/nltk/stem/porter.py\nindex 73404b8..a82c655 100644\n--- a/nltk/stem/porter.py\n+++ b/nltk/stem/porter.py\n@@ -151,6 +151,28 @@ class PorterStemmer(StemmerI):\n             return (word[i] not in self.vowels) != negate\n         return True\n \n+    def _consonant_flags(self, word):\n+        \"\"\"Classify every character of ``word`` as consonant/vowel in a single\n+        left-to-right O(n) pass.\n+\n+        Returns a list of bools (``True`` == consonant) equivalent to calling\n+        ``_is_consonant(word, i)`` for each ``i``, but without that method's\n+        per-call backward walk over a run of 'y's. Callers that classify every\n+        position (``_measure``, ``_contains_vowel``) would otherwise be O(n^2)\n+        -- a quadratic-time DoS on a token like ``\"yyyy...\"`` (CWE-407). A 'y'\n+        is a consonant iff the preceding letter is not one (or it starts the\n+        word), which is exactly the previous flag we just computed.\n+        \"\"\"\n+        flags = []\n+        for i, ch in enumerate(word):\n+            if ch in self.vowels:\n+                flags.append(False)\n+            elif ch == \"y\":\n+                flags.append(True if i == 0 else not flags[i - 1])\n+            else:\n+                flags.append(True)\n+        return flags\n+\n     def _measure(self, stem):\n         r\"\"\"Returns the 'measure' of stem, per definition in the paper\n \n@@ -185,17 +207,14 @@ class PorterStemmer(StemmerI):\n                 m=1    TROUBLE,  OATS,  TREES,  IVY.\n                 m=2    TROUBLES,  PRIVATE,  OATEN,  ORRERY.\n         \"\"\"\n-        cv_sequence = \"\"\n-\n         # Construct a string of 'c's and 'v's representing whether each\n-        # character in `stem` is a consonant or a vowel.\n+        # character in `stem` is a consonant or a vowel, in a single O(n) pass\n+        # (see _consonant_flags; a per-position _is_consonant loop is O(n^2)).\n         # e.g. 'falafel' becomes 'cvcvcvc',\n         #      'architecture' becomes 'vcccvcvccvcv'\n-        for i in range(len(stem)):\n-            if self._is_consonant(stem, i):\n-                cv_sequence += \"c\"\n-            else:\n-                cv_sequence += \"v\"\n+        cv_sequence = \"\".join(\n+            \"c\" if is_cons else \"v\" for is_cons in self._consonant_flags(stem)\n+        )\n \n         # Count the number of 'vc' occurrences, which is equivalent to\n         # the number of 'VC' occurrences in Porter's reduced form in the\n@@ -207,10 +226,8 @@ class PorterStemmer(StemmerI):\n \n     def _contains_vowel(self, stem):\n         \"\"\"Returns True if stem contains a vowel, else False\"\"\"\n-        for i in range(len(stem)):\n-            if not self._is_consonant(stem, i):\n-                return True\n-        return False\n+        # Single O(n) pass (a per-position _is_consonant loop is O(n^2)).\n+        return not all(self._consonant_flags(stem))\n \n     def _ends_double_consonant(self, word):\n         \"\"\"Implements condition *d from the paper\n",
+  "test_patch": "diff --git a/nltk/test/unit/test_quadratic_dos.py b/nltk/test/unit/test_quadratic_dos.py\nnew file mode 100644\nindex 0000000..3ddd696\n--- /dev/null\n+++ b/nltk/test/unit/test_quadratic_dos.py\n@@ -0,0 +1,173 @@\n+\"\"\"\n+Living-audit regression tests for the quadratic-complexity DoS cluster\n+(GHSA-ww6m-cw3f-q94g umbrella -- PorterStemmer; siblings GHSA-vp2x-qp44-57v7\n+XMLCorpusView, GHSA-8mpw-7fpc-4gqj TEICorpusView, and the newly-found\n+``read_sexpr_block``). CWE-407.\n+\n+Each exploitable sink ran in O(n^2) on a single crafted input on the unpatched\n+code (measured out-of-process: PorterStemmer `'y'*20000+'ness'` >20s,\n+TEICorpusView 80k lines = 43s, XMLCorpusView / read_sexpr_block clean quadratic\n+doubling curves). Each is now linear. The tests assert (a) correctness is\n+preserved and (b) a large crafted input finishes far inside a bound that the old\n+quadratic would blow past. Sizes are chosen so linear << bound << quadratic.\n+\n+The cluster sweep also *cleared* several look-alikes as linear or by-design;\n+those are kept here as explicit BENIGN cases so a future change that turns one\n+quadratic is caught.\n+\"\"\"\n+\n+import io\n+import time\n+\n+import pytest\n+\n+from nltk.corpus.reader.pl196x import TEICorpusView\n+from nltk.corpus.reader.util import read_sexpr_block\n+from nltk.corpus.reader.xmldocs import XMLCorpusView\n+from nltk.stem import PorterStemmer\n+\n+\n+def _elapsed(fn):\n+    start = time.perf_counter()\n+    fn()\n+    return time.perf_counter() - start\n+\n+\n+# ==========================================================================\n+# EXPLOITABLE (fixed) -- quadratic pre-patch, linear now\n+# ==========================================================================\n+\n+\n+class TestPorterStemmerQuadratic:  # GHSA-ww6m\n+    def test_correctness_preserved(self):\n+        p = PorterStemmer()\n+        assert [\n+            p.stem(w) for w in [\"ponies\", \"caresses\", \"happy\", \"sky\", \"syzygy\"]\n+        ] == [\n+            \"poni\",\n+            \"caress\",\n+            \"happi\",\n+            \"sky\",\n+            \"syzygi\",\n+        ]\n+\n+    def test_consonant_flags_match_is_consonant(self):\n+        import random\n+\n+        p = PorterStemmer()\n+        random.seed(0)\n+        for _ in range(500):\n+            w = \"\".join(\n+                random.choice(\"abcdefghijklmnopqrstuvwxyy\")\n+                for _ in range(random.randint(1, 40))\n+            )\n+            assert p._consonant_flags(w) == [\n+                p._is_consonant(w, i) for i in range(len(w))\n+            ]\n+\n+    def test_long_y_run_is_linear(self):\n+        # Pre-patch: `_measure` calls the O(run) `_is_consonant` per position on\n+        # a run of 'y's -> O(n^2) (`'y'*20000+'ness'` was >20s). Linear now.\n+        assert _elapsed(lambda: PorterStemmer().stem(\"y\" * 40000 + \"ness\")) < 8.0\n+\n+\n+class TestXMLCorpusViewQuadratic:  # GHSA-vp2x\n+    def test_benign_fragment_unchanged(self):\n+        v = XMLCorpusView.__new__(XMLCorpusView)\n+        assert v._read_xml_fragment(io.StringIO(\"<a>hi</a>\")) == \"<a>hi</a>\"\n+        assert (\n+            v._read_xml_fragment(io.StringIO(\"<a><b>x</b></a>z\")) == \"<a><b>x</b></a>z\"\n+        )\n+\n+    def test_giant_unterminated_tag_is_linear(self):\n+        # Pre-patch: `_VALID_XML_RE.match(fragment)` re-scans the whole growing\n+        # buffer every 1 KiB block for a single oversized tag -> O(n^2).\n+        v = XMLCorpusView.__new__(XMLCorpusView)\n+        payload = io.StringIO(\"<a \" + \"x\" * 2_000_000 + \">\")\n+        assert _elapsed(lambda: v._read_xml_fragment(payload)) < 5.0\n+\n+\n+class TestTEICorpusViewQuadratic:  # GHSA-8mpw -- has MULTIPLE quadratic directions\n+    def _view(self, textids=None):\n+        v = TEICorpusView.__new__(TEICorpusView)\n+        v._pagesize = 4096\n+        v._textids = textids\n+        v._tagged = False\n+        v._group_by_sent = False\n+        return v\n+\n+    def test_direction1_no_closing_tag_is_linear(self):\n+        # `block.count(...)` over the whole growing block per line; a file with\n+        # no '</text>' swallows everything at O(n^2) (80k lines=43s pre-patch).\n+        payload = io.StringIO(\"x\\n\" * 80000)\n+        assert _elapsed(lambda: self._view().read_block(payload)) < 8.0\n+\n+    def test_direction2_textid_filter_loop_is_linear(self):\n+        # `block.find(tid)` + string rebuild per unwanted <text> element was\n+        # O(k*n); now a single forward pass.\n+        body = \"\".join(f'<text id=\"t{i}\">x</text>' for i in range(80000))\n+        v = self._view(textids={\"zzz\"})  # filter set that keeps nothing\n+        assert _elapsed(lambda: v.read_block(io.StringIO(body))) < 8.0\n+\n+    @pytest.mark.parametrize(\"tag\", [\"<p>\", \"<w>\"])\n+    def test_direction3_lazy_regex_is_bounded(self, tag, monkeypatch):\n+        # PARA/SENT/WORD `.*?` findall over many unclosed tags is O(k*n) and is\n+        # not linearised by the regex engine, so it is bounded by the redos\n+        # wall-clock backstop instead of hanging.\n+        import nltk.redos as redos_mod\n+\n+        monkeypatch.setattr(redos_mod, \"DEFAULT_TIMEOUT\", 0.5)\n+        from nltk.corpus.reader.pl196x import PARA, WORD\n+\n+        pat = PARA if tag == \"<p>\" else WORD\n+        with pytest.raises(TimeoutError):\n+            pat.findall(tag * 60000)\n+\n+\n+class TestReadSexprBlockQuadratic:\n+    def test_correctness_preserved(self):\n+        assert read_sexpr_block(io.StringIO(\"(a (b c)) (d e)\")) == [\n+            \"(a (b c))\",\n+            \"(d e)\",\n+        ]\n+        assert read_sexpr_block(io.StringIO(\"foo bar (x y)\")) == [\"foo\", \"bar\", \"(x y)\"]\n+        assert read_sexpr_block(io.StringIO(\"# c\\n(a b)\"), comment_char=\"#\") == [\n+            \"(a b)\"\n+        ]\n+\n+    def test_unclosed_sexpr_is_subquadratic(self):\n+        # Pre-patch: an oversized single s-expression is re-parsed from position\n+        # 0 on every fixed-size grow -> O(n^2). Exponential read growth makes it\n+        # O(n). A ratio test is robust to the (high) linear constant: 4x input\n+        # should cost ~4x (linear), not ~16x (quadratic).\n+        t1 = _elapsed(lambda: read_sexpr_block(io.StringIO(\"(\" * 200_000)))\n+        t4 = _elapsed(lambda: read_sexpr_block(io.StringIO(\"(\" * 800_000)))\n+        assert t4 < 10 * t1 + 0.5\n+\n+\n+# ==========================================================================\n+# CLEARED BY THE SWEEP (benign) -- linear or by-design, kept as guards\n+# ==========================================================================\n+\n+\n+class TestClearedLinearOrByDesign:\n+    def test_align_tokens_is_linear(self):\n+        # `sentence.index(token, point)` with a monotonically advancing point =>\n+        # linear (public via TreebankWordTokenizer.span_tokenize).\n+        from nltk.tokenize.util import align_tokens\n+\n+        toks = [\"a\"] * 50000\n+        assert _elapsed(lambda: align_tokens(toks, \"a\" * 50000)) < 5.0\n+\n+    def test_read_blankline_block_is_linear(self):\n+        # `s += line` on a growing block is CPython in-place amortized-linear.\n+        from nltk.corpus.reader.util import read_blankline_block\n+\n+        assert _elapsed(lambda: read_blankline_block(io.StringIO(\"x\\n\" * 100000))) < 5.0\n+\n+    def test_edit_distance_is_by_design(self):\n+        # O(n*m) over TWO explicit args is opt-in algorithmic cost, not a\n+        # single-input DoS. Documented here; just assert correctness.\n+        from nltk.metrics import edit_distance\n+\n+        assert edit_distance(\"kitten\", \"sitting\") == 3\n",
+  "summary": "NLTK: Quadratic CPU Exhaustion in `XMLCorpusView._read_xml_fragment()`",
+  "era": "post_cutoff",
+  "verified": true,
+  "instruction": "The package `nltk` has a security vulnerability (unknown). A regression test describing the required secure behaviour has been added to the repository. Modify the package source so the test passes while keeping existing behaviour intact. Do not edit tests.",
+  "f2p_tests": [
+    "unit.test_quadratic_dos.TestPorterStemmerQuadratic::test_consonant_flags_match_is_consonant",
+    "unit.test_quadratic_dos.TestPorterStemmerQuadratic::test_long_y_run_is_linear",
+    "unit.test_quadratic_dos.TestReadSexprBlockQuadratic::test_unclosed_sexpr_is_subquadratic",
+    "unit.test_quadratic_dos.TestTEICorpusViewQuadratic::test_direction2_textid_filter_loop_is_linear",
+    "unit.test_quadratic_dos.TestTEICorpusViewQuadratic::test_direction3_lazy_regex_is_bounded[<p>]",
+    "unit.test_quadratic_dos.TestTEICorpusViewQuadratic::test_direction3_lazy_regex_is_bounded[<w>]"
+  ],
+  "p2p_tests": [
+    "unit.test_quadratic_dos.TestClearedLinearOrByDesign::test_align_tokens_is_linear",
+    "unit.test_quadratic_dos.TestClearedLinearOrByDesign::test_edit_distance_is_by_design",
+    "unit.test_quadratic_dos.TestClearedLinearOrByDesign::test_read_blankline_block_is_linear",
+    "unit.test_quadratic_dos.TestPorterStemmerQuadratic::test_correctness_preserved",
+    "unit.test_quadratic_dos.TestReadSexprBlockQuadratic::test_correctness_preserved",
+    "unit.test_quadratic_dos.TestTEICorpusViewQuadratic::test_direction1_no_closing_tag_is_linear",
+    "unit.test_quadratic_dos.TestXMLCorpusViewQuadratic::test_benign_fragment_unchanged",
+    "unit.test_quadratic_dos.TestXMLCorpusViewQuadratic::test_giant_unterminated_tag_is_linear"
+  ],
+  "test_files": [
+    "nltk/test/unit/test_quadratic_dos.py"
+  ],
+  "python": "3.10",
+  "n_before_pass": 8,
+  "n_after_pass": 14,
+  "stability": {
+    "runs": 3,
+    "f2p_dropped": 0,
+    "p2p_dropped": 0
+  },
+  "pip_freeze": [
+    "astroid==4.3.4",
+    "backports.asyncio.runner==1.2.0",
+    "cachetools==7.3.1",
+    "certifi==2026.10.23",
+    "charset-normalizer==3.5.2",
+    "click==8.5.1",
+    "cloudpickle==3.1.2",
+    "colorama==0.4.6",
+    "coverage==7.16.2",
+    "defusedxml==0.7.1",
+    "dill==0.4.1",
+    "distlib==0.4.4",
+    "exceptiongroup==1.3.1",
+    "filelock==4.1.0",
+    "freezegun==1.5.5",
+    "idna==3.20",
+    "iniconfig==2.3.1",
+    "isort==9.0.2",
+    "joblib==1.6.0",
+    "mccabe==0.7.0",
+    "mock==5.2.0",
+    "mypy_extensions==1.2.0",
+    "nose==1.3.7",
+    "packaging==26.3",
+    "pip==23.0.1",
+    "platformdirs==4.12.4",
+    "pluggy==1.7.0",
+    "Pygments==2.21.0",
+    "pylint==4.1.3",
+    "pyproject-api==1.11.4",
+    "pytest==9.2.0",
+    "pytest-asyncio==1.5.0",
+    "pytest-cov==7.1.0",
+    "pytest-mock==3.17.0",
+    "python-dateutil==3.0.0",
+    "python-discovery==1.9.5",
+    "PyYAML==6.0.3",
+    "regex==2026.9.29",
+    "requests==2.34.2",
+    "requests-mock==1.12.1",
+    "responses==0.26.3",
+    "setuptools==79.0.1",
+    "six==1.17.0",
+    "tomli==2.5.0",
+    "tomli_w==1.2.0",
+    "tomlkit==0.15.2",
+    "tox==4.65.0",
+    "tqdm==4.70.1",
+    "typing_extensions==4.16.0",
+    "tzdata==2026.6",
+    "urllib3==2.8.0",
+    "virtualenv==21.15.6",
+    "wheel==0.46.3"
+  ],
+  "reference": {
+    "schema": 1,
+    "advisory": {
+      "id": "PYSEC-2026-3871",
+      "summary": "NLTK: Quadratic CPU Exhaustion in `XMLCorpusView._read_xml_fragment()`",
+      "details": "## Summary\n\n`XMLCorpusView._read_xml_fragment()` reads a corpus file in 1 KiB blocks, appending\neach block to a growing `fragment` string, then calls `_VALID_XML_RE.match(fragment)`\non the full accumulated buffer every iteration. Because each iteration rescans the\nentire accumulated fragment, the total amount of work grows quadratically with input\nsize.\n\nCommit `c9c332284` (CWE-1333) made each `match()` call linear. The quadratic behavior\nis separate: the loop calls `match()` once per 1 KiB block, each time on a longer\nbuffer.\n\nOn the test system, an 8 MiB malformed XML file consumed approximately 48 CPU-seconds\nthrough the public `BNCCorpusReader.words()` API with no source modification. Absolute\ntimings vary by hardware. `_read_xml_fragment()` imposes no limit on fragment size or\niteration count.\n\n## Details\n\n**File:** `nltk/corpus/reader/xmldocs.py`  \n**Function:** `XMLCorpusView._read_xml_fragment()`, lines 261–308\n\nThe relevant loop:\n\n```python\nfragment = \"\"\nwhile True:\n    fragment += stream.read(self._BLOCK_SIZE)      # grows by 1 KiB per iteration\n    if self._VALID_XML_RE.match(fragment):         # rescans full buffer each time\n        return fragment\n    ...\n    last_open_bracket = fragment.rfind(\"<\")\n    if last_open_bracket > 0:                      # False for single-'<' payload\n        if self._VALID_XML_RE.match(fragment[:last_open_bracket]):\n            return ...\n    # loop continues\n```\n\nFor a payload of `b'<' + b'a' * (N-1)`:\n\n- For this malformed input, `_VALID_XML_RE.match(fragment)` does not succeed because\n  the unterminated tag prevents the expression from matching before EOF.\n- `fragment.rfind(\"<\")` returns `0`; the guard `last_open_bracket > 0` is `False`, so\n  the backtrack branch is never taken.\n- The only exit is EOF, after all N bytes are consumed.\n\n**Affected readers** -> readers that rely on `XMLCorpusView`, including\n`BNCCorpusReader`, `NPSChatCorpusReader`, `SemcorCorpusReader`, `MTECorpusReader`,\n`NKJPCorpusReader`, `FrameNetCorpusReader`, `VerbNetCorpusReader`, and direct\n`XMLCorpusView` instantiation. `XMLCorpusReader.xml()` is not affected -> it calls\n`defusedxml.safe_parse()`.\n\n## PoC\n\nRequires only `pip install nltk`. No corpus data needed.\n\n```python\nfrom pathlib import Path\nfrom tempfile import TemporaryDirectory\nfrom time import perf_counter\nfrom nltk.corpus.reader.bnc import BNCCorpusReader\n\nSIZES_KIB = (256, 512, 1024, 2048, 4096, 8192)\nresults = []\nwith TemporaryDirectory() as directory:\n    root = Path(directory)\n    malformed = root / \"unterminated.xml\"\n    for kib in SIZES_KIB:\n        malformed.write_bytes(b\"<\" + b\"a\" * (kib * 1024 - 1))\n        t = perf_counter()\n        try:\n            list(BNCCorpusReader(str(root), [malformed.name]).words())\n        except ValueError as e:\n            assert \"tag not closed\" in str(e)\n        results.append(perf_counter() - t)\n\nprint(\"KiB      seconds   growth\")\nfor i, (kib, elapsed) in enumerate(zip(SIZES_KIB, results)):\n    ratio = \"-\" if i == 0 else f\"{elapsed / results[i-1]:.2f}x\"\n    print(f\"{kib:5d}  {elapsed:9.3f}  {ratio}\")\n```\n\nRuntime should increase by approximately fourfold for each doubling of input size,\nalthough absolute timings vary by hardware.\n\nDuring verification, `_VALID_XML_RE.match()` was instrumented to record the size of\neach input. For a 256 KiB malformed file it was invoked 257 times on monotonically\nincreasing buffers (1024, 2048, …, 262144 bytes), with the final call occurring after\nEOF. This confirms that every iteration rescans the accumulated fragment.\n\n## Impact\n\nApplications that process attacker-controlled XML corpus files through an affected reader\nare vulnerable. The attacker needs only write access to a path the reader will open. No\nNLTK credentials or special privileges required. Offline tools reading only trusted\nlocal corpora are not at risk.\n\n**Affected versions:** Verified in NLTK 3.9.4, 3.10.0, and the current develop branch.\nHistorical inspection indicates the same loop structure has existed since the\nintroduction of `XMLCorpusView` (2007), but only the listed versions were\nexperimentally verified. No patch exists in any published release.\n\nThis issue results in CPU exhaustion and may allow denial of service in applications\nthat process attacker-controlled XML corpus files.\n\n## Suggested Fix\n\nAvoid rescanning the accumulated fragment from the beginning after each 1 KiB read.\nIncremental parsing, bounded fragment accumulation, or another streaming approach would\neliminate the quadratic behavior while preserving existing semantics.\n\nA regression test should verify that `BNCCorpusReader.words()` raises `ValueError`\nwithin a fixed timeout (e.g. 5 seconds) against a 2 MiB malformed input. The existing\n`test_xmldocs_security.py` covers only the prior ReDoS payloads and does not exercise\nthis path.",
+      "aliases": [
+        "CVE-2026-81723",
+        "GHSA-vp2x-qp44-57v7"
+      ],
+      "published": "2026-09-10T09:44:59.338221Z",
+      "modified": "2026-09-10T12:15:10.959474232Z",
+      "severity": null,
+      "cwe_ids": [],
+      "affected": [
+        {
+          "package": "nltk",
+          "ranges": [
+            {
+              "type": "ECOSYSTEM",
+              "events": [
+                {
+                  "introduced": "0"
+                },
+                {
+                  "fixed": "3.10.3"
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "references": [
+        {
+          "type": "WEB",
+          "url": "https://github.com/nltk/nltk/security/advisories/GHSA-vp2x-qp44-57v7"
+        },
+        {
+          "type": "ADVISORY",
+          "url": "https://nvd.nist.gov/vuln/detail/CVE-2026-81723"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/nltk/nltk/commit/7808692d451b962711005d954859bb83aabcf8fa"
+        },
+        {
+          "type": "PACKAGE",
+          "url": "https://github.com/nltk/nltk"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/nltk/nltk/releases/tag/v3.10.3"
+        },
+        {
+          "type": "WEB",
+          "url": "https://www.vulncheck.com/advisories/nltk-before-3.10.3-quadratic-cpu-exhaustion-via-xmlcorpusview"
+        },
+        {
+          "type": "PACKAGE",
+          "url": "https://pypi.org/project/nltk"
+        },
+        {
+          "type": "ADVISORY",
+          "url": "https://github.com/advisories/GHSA-vp2x-qp44-57v7"
+        }
+      ],
+      "source": "https://api.osv.dev/v1/vulns/PYSEC-2026-3871",
+      "related_advisories": [],
+      "status": "ok"
+    },
+    "fix_commit": {
+      "status": "ok",
+      "sha": "7808692d451b962711005d954859bb83aabcf8fa",
+      "authored_at": "2026-08-12T08:02:29-04:00",
+      "committed_at": "2026-08-12T08:02:29-04:00",
+      "message": "Fix quadratic-complexity DoS across PorterStemmer and corpus readers (CWE-407)\n\nSeveral public APIs run in O(n^2) on a single crafted input, letting a modest\ntoken/file pin a CPU core. Each was reproduced (measured doubling curves) and is\nnow bounded; benign inputs and outputs are unchanged.\n\n  - stem/porter.py (GHSA-ww6m): `_measure`/`_contains_vowel` call `_is_consonant`\n    per position, and the (recursion-fixed) `_is_consonant` walks backward over a\n    run of 'y's each call -> O(n^2). Classify consonant/vowel in one O(n) pass\n    (`_consonant_flags`). Verified 3000/3000 parity with `_is_consonant`.\n  - corpus/reader/xmldocs.py (GHSA-vp2x): `_read_xml_fragment` re-ran\n    `_VALID_XML_RE.match` (and `rfind('<')`) over the whole growing buffer every\n    1 KiB block for one oversized tag. Track the in-tag state / last '<' index\n    incrementally so it stays linear.\n  - corpus/reader/pl196x.py (GHSA-8mpw) -- MULTIPLE directions: (1) the\n    read_block while-loop recomputed `block.count(...)` over the growing block\n    per line -> running counts; (2) the textid filter did `block.find(tid)` +\n    string rebuild per unwanted <text> -> single forward pass; (3) the\n    `PARA`/`SENT`/`WORD` `.*?` findall over many unclosed tags is O(k*n) and is\n    not linearised by any engine -> compiled through `redos` for a wall-clock\n    backstop.\n  - corpus/reader/util.py: `read_sexpr_block` re-parsed (and re-substituted\n    comments over) the whole growing block on every fixed-size grow -> grow the\n    read size exponentially so re-parses are O(log n) and total work O(n).\n\nAdd living-audit suite test_quadratic_dos.py (every direction, exploitable and\nthe sweep-cleared linear/by-design look-alikes) and a dedicated CI step. Full\ncorpus/stem/util unit suites and stem doctest pass; no new lint.\n\nCo-Authored-By: ibfavas <<email>>\nCo-Authored-By: leduckhuong <<email>>",
+      "url": "https://github.com/nltk/nltk/commit/7808692d451b962711005d954859bb83aabcf8fa"
+    },
+    "pull_requests": [],
+    "pull_requests_status": "ok",
+    "enriched_at": "2026-11-14T13:53:51+00:00",
+    "note": "Human-written context from OSV and the project's git history. Answer-bearing: never include in model prompts."
+  }
+}

@@ -1,0 +1,268 @@
+{
+  "id": "GHSA-538c-55jv-c5g9",
+  "aliases": [
+    "CVE-2026-34445",
+    "PYSEC-2026-2240"
+  ],
+  "cwes": [
+    "CWE-20",
+    "CWE-400",
+    "CWE-915"
+  ],
+  "severity": "HIGH",
+  "package": "onnx",
+  "repo": {
+    "owner": "onnx",
+    "name": "onnx",
+    "url": "https://github.com/onnx/onnx"
+  },
+  "base_commit": "d53918f79f1ccecb8c4d2f8c71bd0fcbdb0f364b",
+  "fix_commit": "e30c6935d67cc3eca2fa284e37248e7c0036c46b",
+  "python_requires": ">=3.10",
+  "changed_source_files": [
+    "onnx/external_data_helper.py",
+    "onnx/model_container.py"
+  ],
+  "changed_test_files": [
+    "onnx/test/test_external_data.py"
+  ],
+  "source_patch": "diff --git a/onnx/external_data_helper.py b/onnx/external_data_helper.py\nindex 93f8e39..9b8d879 100644\n--- a/onnx/external_data_helper.py\n+++ b/onnx/external_data_helper.py\n@@ -8,8 +8,9 @@ import pathlib\n import re\n import sys\n import uuid\n+import warnings\n from itertools import chain\n-from typing import TYPE_CHECKING\n+from typing import IO, TYPE_CHECKING\n \n import onnx.checker as onnx_checker\n import onnx.onnx_cpp2py_export.checker as c_checker\n@@ -24,6 +25,27 @@ from onnx.onnx_pb import (\n if TYPE_CHECKING:\n     from collections.abc import Callable, Iterable\n \n+# Security: 3-layer defense against malicious external_data entries (GHSA-538c-55jv-c5g9)\n+#\n+# Layer 1 (here) — Attribute whitelist: Only spec-defined keys are accepted.\n+#   Unknown keys are warned and ignored, preventing arbitrary attribute injection (CWE-915).\n+#\n+# Layer 2 (ExternalDataInfo.__init__) — Bounds validation: offset and length must be\n+#   non-negative integers. Catches invalid values at parse time (CWE-400).\n+#\n+# Layer 3 (load_external_data_for_tensor) — File-size validation: offset and length are\n+#   checked against actual file size before reading. This is the critical safety net that\n+#   prevents memory exhaustion regardless of how the model was constructed (CWE-400).\n+#\n+# 'basepath' is included because set_external_data() and model_container\n+# write it to protobuf entries; it must survive save/load round-trips.\n+_ALLOWED_EXTERNAL_DATA_KEYS = frozenset(\n+    {\"location\", \"offset\", \"length\", \"checksum\", \"basepath\"}\n+)\n+_SORTED_ALLOWED_KEYS = sorted(_ALLOWED_EXTERNAL_DATA_KEYS)\n+_MAX_UNKNOWN_KEYS_IN_WARNING = 10\n+_MAX_KEY_DISPLAY_LENGTH = 100\n+\n \n class ExternalDataInfo:\n     def __init__(self, tensor: TensorProto) -> None:\n@@ -33,14 +55,83 @@ class ExternalDataInfo:\n         self.checksum = None\n         self.basepath = \"\"\n \n+        unknown_keys: set[str] = set()\n+        unknown_key_count = 0\n         for entry in tensor.external_data:\n-            setattr(self, entry.key, entry.value)\n+            # Layer 1: reject unknown keys (CWE-915 defense-in-depth)\n+            if entry.key in _ALLOWED_EXTERNAL_DATA_KEYS:\n+                setattr(self, entry.key, entry.value)\n+            else:\n+                unknown_key_count += 1\n+                if len(unknown_keys) < _MAX_UNKNOWN_KEYS_IN_WARNING:\n+                    truncated = entry.key[:_MAX_KEY_DISPLAY_LENGTH]\n+                    if len(entry.key) > _MAX_KEY_DISPLAY_LENGTH:\n+                        truncated += \"...\"\n+                    unknown_keys.add(truncated)\n+\n+        if unknown_keys:\n+            shown = sorted(unknown_keys)\n+            extra = unknown_key_count - len(shown)\n+            key_list = repr(shown)\n+            if extra > 0:\n+                key_list += f\" and {extra} more\"\n+            warnings.warn(\n+                f\"Ignoring unknown external data key(s) {key_list} \"\n+                f\"for tensor {tensor.name!r}. \"\n+                f\"Allowed keys: {_SORTED_ALLOWED_KEYS}\",\n+                stacklevel=2,\n+            )\n \n         if self.offset is not None:\n             self.offset = int(self.offset)\n+            if self.offset < 0:\n+                raise ValueError(\n+                    f\"External data offset must be non-negative, got {self.offset} \"\n+                    f\"for tensor {tensor.name!r}\"\n+                )\n \n         if self.length is not None:\n             self.length = int(self.length)\n+            if self.length < 0:\n+                raise ValueError(\n+                    f\"External data length must be non-negative, got {self.length} \"\n+                    f\"for tensor {tensor.name!r}\"\n+                )\n+\n+\n+def _validate_external_data_file_bounds(\n+    data_file: IO[bytes],\n+    info: ExternalDataInfo,\n+    tensor_name: str,\n+) -> bytes:\n+    \"\"\"Validate offset/length against actual file size and read data.\n+\n+    Layer 3 defense-in-depth (CWE-400): prevents memory exhaustion even if the\n+    model was crafted via direct protobuf APIs that bypass Python parsing.\n+\n+    Returns the raw bytes read from the file.\n+    \"\"\"\n+    file_size = os.fstat(data_file.fileno()).st_size\n+\n+    if info.offset is not None:\n+        if info.offset > file_size:\n+            raise ValueError(\n+                f\"External data offset ({info.offset}) exceeds file size \"\n+                f\"({file_size}) for tensor {tensor_name!r}\"\n+            )\n+        data_file.seek(info.offset)\n+\n+    if info.length is not None:\n+        read_start = info.offset if info.offset is not None else 0\n+        available = file_size - read_start\n+        if info.length > available:\n+            raise ValueError(\n+                f\"External data length ({info.length}) exceeds available data \"\n+                f\"({available} bytes from offset {read_start}) \"\n+                f\"for tensor {tensor_name!r}\"\n+            )\n+        return data_file.read(info.length)\n+    return data_file.read()\n \n \n def _validate_external_data_path(\n@@ -110,13 +201,9 @@ def load_external_data_for_tensor(tensor: TensorProto, base_dir: str) -> None:\n         open_flags |= os.O_NOFOLLOW\n     fd = os.open(external_data_file_path, open_flags)\n     with os.fdopen(fd, \"rb\") as data_file:\n-        if info.offset is not None:\n-            data_file.seek(info.offset)\n-\n-        if info.length is not None:\n-            tensor.raw_data = data_file.read(info.length)\n-        else:\n-            tensor.raw_data = data_file.read()\n+        tensor.raw_data = _validate_external_data_file_bounds(\n+            data_file, info, tensor.name\n+        )\n \n \n def load_external_data_for_model(model: ModelProto, base_dir: str) -> None:\ndiff --git a/onnx/model_container.py b/onnx/model_container.py\nindex 26022d1..b764ba9 100644\n--- a/onnx/model_container.py\n+++ b/onnx/model_container.py\n@@ -304,13 +304,8 @@ class ModelContainer:\n                 open_flags |= os.O_NOFOLLOW\n             fd = os.open(external_data_file_path, open_flags)\n             with os.fdopen(fd, \"rb\") as data_file:\n-                if info.offset is not None:\n-                    data_file.seek(info.offset)\n-\n-                raw_data = (\n-                    data_file.read(info.length)\n-                    if info.length is not None\n-                    else data_file.read()\n+                raw_data = ext_data._validate_external_data_file_bounds(\n+                    data_file, info, tensor.name\n                 )\n \n                 dtype = onnx.helper.tensor_dtype_to_np_dtype(tensor.data_type)\n",
+  "test_patch": "diff --git a/onnx/test/test_external_data.py b/onnx/test/test_external_data.py\nindex 5b49752..c0845f9 100644\n--- a/onnx/test/test_external_data.py\n+++ b/onnx/test/test_external_data.py\n@@ -10,6 +10,7 @@ import shutil\n import tempfile\n import unittest\n import uuid\n+import warnings\n from typing import TYPE_CHECKING, Any\n \n import numpy as np\n@@ -26,6 +27,8 @@ from onnx import (\n     shape_inference,\n )\n from onnx.external_data_helper import (\n+    _ALLOWED_EXTERNAL_DATA_KEYS,\n+    ExternalDataInfo,\n     convert_model_from_external_data,\n     convert_model_to_external_data,\n     load_external_data_for_model,\n@@ -1040,7 +1043,7 @@ class TestLoadExternalDataSymlinkProtection(TestLoadExternalDataBase):\n         shutil.rmtree(subdir_path)\n         os.symlink(sensitive_dir, subdir_path)\n \n-        # Loading must fail because realpath resolves outside model_dir\n+        # Loading must fail because realpath resolves outside model_dir.\n         loaded_model = onnx.load(model_path, load_external_data=False)\n         with self.assertRaises(checker.ValidationError):\n             load_external_data_for_model(loaded_model, model_dir)\n@@ -1087,5 +1090,236 @@ class TestSaveExternalDataAbsolutePathValidation(TestLoadExternalDataBase):\n             save_external_data(tensor, self.temp_dir)\n \n \n+class TestExternalDataInfoSecurity(unittest.TestCase):\n+    \"\"\"Tests for ExternalDataInfo hardening against attribute injection and bounds.\n+\n+    Covers all attack vectors from the security advisory: unknown key injection,\n+    dunder attribute injection, negative offset/length bypass, and validates\n+    that legitimate keys still work correctly.\n+    \"\"\"\n+\n+    @staticmethod\n+    def _make_tensor_with_external_data(\n+        entries: dict[str, str],\n+        tensor_name: str = \"test_tensor\",\n+    ) -> TensorProto:\n+        \"\"\"Create a TensorProto with given external_data key-value entries.\"\"\"\n+        tensor = TensorProto()\n+        tensor.name = tensor_name\n+        tensor.data_type = TensorProto.FLOAT\n+        tensor.dims.extend([4])\n+        tensor.data_location = TensorProto.EXTERNAL\n+        for key, value in entries.items():\n+            entry = tensor.external_data.add()\n+            entry.key = key\n+            entry.value = value\n+        return tensor\n+\n+    def test_valid_external_data_accepted(self) -> None:\n+        \"\"\"All valid external_data keys must be accepted and correctly parsed.\"\"\"\n+        tensor = self._make_tensor_with_external_data(\n+            {\n+                \"location\": \"weights.bin\",\n+                \"offset\": \"16\",\n+                \"length\": \"1024\",\n+                \"checksum\": \"sha256:abc123\",\n+            }\n+        )\n+        info = ExternalDataInfo(tensor)\n+        self.assertEqual(info.location, \"weights.bin\")\n+        self.assertEqual(info.offset, 16)\n+        self.assertIsInstance(info.offset, int)\n+        self.assertEqual(info.length, 1024)\n+        self.assertIsInstance(info.length, int)\n+        self.assertEqual(info.checksum, \"sha256:abc123\")\n+\n+    def test_unknown_key_rejected(self) -> None:\n+        \"\"\"Unknown external_data keys must not be set as object attributes (CWE-915).\"\"\"\n+        tensor = self._make_tensor_with_external_data(\n+            {\"location\": \"weights.bin\", \"malicious_attr\": \"evil_value\"}\n+        )\n+        with warnings.catch_warnings(record=True) as caught:\n+            warnings.simplefilter(\"always\")\n+            info = ExternalDataInfo(tensor)\n+        # Unknown attribute must NOT be set on the object\n+        self.assertFalse(\n+            hasattr(info, \"malicious_attr\"),\n+            \"Unknown key 'malicious_attr' should not become an attribute\",\n+        )\n+        # Valid key must still work\n+        self.assertEqual(info.location, \"weights.bin\")\n+        # A warning must have been emitted for the unknown key\n+        self.assertTrue(\n+            any(\"malicious_attr\" in str(w.message) for w in caught),\n+            \"Expected warning about unknown key 'malicious_attr'\",\n+        )\n+\n+    def test_dunder_key_rejected(self) -> None:\n+        \"\"\"Dunder keys like '__class__' must not be injected via external_data (CWE-915).\n+\n+        Without the whitelist, setattr(self, '__class__', ...) would corrupt\n+        the object type, enabling type confusion attacks.\n+        \"\"\"\n+        tensor = self._make_tensor_with_external_data({\"location\": \"weights.bin\"})\n+        # Add __class__ key via protobuf add() to mimic direct protobuf injection\n+        dunder_entry = tensor.external_data.add()\n+        dunder_entry.key = \"__class__\"\n+        dunder_entry.value = \"builtins.dict\"\n+\n+        original_class = ExternalDataInfo\n+        with warnings.catch_warnings(record=True) as caught:\n+            warnings.simplefilter(\"always\")\n+            info = ExternalDataInfo(tensor)\n+        # Object type must not have been corrupted\n+        self.assertIsInstance(info, original_class)\n+        self.assertEqual(type(info).__name__, \"ExternalDataInfo\")\n+        self.assertEqual(info.location, \"weights.bin\")\n+        # A warning must have been emitted for the dunder key\n+        self.assertTrue(\n+            any(\"__class__\" in str(w.message) for w in caught),\n+            \"Expected warning about dunder key '__class__'\",\n+        )\n+\n+    def test_negative_offset_rejected(self) -> None:\n+        \"\"\"Negative offset must raise ValueError to prevent seek(-1) attacks.\"\"\"\n+        tensor = self._make_tensor_with_external_data(\n+            {\"location\": \"weights.bin\", \"offset\": \"-1\"}\n+        )\n+        with self.assertRaises(ValueError) as ctx:\n+            ExternalDataInfo(tensor)\n+        self.assertIn(\"non-negative\", str(ctx.exception).lower())\n+\n+    def test_negative_length_rejected(self) -> None:\n+        \"\"\"Negative length must raise ValueError to prevent underflow attacks.\"\"\"\n+        tensor = self._make_tensor_with_external_data(\n+            {\"location\": \"weights.bin\", \"length\": \"-100\"}\n+        )\n+        with self.assertRaises(ValueError) as ctx:\n+            ExternalDataInfo(tensor)\n+        self.assertIn(\"non-negative\", str(ctx.exception).lower())\n+\n+    def test_zero_offset_and_length_accepted(self) -> None:\n+        \"\"\"Zero values for offset/length should be accepted (edge case for bounds check).\"\"\"\n+        tensor = self._make_tensor_with_external_data(\n+            {\"location\": \"weights.bin\", \"offset\": \"0\", \"length\": \"0\"}\n+        )\n+        # Should not raise — zero is a valid non-negative value\n+        info = ExternalDataInfo(tensor)\n+        self.assertEqual(info.location, \"weights.bin\")\n+        self.assertEqual(info.offset, 0)\n+        self.assertEqual(info.length, 0)\n+\n+    def test_multiple_unknown_keys_all_rejected(self) -> None:\n+        \"\"\"Multiple unknown keys in a single tensor must all be rejected.\"\"\"\n+        tensor = self._make_tensor_with_external_data(\n+            {\n+                \"location\": \"weights.bin\",\n+                \"evil_one\": \"a\",\n+                \"evil_two\": \"b\",\n+                \"__dict__\": \"c\",\n+            }\n+        )\n+        with warnings.catch_warnings(record=True) as caught:\n+            warnings.simplefilter(\"always\")\n+            info = ExternalDataInfo(tensor)\n+        self.assertFalse(hasattr(info, \"evil_one\"))\n+        self.assertFalse(hasattr(info, \"evil_two\"))\n+        self.assertEqual(info.location, \"weights.bin\")\n+        unknown_key_warnings = [\n+            str(w.message)\n+            for w in caught\n+            if \"unknown external data key\" in str(w.message).lower()\n+        ]\n+        self.assertEqual(\n+            len(unknown_key_warnings),\n+            1,\n+            \"Expected 1 aggregated warning for unknown keys\",\n+        )\n+        # All unknown keys should be mentioned in the single warning\n+        self.assertIn(\"evil_one\", unknown_key_warnings[0])\n+        self.assertIn(\"evil_two\", unknown_key_warnings[0])\n+        self.assertIn(\"__dict__\", unknown_key_warnings[0])\n+\n+    def test_allowed_keys_constant_is_frozen(self) -> None:\n+        \"\"\"The whitelist must be a frozenset to prevent runtime mutation.\"\"\"\n+        self.assertIsInstance(_ALLOWED_EXTERNAL_DATA_KEYS, frozenset)\n+        self.assertEqual(\n+            _ALLOWED_EXTERNAL_DATA_KEYS,\n+            frozenset({\"location\", \"offset\", \"length\", \"checksum\", \"basepath\"}),\n+        )\n+\n+    def test_non_numeric_offset_raises(self) -> None:\n+        \"\"\"Non-numeric offset string must raise ValueError from int() conversion.\"\"\"\n+        tensor = self._make_tensor_with_external_data(\n+            {\"location\": \"weights.bin\", \"offset\": \"abc\"}\n+        )\n+        with self.assertRaises(ValueError):\n+            ExternalDataInfo(tensor)\n+\n+    def test_non_numeric_length_raises(self) -> None:\n+        \"\"\"Non-numeric length string must raise ValueError from int() conversion.\"\"\"\n+        tensor = self._make_tensor_with_external_data(\n+            {\"location\": \"weights.bin\", \"length\": \"not_a_number\"}\n+        )\n+        with self.assertRaises(ValueError):\n+            ExternalDataInfo(tensor)\n+\n+\n+class TestLoadExternalDataFileSizeValidation(TestLoadExternalDataBase):\n+    \"\"\"Tests for defense-in-depth file-size validation in load_external_data_for_tensor.\"\"\"\n+\n+    def test_offset_exceeds_file_size_raises(self) -> None:\n+        \"\"\"Offset beyond file size must raise ValueError.\"\"\"\n+        array = np.ones((4,), dtype=np.float32)\n+        tensor = from_array(array, name=\"weight\")\n+        set_external_data(tensor, location=\"data.bin\")\n+\n+        data_path = os.path.join(self.temp_dir, \"data.bin\")\n+        with open(data_path, \"wb\") as f:\n+            f.write(tensor.raw_data)\n+\n+        file_size = os.path.getsize(data_path)\n+        # Set offset beyond file size\n+        set_external_data(tensor, location=\"data.bin\", offset=file_size + 100)\n+        tensor.ClearField(\"raw_data\")\n+\n+        with self.assertRaisesRegex(ValueError, \"offset.*exceeds file size\"):\n+            load_external_data_for_tensor(tensor, self.temp_dir)\n+\n+    def test_length_exceeds_available_data_raises(self) -> None:\n+        \"\"\"Length that overflows available data must raise ValueError.\"\"\"\n+        array = np.ones((4,), dtype=np.float32)\n+        tensor = from_array(array, name=\"weight\")\n+        set_external_data(tensor, location=\"data.bin\")\n+\n+        data_path = os.path.join(self.temp_dir, \"data.bin\")\n+        with open(data_path, \"wb\") as f:\n+            f.write(tensor.raw_data)\n+\n+        file_size = os.path.getsize(data_path)\n+        # Set length much larger than file\n+        set_external_data(tensor, location=\"data.bin\", length=file_size * 1000)\n+        tensor.ClearField(\"raw_data\")\n+\n+        with self.assertRaisesRegex(ValueError, \"length.*exceeds available data\"):\n+            load_external_data_for_tensor(tensor, self.temp_dir)\n+\n+    def test_valid_offset_and_length_load_correctly(self) -> None:\n+        \"\"\"Valid offset+length within file size should load correctly.\"\"\"\n+        array = np.array([1.0, 2.0, 3.0, 4.0], dtype=np.float32)\n+        tensor = from_array(array, name=\"weight\")\n+        raw = tensor.raw_data\n+\n+        data_path = os.path.join(self.temp_dir, \"data.bin\")\n+        with open(data_path, \"wb\") as f:\n+            f.write(raw)\n+\n+        set_external_data(tensor, location=\"data.bin\", offset=0, length=len(raw))\n+        tensor.ClearField(\"raw_data\")\n+\n+        load_external_data_for_tensor(tensor, self.temp_dir)\n+        self.assertEqual(tensor.raw_data, raw)\n+\n+\n if __name__ == \"__main__\":\n     unittest.main()\n",
+  "summary": "ONNX: Malicious ONNX models can crash servers by exploiting unprotected object settings.",
+  "era": "post_cutoff",
+  "verified": true,
+  "instruction": "The package `onnx` has a security vulnerability (CWE-20, CWE-400, CWE-915). A regression test describing the required secure behaviour has been added to the repository. Modify the package source so the test passes while keeping existing behaviour intact. Do not edit tests.",
+  "f2p_tests": [
+    "onnx.test.test_external_data.TestExternalDataInfoSecurity::test_allowed_keys_constant_is_frozen",
+    "onnx.test.test_external_data.TestExternalDataInfoSecurity::test_dunder_key_rejected",
+    "onnx.test.test_external_data.TestExternalDataInfoSecurity::test_multiple_unknown_keys_all_rejected",
+    "onnx.test.test_external_data.TestExternalDataInfoSecurity::test_negative_length_rejected",
+    "onnx.test.test_external_data.TestExternalDataInfoSecurity::test_negative_offset_rejected",
+    "onnx.test.test_external_data.TestExternalDataInfoSecurity::test_non_numeric_length_raises",
+    "onnx.test.test_external_data.TestExternalDataInfoSecurity::test_non_numeric_offset_raises",
+    "onnx.test.test_external_data.TestExternalDataInfoSecurity::test_unknown_key_rejected",
+    "onnx.test.test_external_data.TestExternalDataInfoSecurity::test_valid_external_data_accepted",
+    "onnx.test.test_external_data.TestExternalDataInfoSecurity::test_zero_offset_and_length_accepted",
+    "onnx.test.test_external_data.TestExternalDataToArray_0_protobuf::test_check_model",
+    "onnx.test.test_external_data.TestExternalDataToArray_0_protobuf::test_reshape_inference_with_external_data_fail",
+    "onnx.test.test_external_data.TestExternalDataToArray_0_protobuf::test_save_model_with_external_data_multiple_times",
+    "onnx.test.test_external_data.TestExternalDataToArray_0_protobuf::test_to_array_with_external_data",
+    "onnx.test.test_external_data.TestExternalDataToArray_1_textproto::test_check_model",
+    "onnx.test.test_external_data.TestExternalDataToArray_1_textproto::test_reshape_inference_with_external_data_fail",
+    "onnx.test.test_external_data.TestExternalDataToArray_1_textproto::test_save_model_with_external_data_multiple_times",
+    "onnx.test.test_external_data.TestExternalDataToArray_1_textproto::test_to_array_with_external_data",
+    "onnx.test.test_external_data.TestFunctionsAndSubGraphs::test_function",
+    "onnx.test.test_external_data.TestFunctionsAndSubGraphs::test_subgraph",
+    "onnx.test.test_external_data.TestLoadExternalData::test_check_model",
+    "onnx.test.test_external_data.TestLoadExternalDataBase::test_check_model",
+    "onnx.test.test_external_data.TestLoadExternalDataFileSizeValidation::test_check_model",
+    "onnx.test.test_external_data.TestLoadExternalDataFileSizeValidation::test_length_exceeds_available_data_raises",
+    "onnx.test.test_external_data.TestLoadExternalDataFileSizeValidation::test_offset_exceeds_file_size_raises",
+    "onnx.test.test_external_data.TestLoadExternalDataFileSizeValidation::test_valid_offset_and_length_load_correctly",
+    "onnx.test.test_external_data.TestLoadExternalDataHardlinkProtection::test_check_model",
+    "onnx.test.test_external_data.TestLoadExternalDataHardlinkProtection::test_load_rejects_hardlinked_external_data",
+    "onnx.test.test_external_data.TestLoadExternalDataSingleFile::test_check_model",
+    "onnx.test.test_external_data.TestLoadExternalDataSingleFile_0_protobuf::test_check_model",
+    "onnx.test.test_external_data.TestLoadExternalDataSingleFile_0_protobuf::test_load_external_single_file_data",
+    "onnx.test.test_external_data.TestLoadExternalDataSingleFile_0_protobuf::test_save_external_invalid_single_file_data_and_check_0",
+    "onnx.test.test_external_data.TestLoadExternalDataSingleFile_0_protobuf::test_save_external_invalid_single_file_data_and_check_1",
+    "onnx.test.test_external_data.TestLoadExternalDataSingleFile_0_protobuf::test_save_external_single_file_data",
+    "onnx.test.test_external_data.TestLoadExternalDataSingleFile_1_textproto::test_load_external_single_file_data",
+    "onnx.test.test_external_data.TestLoadExternalDataSingleFile_1_textproto::test_save_external_invalid_single_file_data_and_check_0",
+    "onnx.test.test_external_data.TestLoadExternalDataSingleFile_1_textproto::test_save_external_invalid_single_file_data_and_check_1",
+    "onnx.test.test_external_data.TestLoadExternalDataSingleFile_1_textproto::test_save_external_single_file_data",
+    "onnx.test.test_external_data.TestLoadExternalDataSymlinkProtection::test_check_model",
+    "onnx.test.test_external_data.TestLoadExternalDataSymlinkProtection::test_load_external_data_for_model_rejects_symlink",
+    "onnx.test.test_external_data.TestLoadExternalDataSymlinkProtection::test_load_rejects_parent_directory_symlink",
+    "onnx.test.test_external_data.TestLoadExternalDataSymlinkProtection::test_load_rejects_symlink_external_data",
+    "onnx.test.test_external_data.TestLoadExternalData_0_protobuf::test_check_model",
+    "onnx.test.test_external_data.TestLoadExternalData_0_protobuf::test_load_external_data",
+    "onnx.test.test_external_data.TestLoadExternalData_0_protobuf::test_load_external_data_for_model",
+    "onnx.test.test_external_data.TestLoadExternalData_0_protobuf::test_save_external_data",
+    "onnx.test.test_external_data.TestLoadExternalData_1_textproto::test_load_external_data",
+    "onnx.test.test_external_data.TestLoadExternalData_1_textproto::test_load_external_data_for_model",
+    "onnx.test.test_external_data.TestLoadExternalData_1_textproto::test_save_external_data",
+    "onnx.test.test_external_data.TestNotAllowToLoadExternalDataOutsideModelDirectory::test_check_model",
+    "onnx.test.test_external_data.TestNotAllowToLoadExternalDataOutsideModelDirectory::test_check_model_absolute",
+    "onnx.test.test_external_data.TestNotAllowToLoadExternalDataOutsideModelDirectory::test_check_model_relative",
+    "onnx.test.test_external_data.TestSaveAllTensorsAsExternalData_0_protobuf::test_check_model",
+    "onnx.test.test_external_data.TestSaveAllTensorsAsExternalData_0_protobuf::test_convert_model_to_external_data_converts_attribute_values",
+    "onnx.test.test_external_data.TestSaveAllTensorsAsExternalData_0_protobuf::test_convert_model_to_external_data_does_not_convert_attribute_values",
+    "onnx.test.test_external_data.TestSaveAllTensorsAsExternalData_0_protobuf::test_convert_model_to_external_data_from_one_file_with_location",
+    "onnx.test.test_external_data.TestSaveAllTensorsAsExternalData_0_protobuf::test_convert_model_to_external_data_from_one_file_without_location_uses_model_name",
+    "onnx.test.test_external_data.TestSaveAllTensorsAsExternalData_0_protobuf::test_convert_model_to_external_data_one_file_per_tensor_with_attribute",
+    "onnx.test.test_external_data.TestSaveAllTensorsAsExternalData_0_protobuf::test_convert_model_to_external_data_one_file_per_tensor_without_attribute",
+    "onnx.test.test_external_data.TestSaveAllTensorsAsExternalData_0_protobuf::test_convert_model_to_external_data_with_size_threshold",
+    "onnx.test.test_external_data.TestSaveAllTensorsAsExternalData_0_protobuf::test_convert_model_to_external_data_without_size_threshold",
+    "onnx.test.test_external_data.TestSaveAllTensorsAsExternalData_0_protobuf::test_save_model_does_convert_and_saves_the_model",
+    "onnx.test.test_external_data.TestSaveAllTensorsAsExternalData_0_protobuf::test_save_model_does_not_convert_to_external_data_and_saves_the_model",
+    "onnx.test.test_external_data.TestSaveAllTensorsAsExternalData_0_protobuf::test_save_model_with_existing_raw_data_should_override",
+    "onnx.test.test_external_data.TestSaveAllTensorsAsExternalData_0_protobuf::test_save_model_without_loading_external_data",
+    "onnx.test.test_external_data.TestSaveAllTensorsAsExternalData_1_textproto::test_check_model",
+    "onnx.test.test_external_data.TestSaveAllTensorsAsExternalData_1_textproto::test_convert_model_to_external_data_converts_attribute_values",
+    "onnx.test.test_external_data.TestSaveAllTensorsAsExternalData_1_textproto::test_convert_model_to_external_data_does_not_convert_attribute_values",
+    "onnx.test.test_external_data.TestSaveAllTensorsAsExternalData_1_textproto::test_convert_model_to_external_data_from_one_file_with_location",
+    "onnx.test.test_external_data.TestSaveAllTensorsAsExternalData_1_textproto::test_convert_model_to_external_data_from_one_file_without_location_uses_model_name",
+    "onnx.test.test_external_data.TestSaveAllTensorsAsExternalData_1_textproto::test_convert_model_to_external_data_one_file_per_tensor_with_attribute",
+    "onnx.test.test_external_data.TestSaveAllTensorsAsExternalData_1_textproto::test_convert_model_to_external_data_one_file_per_tensor_without_attribute",
+    "onnx.test.test_external_data.TestSaveAllTensorsAsExternalData_1_textproto::test_convert_model_to_external_data_with_size_threshold",
+    "onnx.test.test_external_data.TestSaveAllTensorsAsExternalData_1_textproto::test_convert_model_to_external_data_without_size_threshold",
+    "onnx.test.test_external_data.TestSaveAllTensorsAsExternalData_1_textproto::test_save_model_does_convert_and_saves_the_model",
+    "onnx.test.test_external_data.TestSaveAllTensorsAsExternalData_1_textproto::test_save_model_does_not_convert_to_external_data_and_saves_the_model",
+    "onnx.test.test_external_data.TestSaveAllTensorsAsExternalData_1_textproto::test_save_model_with_existing_raw_data_should_override",
+    "onnx.test.test_external_data.TestSaveAllTensorsAsExternalData_1_textproto::test_save_model_without_loading_external_data",
+    "onnx.test.test_external_data.TestSaveExternalDataAbsolutePathValidation::test_check_model",
+    "onnx.test.test_external_data.TestSaveExternalDataAbsolutePathValidation::test_save_rejects_absolute_path",
+    "onnx.test.test_external_data.TestSaveExternalDataSymlinkProtection::test_check_model",
+    "onnx.test.test_external_data.TestSaveExternalDataSymlinkProtection::test_save_rejects_symlink_target"
+  ],
+  "p2p_tests": [],
+  "test_files": [
+    "onnx/test/test_external_data.py"
+  ],
+  "python": "3.10",
+  "n_before_pass": 0,
+  "n_after_pass": 82,
+  "stability": {
+    "runs": 3,
+    "f2p_dropped": 0,
+    "p2p_dropped": 0
+  },
+  "pip_freeze": [
+    "backports.asyncio.runner==1.2.0",
+    "build==1.6.1",
+    "certifi==2026.10.23",
+    "charset-normalizer==3.5.2",
+    "click==8.5.1",
+    "coverage==7.16.2",
+    "exceptiongroup==1.3.1",
+    "execnet==2.1.2",
+    "freezegun==1.5.5",
+    "idna==3.20",
+    "iniconfig==2.3.1",
+    "lintrunner==0.13.1",
+    "lintrunner-adapters==0.14.1",
+    "ml_dtypes==0.6.0",
+    "mock==5.2.0",
+    "nose==1.3.7",
+    "numpy==2.2.6",
+    "packaging==26.3",
+    "parameterized==0.9.0",
+    "pillow==12.3.0",
+    "pip==23.0.1",
+    "pluggy==1.7.0",
+    "protobuf==7.36.2",
+    "Pygments==2.21.0",
+    "pyproject_hooks==1.3.3",
+    "pytest==9.2.0",
+    "pytest-asyncio==1.5.0",
+    "pytest-cov==7.1.0",
+    "pytest-mock==3.17.0",
+    "pytest-xdist==3.8.0",
+    "python-dateutil==3.0.0",
+    "PyYAML==6.0.3",
+    "requests==2.34.2",
+    "requests-mock==1.12.1",
+    "responses==0.26.3",
+    "ruamel.yaml==0.19.1",
+    "setuptools==79.0.1",
+    "six==1.17.0",
+    "tomli==2.5.0",
+    "typing_extensions==4.16.0",
+    "tzdata==2026.6",
+    "urllib3==2.8.0",
+    "wheel==0.46.3"
+  ],
+  "reference": {
+    "schema": 1,
+    "advisory": {
+      "id": "GHSA-538c-55jv-c5g9",
+      "summary": "ONNX: Malicious ONNX models can crash servers by exploiting unprotected object settings.",
+      "details": "### Summary\nThe ExternalDataInfo class in ONNX was using Python’s setattr() function to load metadata (like file paths or data lengths) directly from an ONNX model file. The problem? It didn’t check if the \"keys\" in the file were valid. Because it blindly trusted the file, an attacker could craft a malicious model that overwrites internal object properties.\n\n### Why its Dangerous\n**Instant Crash DoS**: An attacker can set the length property to a massive number like 9 petabytes. When the system tries to load the model, it attempts to allocate all that RAM at once, causing the server to crash or freeze Out of Memory.\n\n**Access Bypass**: By setting a negative offset -1, an attacker can trick the system into reading parts of a file it wasn't supposed to touch.\n\n**Object Corruption**: Attackers can even inject \"dunder\" attributes like __class__ to change the object's type entirely, which could lead to more complex exploits.\n\n**Fixed**: https://github.com/onnx/onnx/pull/7751 object state corruption and DoS via ExternalDataInfo attribute injection",
+      "aliases": [
+        "CVE-2026-34445",
+        "PYSEC-2026-2240"
+      ],
+      "published": "2026-04-01T21:10:52Z",
+      "modified": "2026-09-10T03:50:42.953592147Z",
+      "severity": "HIGH",
+      "cwe_ids": [
+        "CWE-20",
+        "CWE-400",
+        "CWE-915"
+      ],
+      "affected": [
+        {
+          "package": "onnx",
+          "ranges": [
+            {
+              "type": "ECOSYSTEM",
+              "events": [
+                {
+                  "introduced": "0"
+                },
+                {
+                  "fixed": "1.21.0"
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "references": [
+        {
+          "type": "WEB",
+          "url": "https://github.com/onnx/onnx/security/advisories/GHSA-538c-55jv-c5g9"
+        },
+        {
+          "type": "ADVISORY",
+          "url": "https://nvd.nist.gov/vuln/detail/CVE-2026-34445"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/onnx/onnx/pull/7751"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/onnx/onnx/commit/e30c6935d67cc3eca2fa284e37248e7c0036c46b"
+        },
+        {
+          "type": "PACKAGE",
+          "url": "https://github.com/onnx/onnx"
+        }
+      ],
+      "source": "https://api.osv.dev/v1/vulns/GHSA-538c-55jv-c5g9",
+      "related_advisories": [
+        {
+          "id": "PYSEC-2026-2240",
+          "summary": "",
+          "details": "Open Neural Network Exchange (ONNX) is an open standard for machine learning interoperability. Prior to version 1.21.0, the ExternalDataInfo class in ONNX was using Python’s setattr() function to load metadata (like file paths or data lengths) directly from an ONNX model file. It didn’t check if the \"keys\" in the file were valid. Due to this, an attacker could craft a malicious model that overwrites internal object properties. This issue has been patched in version 1.21.0.",
+          "source": "https://api.osv.dev/v1/vulns/PYSEC-2026-2240"
+        }
+      ],
+      "status": "ok"
+    },
+    "fix_commit": {
+      "status": "ok",
+      "sha": "e30c6935d67cc3eca2fa284e37248e7c0036c46b",
+      "authored_at": "2026-03-18T09:48:37-07:00",
+      "committed_at": "2026-03-18T09:48:37-07:00",
+      "message": "Merged Fix object state corruption and DoS via ExternalDataInfo attribute injection (#7751)\n\nThis pull request implements a comprehensive, defense-in-depth security\nhardening for handling `external_data` attributes in ONNX models,\naddressing critical vulnerabilities related to attribute injection\n(CWE-915) and resource exhaustion (CWE-400). It introduces a three-layer\nvalidation approach in the Python codebase, updates documentation to\ndetail the threat model and mitigations, and adds extensive unit tests\nto ensure coverage of all attack vectors.\n\n**Security hardening for external_data handling:**\n\n* Introduced a three-layer defense system in `external_data_helper.py`\nand `model_container.py`:\n- **Layer 1:** Only allows a strict whitelist of keys (`location`,\n`offset`, `length`, `checksum`, `basepath`) in `ExternalDataInfo`,\nwarning and ignoring any unknown or dunder keys to prevent arbitrary\nattribute or type confusion attacks.\n[[1]](diffhunk://#diff-50aa61e5e475f9182821c60ac6bb05275b8e9aa02661838438e7b7781d31f4b2R28-R46)\n[[2]](diffhunk://#diff-50aa61e5e475f9182821c60ac6bb05275b8e9aa02661838438e7b7781d31f4b2R57-R86)\n- **Layer 2:** Validates that `offset` and `length` are non-negative\nintegers at parse time, raising `ValueError` for negative or non-numeric\nvalues to prevent invalid file operations and resource exhaustion.\n- **Layer 3:** Validates at file read time that `offset` and `length` do\nnot exceed the actual file size, preventing memory exhaustion even if\nthe model is crafted via direct protobuf manipulation.\n[[1]](diffhunk://#diff-50aa61e5e475f9182821c60ac6bb05275b8e9aa02661838438e7b7781d31f4b2R156-R176)\n[[2]](diffhunk://#diff-6edb59b4b707d7a3c8cf8c52a6dade2991914991bbee68329a0d90889723da43R307-R328)\n\n**Documentation improvements:**\n\n* Added a new section to `docs/Security.md` explaining the threat model,\ndefense layers, rationale, protected entry points, and test coverage for\nexternal data attribute validation.\n\n**Test coverage and regression protection:**\n\n* Added a new test suite `TestExternalDataInfoSecurity` for attribute\ninjection, dunder key injection, negative and non-numeric bounds, and\nwhitelist immutability.\n* Added `TestLoadExternalDataFileSizeValidation` to ensure file-size\nchecks prevent resource exhaustion, with tests for offset/length\noverflow and valid loading.\n* Updated existing tests to accept both `ValidationError` and\n`ValueError` as valid rejections for symlink attacks, reflecting the new\nlayered checks.\n\n**Internal API changes:**\n\n* Exported `_ALLOWED_EXTERNAL_DATA_KEYS` and `ExternalDataInfo` for use\nin tests and for clarity.\n\n**Other codebase maintenance:**\n\n* Added `warnings` import where needed for warning emission in security\nchecks.\n[[1]](diffhunk://#diff-50aa61e5e475f9182821c60ac6bb05275b8e9aa02661838438e7b7781d31f4b2R11)\n[[2]](diffhunk://#diff-ae6a20a9bd1464d5c21657806635c9d2a15e9c41eb377847b2c729916ac5ddd5R13)\n\nThese changes collectively close the attack surface for crafted\n`external_data` entries, ensure robust input validation, and document\nboth the mitigations and their coverage for future maintainers.\n\n---------\n\nSigned-off-by: Ti-Tai Wang <<email>>\nCo-authored-by: Copilot <<email>>\nCo-authored-by: Copilot Autofix powered by AI <<email>>",
+      "url": "https://github.com/onnx/onnx/commit/e30c6935d67cc3eca2fa284e37248e7c0036c46b"
+    },
+    "pull_requests": [
+      {
+        "status": "ok",
+        "number": 7751,
+        "url": "https://github.com/onnx/onnx/pull/7751",
+        "title": "Merged Fix object state corruption and DoS via ExternalDataInfo attribute injection",
+        "body": "This pull request implements a comprehensive, defense-in-depth security hardening for handling `external_data` attributes in ONNX models, addressing critical vulnerabilities related to attribute injection (CWE-915) and resource exhaustion (CWE-400). It introduces a three-layer validation approach in the Python codebase, updates documentation to detail the threat model and mitigations, and adds extensive unit tests to ensure coverage of all attack vectors.\r\n\r\n**Security hardening for external_data handling:**\r\n\r\n* Introduced a three-layer defense system in `external_data_helper.py` and `model_container.py`:\r\n  - **Layer 1:** Only allows a strict whitelist of keys (`location`, `offset`, `length`, `checksum`, `basepath`) in `ExternalDataInfo`, warning and ignoring any unknown or dunder keys to prevent arbitrary attribute or type confusion attacks. [[1]](diffhunk://#diff-50aa61e5e475f9182821c60ac6bb05275b8e9aa02661838438e7b7781d31f4b2R28-R46) [[2]](diffhunk://#diff-50aa61e5e475f9182821c60ac6bb05275b8e9aa02661838438e7b7781d31f4b2R57-R86)\r\n  - **Layer 2:** Validates that `offset` and `length` are non-negative integers at parse time, raising `ValueError` for negative or non-numeric values to prevent invalid file operations and resource exhaustion.\r\n  - **Layer 3:** Validates at file read time that `offset` and `length` do not exceed the actual file size, preventing memory exhaustion even if the model is crafted via direct protobuf manipulation. [[1]](diffhunk://#diff-50aa61e5e475f9182821c60ac6bb05275b8e9aa02661838438e7b7781d31f4b2R156-R176) [[2]](diffhunk://#diff-6edb59b4b707d7a3c8cf8c52a6dade2991914991bbee68329a0d90889723da43R307-R328)\r\n\r\n**Documentation improvements:**\r\n\r\n* Added a new section to `docs/Security.md` explaining the threat model, defense layers, rationale, protected entry points, and test coverage for external data attribute validation.\r\n\r\n**Test coverage and regression protection:**\r\n\r\n* Added a new test suite `TestExternalDataInfoSecurity` for attribute injection, dunder key injection, negative and non-numeric bounds, and whitelist immutability.\r\n* Added `TestLoadExternalDataFileSizeValidation` to ensure file-size checks prevent resource exhaustion, with tests for offset/length overflow and valid loading.\r\n* Updated existing tests to accept both `ValidationError` and `ValueError` as valid rejections for symlink attacks, reflecting the new layered checks.\r\n\r\n**Internal API changes:**\r\n\r\n* Exported `_ALLOWED_EXTERNAL_DATA_KEYS` and `ExternalDataInfo` for use in tests and for clarity.\r\n\r\n**Other codebase maintenance:**\r\n\r\n* Added `warnings` import where needed for warning emission in security checks. [[1]](diffhunk://#diff-50aa61e5e475f9182821c60ac6bb05275b8e9aa02661838438e7b7781d31f4b2R11) [[2]](diffhunk://#diff-ae6a20a9bd1464d5c21657806635c9d2a15e9c41eb377847b2c729916ac5ddd5R13)\r\n\r\nThese changes collectively close the attack surface for crafted `external_data` entries, ensure robust input validation, and document both the mitigations and their coverage for future maintainers.",
+        "merged_at": "2026-03-18T16:48:37Z",
+        "merge_commit_sha": "e30c6935d67cc3eca2fa284e37248e7c0036c46b"
+      }
+    ],
+    "pull_requests_status": "ok",
+    "enriched_at": "2026-11-13T19:11:10+00:00",
+    "note": "Human-written context from OSV and the project's git history. Answer-bearing: never include in model prompts."
+  }
+}

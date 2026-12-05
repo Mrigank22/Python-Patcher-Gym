@@ -1,0 +1,207 @@
+{
+  "id": "GHSA-3496-9g83-7v6x",
+  "aliases": [
+    "CVE-2026-59894",
+    "PYSEC-2026-3696"
+  ],
+  "cwes": [
+    "CWE-94"
+  ],
+  "severity": "MODERATE",
+  "package": "sqlparse",
+  "repo": {
+    "owner": "andialbrecht",
+    "name": "sqlparse",
+    "url": "https://github.com/andialbrecht/sqlparse"
+  },
+  "base_commit": "e7d95d494cebc66fd220198ea2eb2cf94a8bb5fe",
+  "fix_commit": "53ff44b53e27cff78259acc1af015506fea60f63",
+  "python_requires": ">=3.10",
+  "changed_source_files": [
+    "sqlparse/filters/output.py"
+  ],
+  "changed_test_files": [
+    "tests/test_format.py"
+  ],
+  "source_patch": "diff --git a/sqlparse/filters/output.py b/sqlparse/filters/output.py\nindex 235db54..d4e20f2 100644\n--- a/sqlparse/filters/output.py\n+++ b/sqlparse/filters/output.py\n@@ -62,9 +62,11 @@ class OutputPythonFilter(OutputFilter):\n                     yield sql.Token(T.Whitespace, after_lb)\n                 continue\n \n-            # Token has escape chars\n-            elif \"'\" in token.value:\n-                token.value = token.value.replace(\"'\", \"\\\\'\")\n+            # Escape backslashes before quotes so a backslash preceding a\n+            # quote cannot break out of the generated string literal\n+            # (GHSA-3496-9g83-7v6x).\n+            else:\n+                token.value = token.value.replace('\\\\', '\\\\\\\\').replace(\"'\", \"\\\\'\")\n \n             # Put the token\n             yield sql.Token(T.Text, token.value)\n@@ -111,9 +113,11 @@ class OutputPHPFilter(OutputFilter):\n                     yield sql.Token(T.Whitespace, after_lb)\n                 continue\n \n-            # Token has escape chars\n-            elif '\"' in token.value:\n-                token.value = token.value.replace('\"', '\\\\\"')\n+            # Escape backslashes before quotes so a backslash preceding a\n+            # quote cannot break out of the generated string literal\n+            # (GHSA-3496-9g83-7v6x).\n+            else:\n+                token.value = token.value.replace('\\\\', '\\\\\\\\').replace('\"', '\\\\\"')\n \n             # Put the token\n             yield sql.Token(T.Text, token.value)\n",
+  "test_patch": "diff --git a/tests/test_format.py b/tests/test_format.py\nindex 0cdbcf8..9349506 100644\n--- a/tests/test_format.py\n+++ b/tests/test_format.py\n@@ -689,6 +689,22 @@ class TestOutputFormat:\n             '$sql  = \"select * \";',\n             '$sql .= \"from foo;\";'])\n \n+    def test_python_escapes_backslashes(self):\n+        # GHSA-3496-9g83-7v6x: backslashes must be escaped before quotes so\n+        # crafted SQL cannot break out of the generated Python string literal.\n+        # SQL  select '\\foo\\'  -> each \\ doubled, each ' escaped.\n+        sql = \"select '\\\\foo\\\\'\"\n+        f = lambda sql: sqlparse.format(sql, output_format='python')\n+        assert f(sql) == \"sql = 'select \\\\'\\\\\\\\foo\\\\\\\\\\\\''\"\n+\n+    def test_php_escapes_backslashes(self):\n+        # GHSA-3496-9g83-7v6x: PHP double-quoted output must escape backslashes\n+        # before quotes; a backslash before a quote otherwise closes the string.\n+        # SQL  select '\\foo\\'  -> each \\ doubled (single quotes need no escaping).\n+        sql = \"select '\\\\foo\\\\'\"\n+        f = lambda sql: sqlparse.format(sql, output_format='php')\n+        assert f(sql) == '$sql = \"select \\'\\\\\\\\foo\\\\\\\\\\'\";'\n+\n     def test_sql(self):\n         # \"sql\" is an allowed option but has no effect\n         sql = 'select * from foo;'\n",
+  "summary": "sqlparse: Generated Python and PHP snippets allow SQL string breakout through unescaped backslashes",
+  "era": "post_cutoff",
+  "verified": true,
+  "instruction": "The package `sqlparse` has a security vulnerability (CWE-94). A regression test describing the required secure behaviour has been added to the repository. Modify the package source so the test passes while keeping existing behaviour intact. Do not edit tests.",
+  "f2p_tests": [
+    "tests.test_format.TestOutputFormat::test_php_escapes_backslashes",
+    "tests.test_format.TestOutputFormat::test_python_escapes_backslashes"
+  ],
+  "p2p_tests": [
+    "tests.test_format.TestFormat::test_identifiercase",
+    "tests.test_format.TestFormat::test_identifiercase_invalid_option",
+    "tests.test_format.TestFormat::test_identifiercase_quotes",
+    "tests.test_format.TestFormat::test_keywordcase",
+    "tests.test_format.TestFormat::test_keywordcase_invalid_option",
+    "tests.test_format.TestFormat::test_notransform_of_quoted_crlf",
+    "tests.test_format.TestFormat::test_preserve_ws",
+    "tests.test_format.TestFormat::test_strip_comments_invalid_option",
+    "tests.test_format.TestFormat::test_strip_comments_multi",
+    "tests.test_format.TestFormat::test_strip_comments_preserves_hint",
+    "tests.test_format.TestFormat::test_strip_comments_preserves_linebreak",
+    "tests.test_format.TestFormat::test_strip_comments_preserves_whitespace",
+    "tests.test_format.TestFormat::test_strip_comments_single",
+    "tests.test_format.TestFormat::test_strip_ws",
+    "tests.test_format.TestFormat::test_strip_ws_invalid_option",
+    "tests.test_format.TestFormatReindent::test_case",
+    "tests.test_format.TestFormatReindent::test_case2",
+    "tests.test_format.TestFormatReindent::test_duplicate_linebreaks",
+    "tests.test_format.TestFormatReindent::test_identifier_and_functions",
+    "tests.test_format.TestFormatReindent::test_identifier_list",
+    "tests.test_format.TestFormatReindent::test_identifier_list_comment_first",
+    "tests.test_format.TestFormatReindent::test_identifier_list_with_functions",
+    "tests.test_format.TestFormatReindent::test_identifier_list_with_wrap_after",
+    "tests.test_format.TestFormatReindent::test_insert_values",
+    "tests.test_format.TestFormatReindent::test_join",
+    "tests.test_format.TestFormatReindent::test_keywordfunctions",
+    "tests.test_format.TestFormatReindent::test_keywords",
+    "tests.test_format.TestFormatReindent::test_keywords_between",
+    "tests.test_format.TestFormatReindent::test_long_identifier_list_with_functions",
+    "tests.test_format.TestFormatReindent::test_nested_identifier_list",
+    "tests.test_format.TestFormatReindent::test_option",
+    "tests.test_format.TestFormatReindent::test_parenthesis",
+    "tests.test_format.TestFormatReindent::test_stmts",
+    "tests.test_format.TestFormatReindent::test_where",
+    "tests.test_format.TestFormatReindentAligned::test_basic",
+    "tests.test_format.TestFormatReindentAligned::test_case_statement",
+    "tests.test_format.TestFormatReindentAligned::test_case_statement_with_between",
+    "tests.test_format.TestFormatReindentAligned::test_group_by",
+    "tests.test_format.TestFormatReindentAligned::test_group_by_subquery",
+    "tests.test_format.TestFormatReindentAligned::test_joins",
+    "tests.test_format.TestFormatReindentAligned::test_window_functions",
+    "tests.test_format.TestOutputFormat::test_invalid_option",
+    "tests.test_format.TestOutputFormat::test_php",
+    "tests.test_format.TestOutputFormat::test_python",
+    "tests.test_format.TestOutputFormat::test_python_multiple_statements",
+    "tests.test_format.TestOutputFormat::test_sql",
+    "tests.test_format.TestSpacesAroundOperators::test_basic",
+    "tests.test_format.TestSpacesAroundOperators::test_bools",
+    "tests.test_format.TestSpacesAroundOperators::test_nested",
+    "tests.test_format.TestSpacesAroundOperators::test_wildcard_vs_mult",
+    "tests.test_format::test_compact[case when foo then 1 else bar end-case\\n    when foo then 1\\n    else bar\\nend-case when foo then 1 else bar end]",
+    "tests.test_format::test_format_column_ordering",
+    "tests.test_format::test_format_json_ops",
+    "tests.test_format::test_format_right_margin_invalid_option[2]",
+    "tests.test_format::test_format_right_margin_invalid_option[ten]",
+    "tests.test_format::test_having_produces_newline",
+    "tests.test_format::test_strip_ws_removes_trailing_ws_in_groups",
+    "tests.test_format::test_truncate_strings",
+    "tests.test_format::test_truncate_strings_doesnt_truncate_identifiers[select \"verrrylongcolumn\" from \"foo\"]",
+    "tests.test_format::test_truncate_strings_doesnt_truncate_identifiers[select verrrylongcolumn from foo]",
+    "tests.test_format::test_truncate_strings_invalid_option2[-1]",
+    "tests.test_format::test_truncate_strings_invalid_option2[0]",
+    "tests.test_format::test_truncate_strings_invalid_option2[bar]"
+  ],
+  "test_files": [
+    "tests/test_format.py"
+  ],
+  "python": "3.10",
+  "n_before_pass": 63,
+  "n_after_pass": 65,
+  "stability": {
+    "runs": 3,
+    "f2p_dropped": 0,
+    "p2p_dropped": 0
+  },
+  "pip_freeze": [
+    "backports.asyncio.runner==1.2.0",
+    "certifi==2026.10.23",
+    "charset-normalizer==3.5.2",
+    "exceptiongroup==1.3.1",
+    "freezegun==1.5.5",
+    "idna==3.20",
+    "iniconfig==2.3.1",
+    "mock==5.2.0",
+    "nose==1.3.7",
+    "packaging==26.3",
+    "pip==23.0.1",
+    "pluggy==1.7.0",
+    "Pygments==2.21.0",
+    "pytest==9.2.0",
+    "pytest-asyncio==1.5.0",
+    "pytest-mock==3.17.0",
+    "python-dateutil==3.0.0",
+    "PyYAML==6.0.3",
+    "requests==2.34.2",
+    "requests-mock==1.12.1",
+    "responses==0.26.3",
+    "setuptools==79.0.1",
+    "six==1.17.0",
+    "tomli==2.5.0",
+    "typing_extensions==4.16.0",
+    "tzdata==2026.6",
+    "urllib3==2.8.0",
+    "wheel==0.46.3"
+  ],
+  "reference": {
+    "schema": 1,
+    "advisory": {
+      "id": "GHSA-3496-9g83-7v6x",
+      "summary": "sqlparse: Generated Python and PHP snippets allow SQL string breakout through unescaped backslashes",
+      "details": "### Summary\n\nThe documented Python and PHP output modes generate source-code snippets from caller-supplied SQL. Their output filters escape quote characters without first escaping existing backslashes. Crafted SQL can therefore neutralize the generated quote escape, terminate the intended language string, and place attacker-controlled code into the generated snippet. If a downstream consumer executes or imports that generated source, the injected code runs in the consumer's environment.\n\n### Details\n\nThe Python output filter places SQL in a single-quoted string and replaces each single quote with an escaped quote. The PHP output filter performs the equivalent operation for a double-quoted string. Neither transformation escapes pre-existing backslashes before escaping quotes. A backslash supplied immediately before a quote causes the generated backslash to be escaped instead of the quote, allowing the quote to close the string.\n\nThe affected modes are exposed through `sqlparse.format(..., output_format='python')`, `sqlparse.format(..., output_format='php')`, and the corresponding `sqlformat -l` options. Formatting produces the injected source but does not itself execute it; code execution occurs when a downstream workflow treats the generated snippet as Python or PHP code.\n\nRelevant code locations:\n\n- `sqlparse/formatter.py:193` — selection of the output-language filters\n- `sqlparse/filters/output.py:45` — opening of the generated Python string\n- `sqlparse/filters/output.py:65` — incomplete Python quote escaping\n- `sqlparse/filters/output.py:91` — opening of the generated PHP string\n- `sqlparse/filters/output.py:114` — incomplete PHP quote escaping\n\n### PoC\n\nA complete validated reproduction is attached as [output_format_snippet_injection-poc.zip](https://github.com/user-attachments/files/29410134/output_format_snippet_injection-poc.zip). The archive contains `reproduction/` at its root, uses Git and Docker, and validates the Python output path by generating and executing a snippet containing a controlled marker-file write.\n\nExtract the archive beside this report, then run:\n\n```console\n./reproduction/run.sh\n```\n\nObserved result:\n\nThe generated Python snippet placed the attacker-controlled `pathlib.Path(...).write_text(...)` expression outside the intended SQL string. Executing the snippet wrote the expected proof marker, emitted `EVOHUNT_OUTPUT_FORMAT_INJECTION_VERIFIED`, and completed successfully.\n\nVerification method:\n\nThe verification helper calls `sqlparse.format(..., output_format='python')`, executes the generated snippet, and fails unless the injected Python expression writes the exact proof marker file.\n\nLimitations:\n\nNo reproduction blocker was recorded. The attached harness directly verifies the Python output path; exploitation also requires a downstream consumer to execute or import the generated source.\n\n### Impact\n\nThis is source-code injection in the opt-in Python and PHP snippet-generation modes. An attacker who controls SQL converted by one of these modes can inject language code into the generated artifact. If that artifact is subsequently executed, the attacker can run code with the permissions and access of the downstream Python or PHP process.\n\nThe demonstrated end-to-end result is code execution through a generated Python snippet. Formatting the SQL alone does not execute the payload, and ordinary parsing, splitting, or formatting without these output modes is not shown to be affected.",
+      "aliases": [
+        "CVE-2026-59894",
+        "PYSEC-2026-3696"
+      ],
+      "published": "2026-08-17T17:20:11Z",
+      "modified": "2026-09-10T03:51:12.861315402Z",
+      "severity": "MODERATE",
+      "cwe_ids": [
+        "CWE-94"
+      ],
+      "affected": [
+        {
+          "package": "sqlparse",
+          "ranges": [
+            {
+              "type": "ECOSYSTEM",
+              "events": [
+                {
+                  "introduced": "0"
+                },
+                {
+                  "fixed": "0.6.0"
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "references": [
+        {
+          "type": "WEB",
+          "url": "https://github.com/andialbrecht/sqlparse/security/advisories/GHSA-3496-9g83-7v6x"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/andialbrecht/sqlparse/commit/53ff44b53e27cff78259acc1af015506fea60f63"
+        },
+        {
+          "type": "PACKAGE",
+          "url": "https://github.com/andialbrecht/sqlparse"
+        }
+      ],
+      "source": "https://api.osv.dev/v1/vulns/GHSA-3496-9g83-7v6x",
+      "related_advisories": [],
+      "status": "ok"
+    },
+    "fix_commit": {
+      "status": "ok",
+      "sha": "53ff44b53e27cff78259acc1af015506fea60f63",
+      "authored_at": "2026-06-29T08:29:32+02:00",
+      "committed_at": "2026-08-10T06:34:07+02:00",
+      "message": "Escape backslashes in output formatters.",
+      "url": "https://github.com/andialbrecht/sqlparse/commit/53ff44b53e27cff78259acc1af015506fea60f63"
+    },
+    "pull_requests": [],
+    "pull_requests_status": "ok",
+    "enriched_at": "2026-11-13T22:46:09+00:00",
+    "note": "Human-written context from OSV and the project's git history. Answer-bearing: never include in model prompts."
+  }
+}

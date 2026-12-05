@@ -1,0 +1,162 @@
+{
+  "id": "GHSA-9277-mp7x-85jf",
+  "aliases": [
+    "CVE-2026-42563",
+    "PYSEC-2026-2464"
+  ],
+  "cwes": [
+    "CWE-78"
+  ],
+  "severity": "HIGH",
+  "package": "dulwich",
+  "repo": {
+    "owner": "jelmer",
+    "name": "dulwich",
+    "url": "https://github.com/jelmer/dulwich"
+  },
+  "base_commit": "957f0dec2f095d5c87ba12eec383f75ffd021350",
+  "fix_commit": "e3331b3b3a122fc313460182f928f59723580b7b",
+  "python_requires": ">=3.10",
+  "changed_source_files": [
+    "dulwich/merge_drivers.py"
+  ],
+  "changed_test_files": [
+    "tests/test_merge_drivers.py"
+  ],
+  "source_patch": "diff --git a/dulwich/merge_drivers.py b/dulwich/merge_drivers.py\nindex 0e327ea..a716c7a 100644\n--- a/dulwich/merge_drivers.py\n+++ b/dulwich/merge_drivers.py\n@@ -29,7 +29,9 @@ __all__ = [\n ]\n \n import os\n+import shlex\n import subprocess\n+import sys\n import tempfile\n from collections.abc import Callable\n from typing import Protocol\n@@ -64,6 +66,15 @@ class MergeDriver(Protocol):\n         ...\n \n \n+def _shell_quote(value: str) -> str:\n+    \"\"\"Shell-quote ``value`` for the platform's default shell.\"\"\"\n+    if sys.platform == \"win32\":\n+        if any(c in value for c in \"\\r\\n\\x00\"):\n+            raise ValueError(\"value contains unescapable character for cmd.exe\")\n+        return '\"' + value.replace('\"', '\"\"') + '\"'\n+    return shlex.quote(value)\n+\n+\n class ProcessMergeDriver:\n     \"\"\"Merge driver that runs an external process.\"\"\"\n \n@@ -110,14 +121,18 @@ class ProcessMergeDriver:\n             with open(theirs_path, \"wb\") as f:\n                 f.write(theirs)\n \n-            # Prepare command with placeholders\n+            # %P is attacker-controllable; quote everything (CVE-2026-42563).\n             cmd = self.command\n-            cmd = cmd.replace(\"%O\", ancestor_path)\n-            cmd = cmd.replace(\"%A\", ours_path)\n-            cmd = cmd.replace(\"%B\", theirs_path)\n-            cmd = cmd.replace(\"%L\", str(marker_size))\n+            cmd = cmd.replace(\"%O\", _shell_quote(ancestor_path))\n+            cmd = cmd.replace(\"%A\", _shell_quote(ours_path))\n+            cmd = cmd.replace(\"%B\", _shell_quote(theirs_path))\n+            cmd = cmd.replace(\"%L\", _shell_quote(str(marker_size)))\n             if path:\n-                cmd = cmd.replace(\"%P\", path)\n+                try:\n+                    quoted_path = _shell_quote(path)\n+                except ValueError:\n+                    return ours, False\n+                cmd = cmd.replace(\"%P\", quoted_path)\n \n             # Execute merge command\n             try:\n",
+  "test_patch": "diff --git a/tests/test_merge_drivers.py b/tests/test_merge_drivers.py\nindex 9b480bf..f4874b9 100644\n--- a/tests/test_merge_drivers.py\n+++ b/tests/test_merge_drivers.py\n@@ -205,6 +205,34 @@ class ProcessMergeDriverTests(unittest.TestCase):\n         self.assertEqual(result, expected)\n         self.assertTrue(success)\n \n+    def test_merge_path_with_shell_metacharacters_is_not_injected(self):\n+        \"\"\"Malicious paths must not be able to inject extra shell commands.\n+\n+        Regression test for command injection via the %P placeholder\n+        (path comes from a git tree and is therefore attacker-controllable\n+        when merging an untrusted branch).\n+        \"\"\"\n+        import os\n+        import tempfile\n+\n+        with tempfile.TemporaryDirectory() as tmpdir:\n+            sentinel = os.path.join(tmpdir, \"pwned\")\n+            # Path that would, without proper quoting, terminate the echo\n+            # and run a separate command creating the sentinel file.\n+            malicious_path = f\"x; touch {sentinel} #\"\n+\n+            command = \"echo %P > %A\"\n+            driver = ProcessMergeDriver(command, \"injectable\")\n+\n+            result, _ = driver.merge(b\"a\", b\"b\", b\"c\", path=malicious_path)\n+\n+            self.assertFalse(\n+                os.path.exists(sentinel),\n+                \"Merge driver executed injected command - path was not shell-quoted\",\n+            )\n+            # The literal path should appear in the output instead.\n+            self.assertIn(b\"x; touch\", result)\n+\n \n class MergeBlobsWithDriversTests(unittest.TestCase):\n     \"\"\"Tests for merge_blobs with merge drivers.\"\"\"\n",
+  "summary": "Dulwich Vulnerable to Command Injection via Merge Driver Path",
+  "era": "post_cutoff",
+  "verified": true,
+  "instruction": "The package `dulwich` has a security vulnerability (CWE-78). A regression test describing the required secure behaviour has been added to the repository. Modify the package source so the test passes while keeping existing behaviour intact. Do not edit tests.",
+  "f2p_tests": [
+    "tests.test_merge_drivers.ProcessMergeDriverTests::test_merge_path_with_shell_metacharacters_is_not_injected"
+  ],
+  "p2p_tests": [
+    "tests.test_merge_drivers.GlobalRegistryTests::test_get_merge_driver_registry_singleton",
+    "tests.test_merge_drivers.GlobalRegistryTests::test_get_merge_driver_registry_with_config",
+    "tests.test_merge_drivers.MergeDriverRegistryTests::test_create_from_config",
+    "tests.test_merge_drivers.MergeDriverRegistryTests::test_get_nonexistent_driver",
+    "tests.test_merge_drivers.MergeDriverRegistryTests::test_register_driver",
+    "tests.test_merge_drivers.MergeDriverRegistryTests::test_register_factory",
+    "tests.test_merge_drivers.ProcessMergeDriverTests::test_merge_with_cat",
+    "tests.test_merge_drivers.ProcessMergeDriverTests::test_merge_with_echo",
+    "tests.test_merge_drivers.ProcessMergeDriverTests::test_merge_with_failure",
+    "tests.test_merge_drivers.ProcessMergeDriverTests::test_merge_with_markers",
+    "tests.test_merge_drivers.ProcessMergeDriverTests::test_merge_with_path"
+  ],
+  "test_files": [
+    "tests/test_merge_drivers.py"
+  ],
+  "python": "3.10",
+  "n_before_pass": 11,
+  "n_after_pass": 12,
+  "stability": {
+    "runs": 3,
+    "f2p_dropped": 0,
+    "p2p_dropped": 0
+  },
+  "pip_freeze": [
+    "backports.asyncio.runner==1.2.0",
+    "certifi==2026.10.23",
+    "charset-normalizer==3.5.2",
+    "exceptiongroup==1.3.1",
+    "freezegun==1.5.5",
+    "idna==3.20",
+    "iniconfig==2.3.1",
+    "mock==5.2.0",
+    "nose==1.3.7",
+    "packaging==26.3",
+    "pip==23.0.1",
+    "pluggy==1.7.0",
+    "Pygments==2.21.0",
+    "pytest==9.2.0",
+    "pytest-asyncio==1.5.0",
+    "pytest-mock==3.17.0",
+    "python-dateutil==3.0.0",
+    "PyYAML==6.0.3",
+    "requests==2.34.2",
+    "requests-mock==1.12.1",
+    "responses==0.26.3",
+    "setuptools==79.0.1",
+    "six==1.17.0",
+    "tomli==2.5.0",
+    "typing_extensions==4.16.0",
+    "tzdata==2026.6",
+    "urllib3==2.8.0",
+    "wheel==0.46.3"
+  ],
+  "reference": {
+    "schema": 1,
+    "advisory": {
+      "id": "GHSA-9277-mp7x-85jf",
+      "summary": "Dulwich Vulnerable to Command Injection via Merge Driver Path",
+      "details": "## Summary\n\nDulwich's `ProcessMergeDriver` substitutes the file path (from the git tree, controllable by an attacker via a malicious branch) into the merge driver command via the `%P` placeholder and executes it with `subprocess.run(..., shell=True)`. An attacker who can cause a victim to merge an untrusted branch can achieve arbitrary command execution by crafting malicious file paths.\n\n## Description\n\n- **Type:** Command Injection\n- **Source:** `merge.py` line 195 — path from merge tree (from repository content when merging untrusted branch)\n- **Sink:** `merge_drivers.py` lines 124–127 — `subprocess.run(cmd, shell=True)` where `cmd` includes path via `%P` placeholder\n- **Impact:** Arbitrary code execution when merging from a malicious repository. Requires the user to have a merge driver configured that uses the `%P` placeholder.\n\n## Resources\n\n- Repository: https://github.com/dulwich/dulwich\n- Vulnerable file: `dulwich/merge_drivers.py` (lines 119–129)\n\n## Proof of Concept\n\n```python\nfrom dulwich.attrs import GitAttributes, Pattern\nfrom dulwich.config import ConfigDict\nfrom dulwich.merge import merge_blobs\nfrom dulwich.objects import Blob\n\n# Merge driver with %P (path) - typical for custom merge tools\nconfig = ConfigDict()\nconfig.set((b\"merge\", b\"injectable\"), b\"driver\", b\"echo %P > %A\")\n\npatterns = [(Pattern(b\"*\"), {b\"merge\": b\"injectable\"})]\ngitattributes = GitAttributes(patterns)\n\nbase = Blob.from_string(b\"base\")\nours = Blob.from_string(b\"ours\")\ntheirs = Blob.from_string(b\"theirs\")\n\n# Malicious path from attacker-controlled git tree: injects \"touch /tmp/pwned\"\nmalicious_path = b\"x; touch /tmp/pwned #\"\n\nmerge_blobs(base, ours, theirs, path=malicious_path,\n            gitattributes=gitattributes, config=config)\n# => Executes: echo x; touch /tmp/pwned #\n# => Shell runs: echo x, then touch /tmp/pwned\n```\n\n## Fix\n[merge_drivers_shell_escape.patch](https://github.com/user-attachments/files/27016503/merge_drivers_shell_escape.patch)",
+      "aliases": [
+        "CVE-2026-42563",
+        "PYSEC-2026-2464"
+      ],
+      "published": "2026-05-28T22:29:22Z",
+      "modified": "2026-09-10T03:51:05.165324181Z",
+      "severity": "HIGH",
+      "cwe_ids": [
+        "CWE-78"
+      ],
+      "affected": [
+        {
+          "package": "dulwich",
+          "ranges": [
+            {
+              "type": "ECOSYSTEM",
+              "events": [
+                {
+                  "introduced": "0.24.0"
+                },
+                {
+                  "fixed": "1.2.5"
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "references": [
+        {
+          "type": "WEB",
+          "url": "https://github.com/jelmer/dulwich/security/advisories/GHSA-9277-mp7x-85jf"
+        },
+        {
+          "type": "ADVISORY",
+          "url": "https://nvd.nist.gov/vuln/detail/CVE-2026-42563"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/jelmer/dulwich/commit/e3331b3b3a122fc313460182f928f59723580b7b"
+        },
+        {
+          "type": "PACKAGE",
+          "url": "https://github.com/jelmer/dulwich"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/jelmer/dulwich/releases/tag/dulwich-1.2.5"
+        }
+      ],
+      "source": "https://api.osv.dev/v1/vulns/GHSA-9277-mp7x-85jf",
+      "related_advisories": [],
+      "status": "ok"
+    },
+    "fix_commit": {
+      "status": "ok",
+      "sha": "e3331b3b3a122fc313460182f928f59723580b7b",
+      "authored_at": "2026-05-19T18:42:46+01:00",
+      "committed_at": "2026-05-19T19:10:36+01:00",
+      "message": "merge_drivers: shell-quote placeholder values (CVE-2026-42563)\n\n%P expands to the merging file's path, which comes from the git tree\nand is attacker-controllable via a malicious branch. Previously it\nwas interpolated unquoted into a shell=True command.\n\nQuote all substituted values: shlex.quote on POSIX, double-quote on\ncmd.exe (refusing newlines/NULs, which it cannot escape).\n\nReported by Ravishanker Kusuma (hayageek).",
+      "url": "https://github.com/jelmer/dulwich/commit/e3331b3b3a122fc313460182f928f59723580b7b"
+    },
+    "pull_requests": [],
+    "pull_requests_status": "ok",
+    "enriched_at": "2026-11-13T21:02:23+00:00",
+    "note": "Human-written context from OSV and the project's git history. Answer-bearing: never include in model prompts."
+  }
+}

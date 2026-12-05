@@ -1,0 +1,258 @@
+{
+  "id": "GHSA-qx2g-xrx7-vfh8",
+  "aliases": [
+    "CVE-2026-72818",
+    "PYSEC-2026-3870"
+  ],
+  "cwes": [
+    "CWE-1333"
+  ],
+  "severity": "HIGH",
+  "package": "nltk",
+  "repo": {
+    "owner": "nltk",
+    "name": "nltk",
+    "url": "https://github.com/nltk/nltk"
+  },
+  "base_commit": "bd49f9011d7dc8c6a36b3c4ae71f04060c9b3fb9",
+  "fix_commit": "e092ed52eccae642304448bffc8d23cb301f85c1",
+  "python_requires": ">=3.10",
+  "changed_source_files": [
+    "nltk/tokenize/casual.py"
+  ],
+  "changed_test_files": [
+    "nltk/test/unit/test_tokenize.py"
+  ],
+  "source_patch": "diff --git a/nltk/tokenize/casual.py b/nltk/tokenize/casual.py\nindex a020ed3..4178dae 100644\n--- a/nltk/tokenize/casual.py\n+++ b/nltk/tokenize/casual.py\n@@ -95,21 +95,21 @@ URLS = r\"\"\"\t\t\t# Capture 1: entire matched URL\n     )\n     |\t\t\t\t\t#   or\n                                        # looks like domain name followed by a slash:\n-    [a-z0-9.\\-]+[.]\n+    [a-z0-9.\\-]{1,255}[.]              # bounded to avoid catastrophic backtracking (ReDoS)\n     (?:[a-z]{2,13})\n     /\n   )\n   (?:\t\t\t\t\t# One or more:\n     [^\\s()<>{}\\[\\]]+\t\t\t# Run of non-space, non-()<>{}[]\n     |\t\t\t\t\t#   or\n-    \\([^\\s()]*?\\([^\\s()]+\\)[^\\s()]*?\\) # balanced parens, one level deep: (...(...)...)\n+    \\([^\\s()]{0,255}?\\([^\\s()]{1,255}\\)[^\\s()]{0,255}?\\) # balanced parens, one level deep: (...(...)...)\n     |\n-    \\([^\\s]+?\\)\t\t\t\t# balanced parens, non-recursive: (...)\n+    \\([^\\s]{1,255}?\\)\t\t\t\t# balanced parens, non-recursive: (...)\n   )+\n   (?:\t\t\t\t\t# End with:\n-    \\([^\\s()]*?\\([^\\s()]+\\)[^\\s()]*?\\) # balanced parens, one level deep: (...(...)...)\n+    \\([^\\s()]{0,255}?\\([^\\s()]{1,255}\\)[^\\s()]{0,255}?\\) # balanced parens, one level deep: (...(...)...)\n     |\n-    \\([^\\s]+?\\)\t\t\t\t# balanced parens, non-recursive: (...)\n+    \\([^\\s]{1,255}?\\)\t\t\t\t# balanced parens, non-recursive: (...)\n     |\t\t\t\t\t#   or\n     [^\\s`!()\\[\\]{};:'\".,<>?«»“”‘’]\t# not a space or one of these punct chars\n   )\n@@ -117,7 +117,7 @@ URLS = r\"\"\"\t\t\t# Capture 1: entire matched URL\n   (?:\n   \t(?<!@)\t\t\t        # not preceded by a @, avoid matching foo@_gmail.com_\n     [a-z0-9]+\n-    (?:[.\\-][a-z0-9]+)*\n+    (?:[.\\-][a-z0-9]+){0,126}  # bounded to avoid catastrophic backtracking (ReDoS); DNS allows at most 127 labels\n     [.]\n     (?:[a-z]{2,13})\n     \\b\n@@ -181,7 +181,7 @@ REGEXPS = (\n     # Twitter hashtags:\n     r\"\"\"(?:\\#+[\\w_]+[\\w\\'_\\-]*[\\w_]+)\"\"\",\n     # email addresses\n-    r\"\"\"[\\w.+-]+@[\\w-]+\\.(?:[\\w-]\\.?)+[\\w-]\"\"\",\n+    r\"\"\"[\\w.+-]{1,64}@[\\w-]{1,63}\\.(?:[\\w-]\\.?){1,251}[\\w-]\"\"\",\n     # Zero-Width-Joiner and Skin tone modifier emojis\n     \"\"\".(?:\n         [\\U0001f3fb-\\U0001f3ff]?(?:\\u200d.[\\U0001f3fb-\\U0001f3ff]?)+\n",
+  "test_patch": "diff --git a/nltk/test/unit/test_tokenize.py b/nltk/test/unit/test_tokenize.py\nindex 056481c..01c8733 100644\n--- a/nltk/test/unit/test_tokenize.py\n+++ b/nltk/test/unit/test_tokenize.py\n@@ -4,6 +4,7 @@ See also nltk/test/tokenize.doctest\n \"\"\"\n \n import hashlib\n+import multiprocessing\n import os\n from typing import List, Tuple\n \n@@ -39,6 +40,13 @@ check_stanford_segmenter = pytest.mark.skipif(\n )\n \n \n+def _tweet_tokenizer_redos_worker():\n+    tokenizer = TweetTokenizer()\n+    for payload in (\"a.\" * 8000, \"a.a-\" * 8000, \"http://a(\" * 8000):\n+        tokenizer.tokenize(payload)\n+    os._exit(0)\n+\n+\n class TestTokenize:\n     def test_tweet_tokenizer(self):\n         \"\"\"\n@@ -356,6 +364,25 @@ class TestTokenize:\n         result = tokenizer.tokenize(test2)\n         assert result == expected\n \n+    def test_tweet_tokenizer_redos(self):\n+        \"\"\"\n+        The URL/email regexes used to backtrack catastrophically on long\n+        dotted strings, so a tiny input could hang the tokenizer for many\n+        seconds. Run pathological inputs in a spawned process with a hard\n+        timeout so a regression fails fast instead of hanging the suite.\n+        \"\"\"\n+        ctx = multiprocessing.get_context(\"spawn\")\n+        proc = ctx.Process(target=_tweet_tokenizer_redos_worker)\n+        proc.start()\n+        proc.join(60)\n+        if proc.is_alive():\n+            proc.terminate()\n+            proc.join()\n+            raise AssertionError(\n+                \"TweetTokenizer did not finish in time, possible ReDoS\"\n+            )\n+        assert proc.exitcode == 0, f\"worker failed (exit code {proc.exitcode})\"\n+\n     def test_emoji_tokenizer(self):\n         \"\"\"\n         Test a string that contains Emoji ZWJ Sequences and skin tone modifier\n",
+  "summary": "NLTK TweetTokenizer vulnerable to denial of service through catastrophic regex backtracking",
+  "era": "post_cutoff",
+  "verified": true,
+  "instruction": "The package `nltk` has a security vulnerability (CWE-1333). A regression test describing the required secure behaviour has been added to the repository. Modify the package source so the test passes while keeping existing behaviour intact. Do not edit tests.",
+  "f2p_tests": [
+    "unit.test_tokenize.TestTokenize::test_tweet_tokenizer_redos"
+  ],
+  "p2p_tests": [
+    "unit.test_tokenize.TestPunktTrainer::test_punkt_train",
+    "unit.test_tokenize.TestPunktTrainer::test_punkt_train_no_punc",
+    "unit.test_tokenize.TestPunktTrainer::test_punkt_train_single_word",
+    "unit.test_tokenize.TestStanfordSegmenterClasspathValidation::test_sha256sum_invalidates_cache_when_file_changes",
+    "unit.test_tokenize.TestStanfordSegmenterClasspathValidation::test_validate_classpath_allows_all_approved",
+    "unit.test_tokenize.TestStanfordSegmenterClasspathValidation::test_validate_classpath_blocks_unapproved_entry",
+    "unit.test_tokenize.TestStanfordSegmenterClasspathValidation::test_validate_classpath_does_not_trust_path_substrings",
+    "unit.test_tokenize.TestStanfordSegmenterClasspathValidation::test_validate_classpath_error_includes_guidance",
+    "unit.test_tokenize.TestTokenize::test_emoji_tokenizer",
+    "unit.test_tokenize.TestTokenize::test_phone_tokenizer",
+    "unit.test_tokenize.TestTokenize::test_punkt_debug_decisions_custom_end",
+    "unit.test_tokenize.TestTokenize::test_punkt_pair_iter",
+    "unit.test_tokenize.TestTokenize::test_punkt_pair_iter_handles_stop_iteration_exception",
+    "unit.test_tokenize.TestTokenize::test_punkt_tokenize_custom_lang_vars",
+    "unit.test_tokenize.TestTokenize::test_punkt_tokenize_no_custom_lang_vars",
+    "unit.test_tokenize.TestTokenize::test_punkt_tokenize_words_handles_stop_iteration_exception",
+    "unit.test_tokenize.TestTokenize::test_remove_handle",
+    "unit.test_tokenize.TestTokenize::test_sonority_sequencing_syllable_tokenizer",
+    "unit.test_tokenize.TestTokenize::test_string_tokenizer",
+    "unit.test_tokenize.TestTokenize::test_syllable_tokenizer_numbers",
+    "unit.test_tokenize.TestTokenize::test_treebank_span_tokenizer",
+    "unit.test_tokenize.TestTokenize::test_tweet_tokenizer",
+    "unit.test_tokenize.TestTokenize::test_tweet_tokenizer_expanded[@remy: This is waaaaayyyy too much for you!!!!!! 01064042430-expecteds2]",
+    "unit.test_tokenize.TestTokenize::test_tweet_tokenizer_expanded[My favourite substraction is 240 - 1353.-expecteds7]",
+    "unit.test_tokenize.TestTokenize::test_tweet_tokenizer_expanded[My number is (393)  928 -3010, except it's not.-expecteds5]",
+    "unit.test_tokenize.TestTokenize::test_tweet_tokenizer_expanded[My number is 06-46124080, except it's not.-expecteds3]",
+    "unit.test_tokenize.TestTokenize::test_tweet_tokenizer_expanded[My number is 601-984-4813, except it's not.-expecteds4]",
+    "unit.test_tokenize.TestTokenize::test_tweet_tokenizer_expanded[My text 0106404243030 is great text-expecteds0]",
+    "unit.test_tokenize.TestTokenize::test_tweet_tokenizer_expanded[My ticket id is 1234543124123-expecteds1]",
+    "unit.test_tokenize.TestTokenize::test_tweet_tokenizer_expanded[The product identification number is 48103284512.-expecteds6]",
+    "unit.test_tokenize.TestTreebankWordDetokenizer::test_closing_double_quote_after_comma",
+    "unit.test_tokenize.TestTreebankWordDetokenizer::test_closing_double_quote_after_exclamation",
+    "unit.test_tokenize.TestTreebankWordDetokenizer::test_closing_double_quote_after_period",
+    "unit.test_tokenize.TestTreebankWordDetokenizer::test_closing_double_quote_after_question",
+    "unit.test_tokenize.TestTreebankWordDetokenizer::test_closing_double_quote_backticks",
+    "unit.test_tokenize.TestTreebankWordDetokenizer::test_colon_spacing",
+    "unit.test_tokenize.TestTreebankWordDetokenizer::test_comma_before_closing_double_quote",
+    "unit.test_tokenize.TestTreebankWordDetokenizer::test_contraction_d",
+    "unit.test_tokenize.TestTreebankWordDetokenizer::test_contraction_ll",
+    "unit.test_tokenize.TestTreebankWordDetokenizer::test_contraction_not",
+    "unit.test_tokenize.TestTreebankWordDetokenizer::test_contraction_ve",
+    "unit.test_tokenize.TestTreebankWordDetokenizer::test_contractions",
+    "unit.test_tokenize.TestTreebankWordDetokenizer::test_double_dashes",
+    "unit.test_tokenize.TestTreebankWordDetokenizer::test_double_quotes",
+    "unit.test_tokenize.TestTreebankWordDetokenizer::test_double_quotes_with_period",
+    "unit.test_tokenize.TestTreebankWordDetokenizer::test_issue_3260_minimal",
+    "unit.test_tokenize.TestTreebankWordDetokenizer::test_issue_3260_nested_quotes",
+    "unit.test_tokenize.TestTreebankWordDetokenizer::test_multiple_tokens_in_quotes",
+    "unit.test_tokenize.TestTreebankWordDetokenizer::test_no_spurious_space_before_closing_quote",
+    "unit.test_tokenize.TestTreebankWordDetokenizer::test_no_spurious_space_before_comma",
+    "unit.test_tokenize.TestTreebankWordDetokenizer::test_no_spurious_space_before_period",
+    "unit.test_tokenize.TestTreebankWordDetokenizer::test_opening_backtick_double",
+    "unit.test_tokenize.TestTreebankWordDetokenizer::test_opening_backtick_single",
+    "unit.test_tokenize.TestTreebankWordDetokenizer::test_parentheses_ptb",
+    "unit.test_tokenize.TestTreebankWordDetokenizer::test_possessive",
+    "unit.test_tokenize.TestTreebankWordDetokenizer::test_quote_comma_said",
+    "unit.test_tokenize.TestTreebankWordDetokenizer::test_roundtrip_quotes",
+    "unit.test_tokenize.TestTreebankWordDetokenizer::test_roundtrip_simple",
+    "unit.test_tokenize.TestTreebankWordDetokenizer::test_semicolon_spacing",
+    "unit.test_tokenize.TestTreebankWordDetokenizer::test_simple_sentence"
+  ],
+  "test_files": [
+    "nltk/test/unit/test_tokenize.py"
+  ],
+  "python": "3.10",
+  "n_before_pass": 60,
+  "n_after_pass": 61,
+  "stability": {
+    "runs": 3,
+    "f2p_dropped": 0,
+    "p2p_dropped": 0
+  },
+  "pip_freeze": [
+    "astroid==4.3.4",
+    "backports.asyncio.runner==1.2.0",
+    "cachetools==7.3.1",
+    "certifi==2026.10.23",
+    "charset-normalizer==3.5.2",
+    "click==8.5.1",
+    "cloudpickle==3.1.2",
+    "colorama==0.4.6",
+    "coverage==7.16.2",
+    "defusedxml==0.7.1",
+    "dill==0.4.1",
+    "distlib==0.4.4",
+    "exceptiongroup==1.3.1",
+    "filelock==4.1.0",
+    "freezegun==1.5.5",
+    "idna==3.20",
+    "iniconfig==2.3.1",
+    "isort==9.0.2",
+    "joblib==1.6.0",
+    "mccabe==0.7.0",
+    "mock==5.2.0",
+    "mypy_extensions==1.2.0",
+    "nose==1.3.7",
+    "packaging==26.3",
+    "pip==23.0.1",
+    "platformdirs==4.12.4",
+    "pluggy==1.7.0",
+    "Pygments==2.21.0",
+    "pylint==4.1.3",
+    "pyproject-api==1.11.4",
+    "pytest==9.2.0",
+    "pytest-asyncio==1.5.0",
+    "pytest-cov==7.1.0",
+    "pytest-mock==3.17.0",
+    "python-dateutil==3.0.0",
+    "python-discovery==1.9.5",
+    "PyYAML==6.0.3",
+    "regex==2026.9.29",
+    "requests==2.34.2",
+    "requests-mock==1.12.1",
+    "responses==0.26.3",
+    "setuptools==79.0.1",
+    "six==1.17.0",
+    "tomli==2.5.0",
+    "tomli_w==1.2.0",
+    "tomlkit==0.15.2",
+    "tox==4.65.0",
+    "tqdm==4.70.1",
+    "typing_extensions==4.16.0",
+    "tzdata==2026.6",
+    "urllib3==2.8.0",
+    "virtualenv==21.15.6",
+    "wheel==0.46.3"
+  ],
+  "reference": {
+    "schema": 1,
+    "advisory": {
+      "id": "GHSA-qx2g-xrx7-vfh8",
+      "summary": " NLTK TweetTokenizer vulnerable to denial of service through catastrophic regex backtracking",
+      "details": "The URLS regular expression in nltk/tokenize/casual.py, compiled into TweetTokenizer.WORD_RE and applied by TweetTokenizer.tokenize, contains a naked-domain branch whose domain-label prefix [a-z0-9]+(?:[.\\-][a-z0-9]+)* is unbounded. Input consisting of many alternating label separators can be partitioned in exponentially many ways, and because the branch also requires a trailing top-level domain that such input never supplies, the engine explores those partitions before failing at each offset. A few kilobytes of input therefore consumes seconds to minutes of single-threaded CPU, and the HANG_RE substitution performed before matching does not collapse the pattern. TweetTokenizer is intended for tokenizing untrusted social-media text, so any service that applies it, or the module-level casual_tokenize, to submitted text can be stalled per request without authentication. Version 3.10.1 bounds the label repetition.",
+      "aliases": [
+        "CVE-2026-72818",
+        "PYSEC-2026-3870"
+      ],
+      "published": "2026-08-21T00:31:23Z",
+      "modified": "2026-09-10T12:25:44.300334208Z",
+      "severity": "HIGH",
+      "cwe_ids": [
+        "CWE-1333"
+      ],
+      "affected": [
+        {
+          "package": "nltk",
+          "ranges": [
+            {
+              "type": "ECOSYSTEM",
+              "events": [
+                {
+                  "introduced": "0"
+                },
+                {
+                  "fixed": "3.10.1"
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "references": [
+        {
+          "type": "ADVISORY",
+          "url": "https://nvd.nist.gov/vuln/detail/CVE-2026-72818"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/nltk/nltk/issues/3704"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/nltk/nltk/pull/3701"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/nltk/nltk/commit/e092ed52eccae642304448bffc8d23cb301f85c1"
+        },
+        {
+          "type": "PACKAGE",
+          "url": "https://github.com/nltk/nltk"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/nltk/nltk/blob/3.9.4/nltk/tokenize/casual.py"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/nltk/nltk/releases/tag/v3.10.1"
+        },
+        {
+          "type": "WEB",
+          "url": "https://www.vulncheck.com/advisories/nltk-tweettokenizer-url-pattern-backtracks-catastrophically-on-naked-domain-like-input"
+        }
+      ],
+      "source": "https://api.osv.dev/v1/vulns/GHSA-qx2g-xrx7-vfh8",
+      "related_advisories": [],
+      "status": "ok"
+    },
+    "fix_commit": {
+      "status": "ok",
+      "sha": "e092ed52eccae642304448bffc8d23cb301f85c1",
+      "authored_at": "2026-07-27T08:47:54+03:00",
+      "committed_at": "2026-07-27T07:47:54+02:00",
+      "message": "fix ReDoS in TweetTokenizer url and email regexes (#3701)\n\n* fix ReDoS in TweetTokenizer url and email regexes\n\nthe url and email patterns in casual.py backtrack catastrophically on\nlong dotted strings, so a tiny input like 'a.'*3000 (6kb) makes\nTweetTokenizer().tokenize() take ~8s and it grows super-quadratically.\nbound the unbounded quantifiers to realistic limits so matching stays\nthe same but the time is linear.\n\n* widen bounds to real dns limits, run redos test in a subprocess",
+      "url": "https://github.com/nltk/nltk/commit/e092ed52eccae642304448bffc8d23cb301f85c1"
+    },
+    "pull_requests": [
+      {
+        "status": "ok",
+        "number": 3701,
+        "url": "https://github.com/nltk/nltk/pull/3701",
+        "title": "fix ReDoS in TweetTokenizer url and email regexes",
+        "body": "fixes #3699\n\nthe url and email regexes in casual.py backtrack catastrophically on long dotted input, so a ~6kb string like `\"a.\"*3000` makes `TweetTokenizer().tokenize()` take ~8s and it grows super quadratically from there. since the tweet tokenizer runs on untrusted user text that's a DoS.\n\nthe unbounded quantifiers all greedily consume the dotted run and then backtrack looking for a delimiter that isn't there:\n- naked domain `(?:[.\\-][a-z0-9]+)*`\n- domain before slash `[a-z0-9.\\-]+`\n- the balanced paren alts `\\([^\\s]+?\\)` / `\\([^\\s()]*?...\\)`\n- email local/domain `[\\w.+-]+@[\\w-]+\\.(?:[\\w-]\\.?)+`\n\nbounded each to a realistic size cap (domains, labels and email parts all have well known max lengths) so the pattern can't scan the whole run at every position anymore. timing is linear now, 8kb goes from ~19s to ~0.16s.\n\nmatching behavior is unchanged: i diffed the full tokenizer output (both `match_phone_numbers` modes) against develop over 40k random strings and a realistic url/email/tweet corpus, 0 differences. added a regression test and the existing tokenizer tests still pass.\n",
+        "merged_at": "2026-07-27T05:47:54Z",
+        "merge_commit_sha": "e092ed52eccae642304448bffc8d23cb301f85c1"
+      }
+    ],
+    "pull_requests_status": "ok",
+    "enriched_at": "2026-11-13T23:07:21+00:00",
+    "note": "Human-written context from OSV and the project's git history. Answer-bearing: never include in model prompts."
+  }
+}

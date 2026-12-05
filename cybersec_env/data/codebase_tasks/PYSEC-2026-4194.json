@@ -1,0 +1,208 @@
+{
+  "id": "PYSEC-2026-4194",
+  "aliases": [
+    "CVE-2026-105747",
+    "GHSA-3cr3-8m4c-fpxw",
+    "PYSEC-2026-4209"
+  ],
+  "cwes": [
+    "unknown"
+  ],
+  "severity": "CVSS:3.1/AV:N/AC:L/PR:N/UI:R/S:U/C:N/I:N/A:L",
+  "package": "docling",
+  "repo": {
+    "owner": "docling-project",
+    "name": "docling",
+    "url": "https://github.com/docling-project/docling"
+  },
+  "base_commit": "0f443b3786e98688a2da3b7c8f56fe5e46af876c",
+  "fix_commit": "ebae65cd71c37c88b36185b406a449b92d8f7ffa",
+  "python_requires": ">=3.10,<4.0",
+  "changed_source_files": [
+    "docling/backend/mets_gbs_backend.py",
+    "docling/datamodel/document.py"
+  ],
+  "changed_test_files": [
+    "tests/test_backend_mets_gbs.py"
+  ],
+  "source_patch": "diff --git a/docling/backend/mets_gbs_backend.py b/docling/backend/mets_gbs_backend.py\nindex 02715e7..cb53126 100644\n--- a/docling/backend/mets_gbs_backend.py\n+++ b/docling/backend/mets_gbs_backend.py\n@@ -10,7 +10,7 @@ from dataclasses import dataclass\n from enum import Enum\n from io import BytesIO\n from pathlib import Path\n-from typing import TYPE_CHECKING, cast\n+from typing import IO, TYPE_CHECKING, cast\n \n from docling_core.types.doc import BoundingBox, CoordOrigin, Size\n from docling_core.types.doc.page import (\n@@ -257,14 +257,15 @@ class MetsGbsDocumentBackend(PdfDocumentBackend):\n         self.root_mets: etree._Element | None = None\n         self.page_map: dict[int, _PageFiles] = {}\n         self._total_bytes_extracted = 0\n-        member_count = 0\n+        # Members are read lazily, one header at a time, so that the member count\n+        # limit is enforced while iterating instead of after reading all members.\n+        self._members: dict[str, tarfile.TarInfo] = {}\n+        self._member_count = 0\n \n-        for member in self._tar.getmembers():\n-            member_count += 1\n-            if member_count > self.options.max_member_count:\n-                raise ValueError(\n-                    f\"Archive exceeds maximum member count limit of {self.options.max_member_count}\"\n-                )\n+        while self.root_mets is None:\n+            member = self._next_member()\n+            if member is None:\n+                break\n \n             if member.name.endswith(\".xml\"):\n                 file = self._tar.extractfile(member)\n@@ -282,8 +283,6 @@ class MetsGbsDocumentBackend(PdfDocumentBackend):\n                         )\n \n                     self.root_mets = self._validate_mets_xml(content)\n-                    if self.root_mets is not None:\n-                        break\n \n         if self.root_mets is None:\n             raise DocumentLoadError(\n@@ -367,6 +366,34 @@ class MetsGbsDocumentBackend(PdfDocumentBackend):\n         _log.warning(f\"The root element is not <mets:mets> with PROFILE='gbs': {root}\")\n         return None\n \n+    def _next_member(self) -> tarfile.TarInfo | None:\n+        \"\"\"Read the next archive member header, enforcing the member count limit.\"\"\"\n+        member = self._tar.next()\n+        if member is None:\n+            return None\n+        self._member_count += 1\n+        if self._member_count > self.options.max_member_count:\n+            raise ValueError(\n+                f\"Archive exceeds maximum member count limit of {self.options.max_member_count}\"\n+            )\n+        self._members.setdefault(member.name, member)\n+        return member\n+\n+    def _extract_member(self, name: str) -> IO[bytes] | None:\n+        \"\"\"Open an archive member by name, reading further headers only as needed.\n+\n+        Unlike ``TarFile.extractfile(name)``, this does not load the whole member\n+        list, so the member count limit keeps applying.\n+        \"\"\"\n+        member = self._members.get(name)\n+        while member is None:\n+            candidate = self._next_member()\n+            if candidate is None:\n+                raise KeyError(f\"filename {name!r} not found in archive\")\n+            if candidate.name == name:\n+                member = candidate\n+        return self._tar.extractfile(member)\n+\n     def _parse_page(\n         self, page_no: int\n     ) -> tuple[SegmentedPdfPage | None, PILImage | None]:\n@@ -386,7 +413,7 @@ class MetsGbsDocumentBackend(PdfDocumentBackend):\n             return None, None\n \n         # Security: limit extraction size to prevent decompression bombs\n-        image_file = self._tar.extractfile(image_info.path)\n+        image_file = self._extract_member(image_info.path)\n         if image_file is None:\n             raise RuntimeError(\n                 f\"Archive member '{image_info.path}' is not a regular file \"\n@@ -409,7 +436,7 @@ class MetsGbsDocumentBackend(PdfDocumentBackend):\n         buf = BytesIO(image_data)\n         im: PILImage = Image.open(buf)\n \n-        ocr_file = self._tar.extractfile(ocr_info.path)\n+        ocr_file = self._extract_member(ocr_info.path)\n         if ocr_file is None:\n             raise RuntimeError(\n                 f\"Archive member '{ocr_info.path}' is not a regular file \"\ndiff --git a/docling/datamodel/document.py b/docling/datamodel/document.py\nindex 5e067eb..46bb9db 100644\n--- a/docling/datamodel/document.py\n+++ b/docling/datamodel/document.py\n@@ -1152,7 +1152,8 @@ class _DocumentConversionInput(BaseModel):\n                 fileobj=content if isinstance(content, BytesIO) else None,\n                 mode=\"r:gz\",\n             ) as tar:\n-                for member in tar.getmembers():\n+                # Iterate lazily so the member limit applies before all headers are read\n+                for member in tar:\n                     member_count += 1\n                     if member_count > max_member_count:\n                         _log.warning(\n",
+  "test_patch": "diff --git a/tests/test_backend_mets_gbs.py b/tests/test_backend_mets_gbs.py\nindex 81d866c..2a979e7 100644\n--- a/tests/test_backend_mets_gbs.py\n+++ b/tests/test_backend_mets_gbs.py\n@@ -1,6 +1,8 @@\n # SPDX-FileCopyrightText: The Docling Contributors\n # SPDX-License-Identifier: MIT\n \n+import tarfile\n+from io import BytesIO\n from pathlib import Path\n \n import pytest\n@@ -8,7 +10,7 @@ import pytest\n from docling.backend.mets_gbs_backend import MetsGbsDocumentBackend, MetsGbsPageBackend\n from docling.datamodel.backend_options import MetsGbsBackendOptions\n from docling.datamodel.base_models import BoundingBox, InputFormat\n-from docling.datamodel.document import InputDocument\n+from docling.datamodel.document import InputDocument, _DocumentConversionInput\n \n \n @pytest.fixture\n@@ -212,3 +214,86 @@ def test_total_bytes_tracking_across_pages(test_doc_path):\n \n     assert page_load_failed, \"Expected page loading to fail due to total bytes limit\"\n     doc_backend.unload()\n+\n+\n+def _repack_with_filler(\n+    source: Path,\n+    target: Path,\n+    head: list[str],\n+    filler_count: int,\n+) -> None:\n+    \"\"\"Rewrite a METS-GBS archive with the `head` members first, then empty filler\n+    members, then the remaining original members.\"\"\"\n+    with tarfile.open(source, mode=\"r:gz\") as src:\n+        members = {m.name: (m, src.extractfile(m).read()) for m in src.getmembers()}\n+\n+    with tarfile.open(target, mode=\"w:gz\") as dst:\n+        for name in head:\n+            info, data = members[name]\n+            dst.addfile(info, BytesIO(data))\n+        for idx in range(filler_count):\n+            dst.addfile(tarfile.TarInfo(name=f\"filler/{idx:05d}.bin\"), BytesIO())\n+        for name, (info, data) in members.items():\n+            if name not in head:\n+                dst.addfile(info, BytesIO(data))\n+\n+\n+def test_member_limit_enforced_while_iterating(test_doc_path, tmp_path):\n+    \"\"\"Page files beyond the member limit are not reached by reading all headers.\"\"\"\n+    archive = tmp_path / \"filler_before_pages.tar.gz\"\n+    _repack_with_filler(\n+        test_doc_path, archive, [\"HARVARD_32044009881525.xml\"], filler_count=2000\n+    )\n+    options = MetsGbsBackendOptions(max_member_count=50)\n+\n+    in_doc = InputDocument(\n+        path_or_stream=archive,\n+        format=InputFormat.METS_GBS,\n+        backend=MetsGbsDocumentBackend,\n+        backend_options=options,\n+    )\n+    assert in_doc.valid\n+    doc_backend: MetsGbsDocumentBackend = in_doc._backend\n+\n+    with pytest.raises(ValueError, match=\"exceeds maximum member count limit\"):\n+        doc_backend.load_page(0)\n+    assert len(doc_backend._tar.members) <= options.max_member_count + 1\n+    doc_backend.unload()\n+\n+\n+def test_members_after_needed_files_are_not_read(test_doc_path, tmp_path):\n+    \"\"\"A page loads without reading headers past the files it needs.\"\"\"\n+    archive = tmp_path / \"filler_after_pages.tar.gz\"\n+    head = [\n+        \"HARVARD_32044009881525.xml\",\n+        \"00000010.html\",\n+        \"00000010.tif\",\n+        \"00000010.txt\",\n+    ]\n+    _repack_with_filler(test_doc_path, archive, head, filler_count=2000)\n+    options = MetsGbsBackendOptions(max_member_count=50)\n+\n+    in_doc = InputDocument(\n+        path_or_stream=archive,\n+        format=InputFormat.METS_GBS,\n+        backend=MetsGbsDocumentBackend,\n+        backend_options=options,\n+    )\n+    assert in_doc.valid\n+    doc_backend: MetsGbsDocumentBackend = in_doc._backend\n+\n+    page_backend: MetsGbsPageBackend = doc_backend.load_page(0)\n+    assert page_backend.is_valid()\n+    assert len(doc_backend._tar.members) <= len(head)\n+    page_backend.unload()\n+    doc_backend.unload()\n+\n+\n+def test_format_detection_stops_at_member_limit(test_doc_path, tmp_path):\n+    \"\"\"Detection gives up once the default member limit is exceeded.\"\"\"\n+    archive = tmp_path / \"filler_before_mets.tar.gz\"\n+    limit = MetsGbsBackendOptions().max_member_count\n+    _repack_with_filler(test_doc_path, archive, [], filler_count=limit + 1)\n+\n+    assert _DocumentConversionInput._detect_mets_gbs(archive) is None\n+    assert _DocumentConversionInput._detect_mets_gbs(test_doc_path) is not None\n",
+  "summary": "",
+  "era": "post_cutoff",
+  "verified": true,
+  "instruction": "The package `docling` has a security vulnerability (unknown). A regression test describing the required secure behaviour has been added to the repository. Modify the package source so the test passes while keeping existing behaviour intact. Do not edit tests.",
+  "f2p_tests": [
+    "tests.test_backend_mets_gbs::test_member_limit_enforced_while_iterating",
+    "tests.test_backend_mets_gbs::test_members_after_needed_files_are_not_read"
+  ],
+  "p2p_tests": [
+    "tests.test_backend_mets_gbs::test_crop_page_image",
+    "tests.test_backend_mets_gbs::test_format_detection_stops_at_member_limit",
+    "tests.test_backend_mets_gbs::test_get_text_from_rect",
+    "tests.test_backend_mets_gbs::test_limits_with_valid_values",
+    "tests.test_backend_mets_gbs::test_max_file_bytes_limit",
+    "tests.test_backend_mets_gbs::test_max_member_count_limit",
+    "tests.test_backend_mets_gbs::test_max_total_bytes_limit",
+    "tests.test_backend_mets_gbs::test_num_pages",
+    "tests.test_backend_mets_gbs::test_page_missing_coordocr_is_skipped_not_crashed",
+    "tests.test_backend_mets_gbs::test_process_pages",
+    "tests.test_backend_mets_gbs::test_total_bytes_tracking_across_pages"
+  ],
+  "test_files": [
+    "tests/test_backend_mets_gbs.py"
+  ],
+  "python": "3.10",
+  "n_before_pass": 11,
+  "n_after_pass": 13,
+  "stability": {
+    "runs": 3,
+    "f2p_dropped": 0,
+    "p2p_dropped": 0
+  },
+  "pip_freeze": [
+    "annotated-doc==0.0.6",
+    "annotated-types==0.8.0",
+    "attrs==26.1.0",
+    "backports.asyncio.runner==1.2.0",
+    "certifi==2026.10.23",
+    "charset-normalizer==3.5.2",
+    "defusedxml==0.7.1",
+    "doclang==0.9.0",
+    "docling-core==2.107.0",
+    "exceptiongroup==1.3.1",
+    "filetype==1.2.0",
+    "freezegun==1.5.5",
+    "idna==3.20",
+    "iniconfig==2.3.1",
+    "jsonref==1.1.0",
+    "jsonschema==4.26.0",
+    "jsonschema-specifications==2025.9.1",
+    "langcodes==3.5.1",
+    "latex2mathml==3.81.1",
+    "lxml==6.1.3",
+    "markdown-it-py==4.3.0",
+    "mdurl==0.1.2",
+    "mock==5.2.0",
+    "nose==1.3.7",
+    "numpy==2.2.6",
+    "packaging==26.3",
+    "pandas==2.3.3",
+    "pillow==12.3.0",
+    "pip==23.0.1",
+    "pluggy==1.7.0",
+    "pydantic==2.14.3",
+    "pydantic-settings==2.15.0",
+    "pydantic_core==2.50.4",
+    "Pygments==2.21.0",
+    "pytest==9.2.0",
+    "pytest-asyncio==1.5.0",
+    "pytest-mock==3.17.0",
+    "python-dateutil==3.0.0",
+    "python-dotenv==1.2.4",
+    "pytz==2026.6",
+    "PyYAML==6.0.3",
+    "referencing==0.37.0",
+    "requests==2.34.2",
+    "requests-mock==1.12.1",
+    "responses==0.26.3",
+    "rich==15.0.0",
+    "rpds-py==0.30.0",
+    "setuptools==79.0.1",
+    "shellingham==1.5.4",
+    "six==1.17.0",
+    "tabulate==0.10.0",
+    "tomli==2.5.0",
+    "tqdm==4.70.1",
+    "typer==0.27.3",
+    "typing-inspection==0.4.5",
+    "typing_extensions==4.16.0",
+    "tzdata==2026.6",
+    "urllib3==2.8.0",
+    "wheel==0.46.3"
+  ],
+  "reference": {
+    "schema": 1,
+    "advisory": {
+      "id": "PYSEC-2026-4194",
+      "summary": "",
+      "details": "Docling simplifies document processing by parsing diverse formats and providing integrations with the generative AI ecosystem. From 2.45.0 until 2.131.0, METS-GBS format detection in docling/datamodel/document.py and the backend in docling/backend/mets_gbs_backend.py call tarfile.TarFile.getmembers() before enforcing the max_member_count limit, causing the full archive member list to be allocated before the limit can stop processing. A small gzip-compressed tar archive with a very large number of empty members can therefore consume memory proportional to the declared member count, including during format detection before the allowed_formats restriction is applied. This issue is a residual weakness in the member-count protection added for CVE-2026-44018. This issue is fixed in 2.131.0.",
+      "aliases": [
+        "CVE-2026-105747",
+        "GHSA-3cr3-8m4c-fpxw",
+        "PYSEC-2026-4209"
+      ],
+      "published": "2026-10-05T22:16:57.633Z",
+      "modified": "2026-10-15T14:56:00.401934996Z",
+      "severity": null,
+      "cwe_ids": [],
+      "affected": [
+        {
+          "package": "docling",
+          "ranges": [
+            {
+              "type": "ECOSYSTEM",
+              "events": [
+                {
+                  "introduced": "2.45.0"
+                },
+                {
+                  "fixed": "2.131.0"
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "references": [
+        {
+          "type": "ADVISORY",
+          "url": "https://github.com/docling-project/docling/releases/tag/v2.131.0"
+        },
+        {
+          "type": "FIX",
+          "url": "https://github.com/docling-project/docling/commit/ebae65cd71c37c88b36185b406a449b92d8f7ffa"
+        },
+        {
+          "type": "FIX",
+          "url": "https://github.com/docling-project/docling/pull/4412"
+        },
+        {
+          "type": "FIX",
+          "url": "https://github.com/docling-project/docling/security/advisories/GHSA-3cr3-8m4c-fpxw"
+        }
+      ],
+      "source": "https://api.osv.dev/v1/vulns/PYSEC-2026-4194",
+      "related_advisories": [
+        {
+          "id": "GHSA-3cr3-8m4c-fpxw",
+          "summary": "Docling: METS-GBS archive member limit enforced after full member enumeration (memory exhaustion during format detection)",
+          "details": "### Summary\n\nWhen docling detects the input format of a gzip-compressed tar archive (METS-GBS), and later when the METS-GBS backend opens it, it calls `tarfile.TarFile.getmembers()`. That builds the full member list in memory before the `max_member_count` limit is checked. A small archive with a very large number of empty members therefore makes docling allocate memory in proportion to the member count, and the limit has no effect.\n\n### Details\n\n`docling/datamodel/document.py` (format detection) and `docling/backend/mets_gbs_backend.py` both iterate `tar.getmembers()` and count members inside the loop. `getmembers()` reads every header up front.\n\nMeasured on Python 3.12: an archive of 1,000,000 empty members compresses to about 6.2 MB and makes `getmembers()` hold about 408 MB (about 66 times the input size). Format detection runs for any `application/gzip` input before `allowed_formats` is applied, so the allocation happens even when METS-GBS is not an allowed format.\n\nThis check was introduced by the fix for CVE-2026-44018 (GHSA-r3xg-rg9j-67fv) in 2.91.0. The eager enumeration it relies on has been there since METS-GBS detection was added in 2.45.0.\n\n### Impact\n\nMemory exhaustion of the converting process, proportional to the size of the input archive. Confidentiality and integrity are not affected.\n\n### Patches\n\nFixed in docling 2.131.0 by [#4412](https://github.com/docling-project/docling/pull/4412). Format detection and the METS-GBS backend now read archive members one at a time and stop as soon as `max_member_count` is exceeded, including when looking up page files.\n\n### Workarounds\n\nUpgrade to 2.131.0. For older versions:\n\nReject gzip or tar inputs before they reach docling when METS-GBS support is not needed, and run conversions of untrusted input with memory limits.",
+          "source": "https://api.osv.dev/v1/vulns/GHSA-3cr3-8m4c-fpxw"
+        }
+      ],
+      "status": "ok"
+    },
+    "fix_commit": {
+      "status": "ok",
+      "sha": "ebae65cd71c37c88b36185b406a449b92d8f7ffa",
+      "authored_at": "2026-09-29T08:44:35+02:00",
+      "committed_at": "2026-09-29T08:44:35+02:00",
+      "message": "fix(mets): enforce the member limit while iterating the archive (#4412)\n\nMETS-GBS format detection and the METS-GBS backend enforced\n`max_member_count` while looping over `tar.getmembers()`, which reads\nevery tar header up front, so the limit was only checked after the whole\nmember list had been built. Page loading also looked members up by name\nthrough `TarFile.extractfile(name)`, which loads the full member list\nas well.\n\nIterate the archive lazily instead and count members as they are read:\n- detection iterates the `TarFile` directly and stops at the limit;\n- the backend reads headers one at a time via `TarFile.next()`, keeps a\n  name index of the members seen so far, and resolves page files through\n  that index, reading further headers only when needed and applying the\n  member limit on every read.\n\nSigned-off-by: Michele Dolfi <<email>>\nCo-authored-by: Claude Opus 5.5 <<email>>",
+      "url": "https://github.com/docling-project/docling/commit/ebae65cd71c37c88b36185b406a449b92d8f7ffa"
+    },
+    "pull_requests": [
+      {
+        "status": "ok",
+        "number": 4412,
+        "url": "https://github.com/docling-project/docling/pull/4412",
+        "title": "fix(mets): enforce the member limit while iterating the archive",
+        "body": "Enforce the METS-GBS member limit while iterating instead of after reading all members.\n\nMETS-GBS format detection (`_DocumentConversionInput._detect_mets_gbs`) and `MetsGbsDocumentBackend` checked `max_member_count` inside a loop over `tar.getmembers()`. `getmembers()` reads every tar header before returning, so the limit only applied once the full member list was already in memory. Page loading also resolved files with `TarFile.extractfile(name)`, which loads the full member list too.\n\nChanges:\n- Detection iterates the `TarFile` lazily and stops as soon as the limit is exceeded.\n- The backend reads headers one at a time (`TarFile.next()`), keeps a name index of the members seen so far, and resolves page image/OCR files through it. It reads more headers only when a file hasn't been seen yet, and the member limit applies to every header read.\n- Valid METS-GBS archives behave the same; the existing METS-GBS tests pass unchanged.\n\nTests (`tests/test_backend_mets_gbs.py`) repack the sample archive in `tmp_path` with a few thousand empty filler members:\n- page files placed after the filler exceed a small `max_member_count` → page loading raises the member-limit error and `tar.members` stays bounded;\n- page files placed before the filler → the page loads without reading the filler headers;\n- more filler members than the default limit before the METS XML → detection returns `None`.\n\n**Checklist:**\n\n- [x] Documentation has been updated, if necessary.\n- [x] Examples have been added, if necessary.\n- [x] Tests have been added, if necessary.\n\n🤖 Generated with [Claude Code](https://claude.com/claude-code)\n",
+        "merged_at": "2026-09-29T06:44:36Z",
+        "merge_commit_sha": "ebae65cd71c37c88b36185b406a449b92d8f7ffa"
+      }
+    ],
+    "pull_requests_status": "ok",
+    "enriched_at": "2026-11-14T14:46:11+00:00",
+    "note": "Human-written context from OSV and the project's git history. Answer-bearing: never include in model prompts."
+  }
+}

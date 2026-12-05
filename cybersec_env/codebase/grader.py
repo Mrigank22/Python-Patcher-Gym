@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import json
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -212,11 +213,17 @@ class CodebaseGrader:
         v = f"3.{m.group(1)}" if m else ""
         return v if v in _PY_FALLBACKS else spec.get("python") or "3.11"
 
-    def _prepare_context(self, spec, work: Path) -> bool:
+    def _prepare_context(self, spec, work: Path) -> str:
+        """Check out the base commit with the fix's tests applied into
+        ``work/repo``. Returns ``"ok"``, ``"fetch"`` (could not get the code)
+        or ``"winpath"`` (the tree has file names Windows cannot hold, such as
+        ``07:27:46`` in rdiffweb's test data; the checkout is then done inside
+        the Linux build instead, see ``_in_image_checkout``)."""
         repo = work / "repo"
         url, base = spec["repo"]["url"], spec["base_commit"]
+        (work / "test.patch").write_text(spec["test_patch"], encoding="utf-8", newline="\n")
         if _run(["git", "init", "-q", str(repo)]).returncode != 0:
-            return False
+            return "fetch"
         # The tree is COPY'd into a Linux image, so keep LF endings even on a
         # Windows host whose git defaults to core.autocrlf=true.
         for c in (["git", "-C", str(repo), "config", "core.autocrlf", "false"],
@@ -224,14 +231,53 @@ class CodebaseGrader:
                   ["git", "-C", str(repo), "remote", "add", "origin", url],
                   ["git", "-C", str(repo), "fetch", "-q", "--depth", "1", "origin", base]):
             if _run(c, timeout=300).returncode != 0:
-                return False
-        if _run(["git", "-C", str(repo), "checkout", "-q", base]).returncode != 0:
-            return False
-        (work / "test.patch").write_text(spec["test_patch"], encoding="utf-8", newline="\n")
+                return "fetch"
+        co = _run(["git", "-C", str(repo), "checkout", "-q", base])
+        if co.returncode != 0:
+            return "winpath" if "invalid path" in (co.stderr or "") else "fetch"
         ap = _run(["git", "-C", str(repo), "apply", "--3way", str(work / "test.patch")])
         if ap.returncode != 0:
             ap = _run(["git", "-C", str(repo), "apply", str(work / "test.patch")])
-        return ap.returncode == 0
+        if ap.returncode != 0:
+            # Test patches made without --binary cannot carry binary test data
+            # (picklescan's zips, Pillow's images); take the test files from
+            # the fix commit itself, which is what the patch would produce.
+            return "ok" if self._tests_from_fix(spec, repo) else "fetch"
+        return "ok"
+
+    @staticmethod
+    def _tests_from_fix(spec, repo: Path) -> bool:
+        fix = spec.get("fix_commit")
+        files = spec.get("changed_test_files") or []
+        if not fix or not files:
+            return False
+        if _run(["git", "-C", str(repo), "fetch", "-q", "--depth", "1", "origin", fix],
+                timeout=300).returncode != 0:
+            return False
+        for f in files:
+            if _run(["git", "-C", str(repo), "cat-file", "-e", f"{fix}:{f}"]).returncode == 0:
+                if _run(["git", "-C", str(repo), "checkout", fix, "--", f]).returncode != 0:
+                    return False
+            else:                                   # the fix deleted this file
+                (repo / f).unlink(missing_ok=True)
+        return True
+
+    @staticmethod
+    def _in_image_checkout(spec) -> str:
+        """Dockerfile lines that check the tree out inside the Linux image
+        (replaces ``COPY repo /app``), for trees Windows cannot check out."""
+        q = shlex.quote
+        files = " ".join(q(f) for f in spec.get("changed_test_files") or [])
+        fix = spec.get("fix_commit") or ""
+        from_fix = (f" || (git fetch -q --depth 1 origin {q(fix)} && git checkout {q(fix)} -- {files})"
+                    if fix and files else "")
+        return ("COPY test.patch /tmp/cse_test.patch\n"
+                f"RUN cd /app && git init -q && git config core.autocrlf false \\\n"
+                f"    && git remote add origin {q(spec['repo']['url'])} \\\n"
+                f"    && git fetch -q --depth 1 origin {q(spec['base_commit'])} \\\n"
+                f"    && git checkout -q {q(spec['base_commit'])} \\\n"
+                f"    && (git apply --3way /tmp/cse_test.patch || git apply /tmp/cse_test.patch"
+                f"{from_fix})\n")
 
     def build_image(self, spec, work: Path) -> str | None:
         return self._build(spec, work)[0]
@@ -248,10 +294,14 @@ class CodebaseGrader:
         ``build_net_error`` (registry/network trouble during the build) or
         ``build_failed`` (the project itself does not build). Only the last is
         a property of the task; the others are worth retrying."""
-        if not self._prepare_context(spec, work):
+        state = self._prepare_context(spec, work)
+        if state == "fetch":
             return None, "fetch_failed"
-        (work / "Dockerfile").write_text(_DOCKERFILE.format(py=self._py(spec)),
-                                         encoding="utf-8", newline="\n")
+        dockerfile = _DOCKERFILE.format(py=self._py(spec))
+        if state == "winpath":
+            _rmtree(work / "repo")
+            dockerfile = dockerfile.replace("COPY repo /app\n", self._in_image_checkout(spec))
+        (work / "Dockerfile").write_text(dockerfile, encoding="utf-8", newline="\n")
         tag = "cse_cb_" + re.sub(r"[^a-z0-9]", "", spec["id"].lower())[:40]
         b = _run(["docker", "build", "-q", "-t", tag, str(work)], timeout=2400)
         if b.returncode == 0:
@@ -259,7 +309,11 @@ class CodebaseGrader:
         return None, "build_net_error" if self._NET_ERR.search(b.stderr or "") else "build_failed"
 
     def _script(self, test_files, pre_sh: str = "") -> str:
-        files = " ".join(f"'{p}'" for p in test_files)
+        # Only test modules go to pytest: a fix's test data (picklescan's
+        # .zip, Pillow's images) handed to pytest aborts the whole run, so no
+        # test ran before or after. Data files are still restored below.
+        runnable = [p for p in test_files if p.endswith(".py")] or list(test_files)
+        files = " ".join(f"'{p}'" for p in runnable)
         # Restore the frozen test files from the pristine snapshot *by path*
         # after any candidate patch, so the candidate is always graded against
         # the task's own tests (the git tree is at the base commit, so a
@@ -269,8 +323,12 @@ class CodebaseGrader:
         # JUnit XML is escape-safe for parametrised ids that contain newlines,
         # unlike parsing -rA text; we run whole test files (stable args) and
         # select fail-to-pass tests by key afterwards.
+        # Every run is a fresh ``docker run --rm`` of the image, whose /app is
+        # already identical to /opt/pristine (snapshotted from it at build
+        # time), so the tree is not re-copied: copying a whole repository into
+        # the container layer 6 times per task wrote tens of GB an hour.
         return (
-            "cp -a /opt/pristine/. /app/ 2>/dev/null; cd /app; "
+            "cd /app; "
             + (pre_sh + "; " if pre_sh else "")
             + restore + "; "
             + f"python -m pytest -q -p no:cacheprovider --no-header "

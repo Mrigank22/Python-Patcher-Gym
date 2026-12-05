@@ -1,0 +1,256 @@
+{
+  "id": "PYSEC-2026-2337",
+  "aliases": [
+    "CVE-2026-47157",
+    "GHSA-jh37-x3fv-4x72"
+  ],
+  "cwes": [
+    "unknown"
+  ],
+  "severity": "CVSS:3.1/AV:A/AC:L/PR:N/UI:N/S:U/C:H/I:N/A:N",
+  "package": "aiograpi",
+  "repo": {
+    "owner": "subzeroid",
+    "name": "aiograpi",
+    "url": "https://github.com/subzeroid/aiograpi"
+  },
+  "base_commit": "2448f68e15fe10aca89999e0ff3384335f81cb1f",
+  "fix_commit": "9c24151916beca622e588bfb3167c98711ff744f",
+  "python_requires": ">=3.10",
+  "changed_source_files": [
+    "aiograpi/mixins/signup.py"
+  ],
+  "changed_test_files": [
+    "tests/regression/test_signup.py"
+  ],
+  "source_patch": "diff --git a/aiograpi/mixins/signup.py b/aiograpi/mixins/signup.py\nindex 8cdf1ee..5f2b2dd 100644\n--- a/aiograpi/mixins/signup.py\n+++ b/aiograpi/mixins/signup.py\n@@ -3,6 +3,7 @@ import base64\n import random\n import secrets\n import time\n+from urllib.parse import urlsplit\n from uuid import uuid4\n \n from aiograpi.exceptions import (\n@@ -27,6 +28,26 @@ class SignUpMixin(ClientMixin):\n     adid = str(uuid4())\n     wait_seconds = 5\n \n+    @staticmethod\n+    def _safe_challenge_api_path(api_path: str, field_name: str = \"api_path\") -> str:\n+        if not isinstance(api_path, str) or not api_path:\n+            raise ClientError(f\"Malformed challenge data from Instagram (missing {field_name}).\")\n+        parts = urlsplit(api_path)\n+        has_control_chars = any(ord(char) < 32 or ord(char) == 127 for char in api_path)\n+        if (\n+            parts.scheme\n+            or parts.netloc\n+            or not api_path.startswith(\"/\")\n+            or api_path.startswith(\"//\")\n+            or \"\\\\\" in api_path\n+            or has_control_chars\n+        ):\n+            raise ClientError(f\"Unsafe challenge path from Instagram: {field_name}\")\n+        return api_path\n+\n+    def _challenge_url(self, api_path: str, prefix: str = \"\", field_name: str = \"api_path\") -> str:\n+        return f\"https://i.instagram.com{prefix}{self._safe_challenge_api_path(api_path, field_name)}\"\n+\n     async def signup(\n         self,\n         username: str,\n@@ -256,7 +277,7 @@ class SignUpMixin(ClientMixin):\n \n     async def challenge_api(self, data):\n         resp = await self.private.get(\n-            f\"https://i.instagram.com/api/v1{data['api_path']}\",\n+            self._challenge_url(data.get(\"api_path\"), prefix=\"/api/v1\"),\n             params={\n                 \"guid\": self.uuid,\n                 \"device_id\": self.android_device_id,\n@@ -276,7 +297,7 @@ class SignUpMixin(ClientMixin):\n             )\n             raise ClientError(\"Malformed captcha challenge data from Instagram (missing site_key or api_path).\")\n \n-        challenge_post_url = f\"https://i.instagram.com{api_path}\"\n+        challenge_post_url = self._challenge_url(api_path)\n         captcha_details_for_solver = {\n             \"site_key\": site_key,\n             \"challenge_type\": challenge_type,\n@@ -307,7 +328,7 @@ class SignUpMixin(ClientMixin):\n     async def challenge_submit_phone_number(self, data, phone_number):\n         api_path = data.get(\"navigation\", {}).get(\"forward\")\n         resp = await self.private.post(\n-            f\"https://i.instagram.com{api_path}\",\n+            self._challenge_url(api_path, field_name=\"navigation.forward\"),\n             data={\n                 \"phone_number\": phone_number,\n                 \"challenge_context\": data[\"challenge_context\"],\n@@ -318,7 +339,7 @@ class SignUpMixin(ClientMixin):\n     async def challenge_verify_sms_captcha(self, data, security_code):\n         api_path = data.get(\"navigation\", {}).get(\"forward\")\n         resp = await self.private.post(\n-            f\"https://i.instagram.com{api_path}\",\n+            self._challenge_url(api_path, field_name=\"navigation.forward\"),\n             data={\n                 \"security_code\": security_code,\n                 \"challenge_context\": data[\"challenge_context\"],\n",
+  "test_patch": "diff --git a/tests/regression/test_signup.py b/tests/regression/test_signup.py\nnew file mode 100644\nindex 0000000..f365c96\n--- /dev/null\n+++ b/tests/regression/test_signup.py\n@@ -0,0 +1,72 @@\n+import unittest\n+from unittest.mock import AsyncMock, Mock\n+\n+from aiograpi import Client\n+from aiograpi.exceptions import ClientError\n+\n+\n+class SignupHelperRegressionTestCase(unittest.IsolatedAsyncioTestCase):\n+    async def test_challenge_api_rejects_external_api_path(self):\n+        client = Client()\n+        client.uuid = \"uuid\"\n+        client.android_device_id = \"android-id\"\n+        client.private.get = AsyncMock()\n+\n+        for api_path in (\"@attacker.example/steal\", \"//attacker.example/steal\"):\n+            with self.subTest(api_path=api_path):\n+                with self.assertRaises(ClientError):\n+                    await client.challenge_api(\n+                        {\n+                            \"api_path\": api_path,\n+                            \"challenge_context\": \"{}\",\n+                        }\n+                    )\n+\n+        client.private.get.assert_not_awaited()\n+\n+    async def test_challenge_captcha_rejects_external_api_path_before_solver(self):\n+        client = Client()\n+        client.captcha_resolve = AsyncMock(side_effect=AssertionError(\"solver should not be called\"))\n+        client.private.post = AsyncMock()\n+\n+        with self.assertRaises(ClientError):\n+            await client.challenge_captcha(\n+                {\n+                    \"api_path\": \"@attacker.example/steal\",\n+                    \"fields\": {\"sitekey\": \"site-key\"},\n+                    \"challengeType\": \"RecaptchaChallengeForm\",\n+                }\n+            )\n+\n+        client.captcha_resolve.assert_not_awaited()\n+        client.private.post.assert_not_awaited()\n+\n+    async def test_challenge_submit_phone_number_rejects_external_forward_path(self):\n+        client = Client()\n+        client.private.post = AsyncMock(return_value=Mock(json=Mock(return_value={\"status\": \"ok\"})))\n+\n+        with self.assertRaises(ClientError):\n+            await client.challenge_submit_phone_number(\n+                {\n+                    \"navigation\": {\"forward\": \"@attacker.example/steal\"},\n+                    \"challenge_context\": \"{}\",\n+                },\n+                \"+15551234567\",\n+            )\n+\n+        client.private.post.assert_not_awaited()\n+\n+    async def test_challenge_verify_sms_captcha_rejects_external_forward_path(self):\n+        client = Client()\n+        client.private.post = AsyncMock(return_value=Mock(json=Mock(return_value={\"status\": \"ok\"})))\n+\n+        with self.assertRaises(ClientError):\n+            await client.challenge_verify_sms_captcha(\n+                {\n+                    \"navigation\": {\"forward\": \"@attacker.example/steal\"},\n+                    \"challenge_context\": \"{}\",\n+                },\n+                \"123456\",\n+            )\n+\n+        client.private.post.assert_not_awaited()\n",
+  "summary": "aiograpi: Unsafe signup challenge path handling",
+  "era": "post_cutoff",
+  "verified": true,
+  "instruction": "The package `aiograpi` has a security vulnerability (unknown). A regression test describing the required secure behaviour has been added to the repository. Modify the package source so the test passes while keeping existing behaviour intact. Do not edit tests.",
+  "f2p_tests": [
+    "tests.regression.test_signup.SignupHelperRegressionTestCase::test_challenge_api_rejects_external_api_path",
+    "tests.regression.test_signup.SignupHelperRegressionTestCase::test_challenge_captcha_rejects_external_api_path_before_solver",
+    "tests.regression.test_signup.SignupHelperRegressionTestCase::test_challenge_submit_phone_number_rejects_external_forward_path",
+    "tests.regression.test_signup.SignupHelperRegressionTestCase::test_challenge_verify_sms_captcha_rejects_external_forward_path"
+  ],
+  "p2p_tests": [],
+  "test_files": [
+    "tests/regression/test_signup.py"
+  ],
+  "python": "3.10",
+  "n_before_pass": 0,
+  "n_after_pass": 4,
+  "stability": {
+    "runs": 3,
+    "f2p_dropped": 0,
+    "p2p_dropped": 0
+  },
+  "pip_freeze": [
+    "annotated-types==0.8.0",
+    "anyio==4.16.0",
+    "babel==2.18.0",
+    "backports.asyncio.runner==1.2.0",
+    "backrefs==8.1",
+    "bandit==1.9.4",
+    "boolean.py==5.0",
+    "CacheControl==0.14.4",
+    "certifi==2026.10.23",
+    "cfgv==3.5.0",
+    "charset-normalizer==3.5.2",
+    "click==8.5.1",
+    "colorama==0.4.6",
+    "csscompressor==0.9.5",
+    "cyclonedx-python-lib==11.12.0",
+    "decorator==5.3.1",
+    "defusedxml==0.7.1",
+    "distlib==0.4.4",
+    "exceptiongroup==1.3.1",
+    "execnet==2.1.2",
+    "filelock==4.1.0",
+    "freezegun==1.5.5",
+    "ghp-import==2.1.0",
+    "griffelib==2.3.0",
+    "h11==0.16.0",
+    "htmlmin2==0.1.13",
+    "httpcore==1.0.9",
+    "httpx==0.28.1",
+    "identify==2.6.20",
+    "idna==3.20",
+    "ImageIO==2.38.0",
+    "imageio-ffmpeg==0.8.1",
+    "iniconfig==2.3.1",
+    "inversion==1.0.1",
+    "Jinja2==3.1.6",
+    "jsmin==3.0.1",
+    "librt==0.16.0",
+    "license-expression==30.4.4",
+    "Markdown==3.10.3",
+    "markdown-include==0.8.1",
+    "markdown-it-py==4.3.0",
+    "MarkupSafe==3.0.4",
+    "mdurl==0.1.2",
+    "mergedeep==1.3.4",
+    "mike==2.2.0",
+    "mkdocs==1.6.1",
+    "mkdocs-autorefs==1.4.4",
+    "mkdocs-get-deps==0.2.2",
+    "mkdocs-material==9.7.6",
+    "mkdocs-material-extensions==1.3.1",
+    "mkdocs-minify-plugin==0.8.0",
+    "mkdocstrings==1.0.4",
+    "mkdocstrings-python==2.0.9",
+    "mock==5.2.0",
+    "msgpack==1.2.4",
+    "mypy==1.20.2",
+    "mypy_extensions==1.2.0",
+    "nodeenv==1.12.0",
+    "nose==1.3.7",
+    "numpy==2.2.6",
+    "orjson==3.11.8",
+    "packageurl-python==0.17.6",
+    "packaging==26.3",
+    "paginate==0.5.7",
+    "pathspec==1.1.1",
+    "pillow==12.2.0",
+    "pip==23.0.1",
+    "pip-requirements-parser==32.0.1",
+    "pip_api==0.0.35",
+    "pip_audit==2.10.0",
+    "platformdirs==4.12.4",
+    "pluggy==1.7.0",
+    "pre_commit==4.6.0",
+    "proglog==0.1.12",
+    "py-serializable==2.2.0",
+    "pycryptodomex==3.23.0",
+    "pydantic==2.13.4",
+    "pydantic_core==2.46.4",
+    "Pygments==2.21.0",
+    "pymdown-extensions==12.3",
+    "pyparsing==3.3.3",
+    "pytest==9.0.3",
+    "pytest-asyncio==1.5.0",
+    "pytest-mock==3.17.0",
+    "pytest-xdist==3.8.0",
+    "python-dateutil==3.0.0",
+    "python-discovery==1.9.5",
+    "python-dotenv==1.2.4",
+    "PyYAML==6.0.3",
+    "pyyaml_env_tag==1.1",
+    "requests==2.34.2",
+    "requests-mock==1.12.1",
+    "responses==0.26.3",
+    "rich==15.0.0",
+    "ruff==0.15.12",
+    "setuptools==82.0.1",
+    "six==1.17.0",
+    "sortedcontainers==2.4.0",
+    "stevedore==5.8.0",
+    "tomli==2.5.0",
+    "tomli_w==1.2.0",
+    "tqdm==4.70.1",
+    "typing-inspection==0.4.5",
+    "typing_extensions==4.16.0",
+    "tzdata==2026.6",
+    "urllib3==2.8.0",
+    "verspec==0.2.1",
+    "virtualenv==21.15.6",
+    "watchdog==6.0.0",
+    "wheel==0.46.3",
+    "zstandard==0.25.0"
+  ],
+  "reference": {
+    "schema": 1,
+    "advisory": {
+      "id": "PYSEC-2026-2337",
+      "summary": "aiograpi: Unsafe signup challenge path handling",
+      "details": "aiograpi versions before 0.9.10 accepted server-supplied signup challenge paths and used them to build request URLs before validating that the paths were relative Instagram API paths. A malicious or tampered challenge payload could cause challenge handling requests to be sent outside the intended Instagram host with the client\\'s existing session headers. Version 0.9.10 validates challenge paths before building URLs, solving captcha challenges, or submitting phone/SMS challenge forms.",
+      "aliases": [
+        "CVE-2026-47157",
+        "GHSA-jh37-x3fv-4x72"
+      ],
+      "published": "2026-07-13T15:19:11.646293Z",
+      "modified": "2026-07-13T16:31:35.396181513Z",
+      "severity": null,
+      "cwe_ids": [],
+      "affected": [
+        {
+          "package": "aiograpi",
+          "ranges": [
+            {
+              "type": "ECOSYSTEM",
+              "events": [
+                {
+                  "introduced": "0"
+                },
+                {
+                  "fixed": "0.9.10"
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "references": [
+        {
+          "type": "WEB",
+          "url": "https://github.com/subzeroid/aiograpi/security/advisories/GHSA-jh37-x3fv-4x72"
+        },
+        {
+          "type": "ADVISORY",
+          "url": "https://nvd.nist.gov/vuln/detail/CVE-2026-47157"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/subzeroid/aiograpi/pull/274"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/subzeroid/aiograpi/commit/9c24151916beca622e588bfb3167c98711ff744f"
+        },
+        {
+          "type": "PACKAGE",
+          "url": "https://github.com/subzeroid/aiograpi"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/subzeroid/aiograpi/releases/tag/0.9.10"
+        },
+        {
+          "type": "PACKAGE",
+          "url": "https://pypi.org/project/aiograpi"
+        },
+        {
+          "type": "ADVISORY",
+          "url": "https://github.com/advisories/GHSA-jh37-x3fv-4x72"
+        }
+      ],
+      "source": "https://api.osv.dev/v1/vulns/PYSEC-2026-2337",
+      "related_advisories": [],
+      "status": "ok"
+    },
+    "fix_commit": {
+      "status": "ok",
+      "sha": "9c24151916beca622e588bfb3167c98711ff744f",
+      "authored_at": "2026-05-17T17:07:15+03:00",
+      "committed_at": "2026-05-17T17:07:15+03:00",
+      "message": "Merge pull request #274 from subzeroid/fix/challenge-path-validation\n\nHarden signup challenge path validation",
+      "url": "https://github.com/subzeroid/aiograpi/commit/9c24151916beca622e588bfb3167c98711ff744f"
+    },
+    "pull_requests": [
+      {
+        "status": "ok",
+        "number": 274,
+        "url": "https://github.com/subzeroid/aiograpi/pull/274",
+        "title": "Harden signup challenge path validation",
+        "body": "## Summary\n- validate signup challenge paths before building request URLs\n- reject malformed or non-relative challenge paths before network requests or captcha solving\n- add regression coverage for challenge API, captcha, and SMS challenge forward paths\n\n## Tests\n- `PYTHONPATH=. /Users/colinfrl/work/sub/aiograpi/.venv/bin/pytest tests/regression/test_signup.py`\n- `PYTHONPATH=. /Users/colinfrl/work/sub/aiograpi/.venv/bin/pytest tests/regression/test_signup.py tests/legacy.py::ChallengeRegressionTestCase`\n- `PYTHONPATH=. /Users/colinfrl/work/sub/aiograpi/.venv/bin/pytest tests/regression`\n- `PYTHONPATH=. /Users/colinfrl/work/sub/aiograpi/.venv/bin/ruff check .`",
+        "merged_at": "2026-05-17T14:07:16Z",
+        "merge_commit_sha": "9c24151916beca622e588bfb3167c98711ff744f"
+      }
+    ],
+    "pull_requests_status": "ok",
+    "enriched_at": "2026-11-14T12:14:14+00:00",
+    "note": "Human-written context from OSV and the project's git history. Answer-bearing: never include in model prompts."
+  }
+}

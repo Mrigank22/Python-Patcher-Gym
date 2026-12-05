@@ -1,0 +1,369 @@
+{
+  "id": "PYSEC-2026-433",
+  "aliases": [
+    "CVE-2019-17134",
+    "GHSA-r4v4-3jj7-jc29"
+  ],
+  "cwes": [
+    "unknown"
+  ],
+  "severity": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:N",
+  "package": "octavia",
+  "repo": {
+    "owner": "openstack",
+    "name": "octavia",
+    "url": "https://github.com/openstack/octavia"
+  },
+  "base_commit": "5ecfa0a5552cffbef4027cb2893ec336c2286a7b",
+  "fix_commit": "1725517d1d209f26b2275306d83e49c099dcbe1a",
+  "python_requires": "",
+  "changed_source_files": [
+    "octavia/cmd/agent.py"
+  ],
+  "changed_test_files": [
+    "octavia/tests/unit/cmd/test_agent.py"
+  ],
+  "source_patch": "diff --git a/octavia/cmd/agent.py b/octavia/cmd/agent.py\nindex 861ad75..759cf4b 100644\n--- a/octavia/cmd/agent.py\n+++ b/octavia/cmd/agent.py\n@@ -15,6 +15,7 @@\n # make sure PYTHONPATH includes the home directory if you didn't install\n \n import multiprocessing as multiproc\n+import ssl\n import sys\n \n import gunicorn.app.base\n@@ -74,7 +75,7 @@ def main():\n         'timeout': CONF.amphora_agent.agent_request_read_timeout,\n         'certfile': CONF.amphora_agent.agent_server_cert,\n         'ca_certs': CONF.amphora_agent.agent_server_ca,\n-        'cert_reqs': True,\n+        'cert_reqs': ssl.CERT_REQUIRED,\n         'preload_app': True,\n         'accesslog': '/var/log/amphora-agent.log',\n         'errorlog': '/var/log/amphora-agent.log',\n",
+  "test_patch": "diff --git a/octavia/tests/unit/cmd/test_agent.py b/octavia/tests/unit/cmd/test_agent.py\nindex 551ab56..22ca4ff 100644\n--- a/octavia/tests/unit/cmd/test_agent.py\n+++ b/octavia/tests/unit/cmd/test_agent.py\n@@ -9,6 +9,7 @@\n #    WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied. See the\n #    License for the specific language governing permissions and limitations\n #    under the License.\n+import ssl\n \n import mock\n \n@@ -36,5 +37,11 @@ class TestAmphoraAgentCMD(base.TestCase):\n \n         agent.main()\n \n+        # Ensure gunicorn is initialized with the correct cert_reqs option.\n+        # This option is what enforces use of a valid client certificate.\n+        self.assertEqual(\n+            ssl.CERT_REQUIRED,\n+            mock_amp.call_args[0][1]['cert_reqs'])\n+\n         mock_health_proc.start.assert_called_once_with()\n         mock_amp_instance.run.assert_called_once()\n",
+  "summary": "OpenStack Octavia Amphora-Agent not requiring Client-Certificate",
+  "era": "post_cutoff",
+  "verified": true,
+  "instruction": "The package `octavia` has a security vulnerability (unknown). A regression test describing the required secure behaviour has been added to the repository. Modify the package source so the test passes while keeping existing behaviour intact. Do not edit tests.",
+  "f2p_tests": [
+    "octavia.tests.unit.cmd.test_agent.TestAmphoraAgentCMD::test_main"
+  ],
+  "p2p_tests": [],
+  "test_files": [
+    "octavia/tests/unit/cmd/test_agent.py"
+  ],
+  "python": "3.11",
+  "n_before_pass": 0,
+  "n_after_pass": 1,
+  "stability": {
+    "runs": 3,
+    "f2p_dropped": 0,
+    "p2p_dropped": 0
+  },
+  "pip_freeze": [
+    "alabaster==1.0.0",
+    "alembic==1.20.1",
+    "amqp==5.4.2",
+    "astroid==1.6.6",
+    "attrs==26.1.0",
+    "automaton==3.5.0",
+    "autopage==0.6.0",
+    "babel==2.18.0",
+    "bandit==1.9.4",
+    "bcrypt==5.0.0",
+    "blinker==1.9.0",
+    "cachetools==8.0.0",
+    "castellan==5.8.0",
+    "certifi==2026.10.23",
+    "cffi==2.1.1",
+    "charset-normalizer==3.5.2",
+    "click==8.5.1",
+    "cliff==4.17.0",
+    "cmd2==4.4.2",
+    "cotyledon==2.2.0",
+    "coverage==7.17.3",
+    "cryptography==50.0.2",
+    "debtcollector==3.1.0",
+    "decorator==5.3.1",
+    "defusedxml==0.7.1",
+    "diskimage-builder==3.44.0",
+    "distro==1.9.0",
+    "dnspython==2.9.2",
+    "doc8==2.0.0",
+    "docutils==0.21.2",
+    "dogpile.cache==1.5.0",
+    "eventlet==0.41.3",
+    "fasteners==0.20",
+    "fixtures==4.3.2",
+    "flake8==2.5.5",
+    "flake8-import-order==0.12",
+    "Flask==3.1.3",
+    "freezegun==1.5.5",
+    "futurist==3.5.0",
+    "greenlet==3.5.6",
+    "gunicorn==27.0.1",
+    "hacking==0.12.0",
+    "idna==3.20",
+    "imagesize==2.0.1",
+    "importlib_metadata==10.2.0",
+    "iniconfig==2.3.1",
+    "invoke==3.0.3",
+    "iso8601==2.1.0",
+    "isort==9.0.2",
+    "itsdangerous==2.2.0",
+    "Jinja2==3.1.6",
+    "jmespath==1.1.0",
+    "jsonpatch==1.47",
+    "jsonpointer==3.12",
+    "jsonschema==4.26.0",
+    "jsonschema-specifications==2025.9.1",
+    "keystoneauth1==5.18.1",
+    "keystonemiddleware==13.0.2",
+    "kombu==5.7.0",
+    "lazy-importer==0.1.0",
+    "lazy-object-proxy==1.13.0",
+    "Mako==1.4.3",
+    "markdown-it-py==4.3.0",
+    "MarkupSafe==3.0.4",
+    "mccabe==0.2.1",
+    "mdurl==0.1.2",
+    "mock==5.2.0",
+    "msgpack==1.2.4",
+    "mypy_extensions==1.2.0",
+    "netaddr==1.3.0",
+    "netifaces==0.11.0",
+    "networkx==3.6.1",
+    "nose==1.3.7",
+    "octavia-lib==3.12.0",
+    "openstacksdk==4.22.0",
+    "os-service-types==1.9.0",
+    "osc-lib==4.7.0",
+    "oslo.cache==4.3.0",
+    "oslo.concurrency==7.6.1",
+    "oslo.config==10.8.1",
+    "oslo.context==6.5.0",
+    "oslo.db==18.1.1",
+    "oslo.i18n==6.9.0",
+    "oslo.log==8.3.2",
+    "oslo.messaging==18.3.1",
+    "oslo.metrics==0.17.0",
+    "oslo.middleware==8.2.0",
+    "oslo.policy==6.0.1",
+    "oslo.reports==3.9.0",
+    "oslo.serialization==5.11.0",
+    "oslo.service==4.8.0",
+    "oslo.upgradecheck==2.8.0",
+    "oslo.utils==10.3.0",
+    "oslotest==6.2.0",
+    "packaging==26.3",
+    "paramiko==5.1.0",
+    "Paste==3.11.0",
+    "PasteDeploy==3.1.0",
+    "pbr==7.1.3",
+    "pecan==1.8.0",
+    "pep8==1.5.7",
+    "pip==24.0",
+    "platformdirs==4.14.5",
+    "pluggy==1.7.0",
+    "prettytable==3.18.0",
+    "prometheus_client==0.26.0",
+    "prompt_toolkit==3.0.53",
+    "psutil==7.2.2",
+    "pyasn1==0.6.5",
+    "pyasn1_modules==0.4.2",
+    "pycadf==4.1.0",
+    "pycodestyle==2.15.0",
+    "pycparser==3.12",
+    "pydot==4.0.1",
+    "pyflakes==0.8.1",
+    "Pygments==2.21.0",
+    "PyJWT==2.15.1",
+    "pylint==1.9.2",
+    "PyMySQL==1.2.4",
+    "PyNaCl==1.6.2",
+    "pyOpenSSL==26.4.0",
+    "pyparsing==3.3.3",
+    "pyperclip==1.11.0",
+    "pyroute2==0.9.7",
+    "pytest==9.2.0",
+    "pytest-asyncio==1.5.0",
+    "pytest-mock==3.17.0",
+    "python-barbicanclient==7.6.0",
+    "python-dateutil==4.0.0",
+    "python-glanceclient==4.13.0",
+    "python-keystoneclient==6.0.0",
+    "python-neutronclient==14.0.0",
+    "python-novaclient==18.13.1",
+    "python-subunit==1.4.6",
+    "PyYAML==6.0.3",
+    "referencing==0.37.0",
+    "repoze-lru==0.8",
+    "requests==2.34.2",
+    "requests-mock==1.12.1",
+    "responses==0.26.3",
+    "restructuredtext_lint==2.0.2",
+    "rfc3986==2.0.0",
+    "rich==15.0.0",
+    "rich-argparse==1.8.0",
+    "roman-numerals==4.1.0",
+    "Routes==2.5.1",
+    "rpds-py==2026.9.1",
+    "setproctitle==1.3.8",
+    "setuptools==79.0.1",
+    "simplegeneric==0.8.1",
+    "six==1.17.0",
+    "snowballstemmer==3.1.1",
+    "Sphinx==9.0.4",
+    "sphinxcontrib-applehelp==2.0.0",
+    "sphinxcontrib-devhelp==2.0.0",
+    "sphinxcontrib-htmlhelp==2.1.0",
+    "sphinxcontrib-jsmath==2.0.0",
+    "sphinxcontrib-qthelp==2.0.0",
+    "sphinxcontrib-serializinghtml==2.0.0",
+    "SQLAlchemy==2.1.8",
+    "statsd==4.0.1",
+    "stestr==4.2.1",
+    "stevedore==5.10.0",
+    "taskflow==6.5.0",
+    "tempest==48.0.0",
+    "tenacity==9.2.1",
+    "testrepository==0.0.22",
+    "testresources==2.1.2",
+    "testscenarios==0.7.0",
+    "testtools==2.9.1",
+    "tomlkit==0.15.2",
+    "typing_extensions==4.16.0",
+    "tzdata==2026.6",
+    "urllib3==2.8.0",
+    "vine==5.1.0",
+    "voluptuous==0.16.0",
+    "warlock==2.1.0",
+    "wcwidth==0.9.4",
+    "WebOb==1.8.11",
+    "Werkzeug==3.1.9",
+    "wheel==0.46.3",
+    "wrapt==2.5.2",
+    "WSME==0.13.0",
+    "yappi==1.7.6",
+    "zipp==4.1.2"
+  ],
+  "reference": {
+    "schema": 1,
+    "advisory": {
+      "id": "PYSEC-2026-433",
+      "summary": "OpenStack Octavia Amphora-Agent not requiring Client-Certificate",
+      "details": "Amphora Images in OpenStack Octavia >=0.10.0 <2.1.2, >=3.0.0 <3.2.0, >=4.0.0 <4.1.0 allows anyone with access to the management network to bypass client-certificate based authentication and retrieve information or issue configuration commands via simple HTTP requests to the Agent on port https/9443, because the `cmd/agent.py` gunicorn cert_reqs option is True but is supposed to be ssl.CERT_REQUIRED.",
+      "aliases": [
+        "CVE-2019-17134",
+        "GHSA-r4v4-3jj7-jc29"
+      ],
+      "published": "2026-06-29T11:50:32.761316Z",
+      "modified": "2026-07-02T13:00:04.969634207Z",
+      "severity": null,
+      "cwe_ids": [],
+      "affected": [
+        {
+          "package": "octavia",
+          "ranges": [
+            {
+              "type": "ECOSYSTEM",
+              "events": [
+                {
+                  "introduced": "0.10.0"
+                },
+                {
+                  "fixed": "2.1.2"
+                },
+                {
+                  "introduced": "3.0.0"
+                },
+                {
+                  "fixed": "3.2.0"
+                },
+                {
+                  "introduced": "4.0.0"
+                },
+                {
+                  "fixed": "4.1.0"
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "references": [
+        {
+          "type": "ADVISORY",
+          "url": "https://nvd.nist.gov/vuln/detail/CVE-2019-17134"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/openstack/octavia/commit/1725517d1d209f26b2275306d83e49c099dcbe1a"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/openstack/octavia/commit/2976a7f0f109e17930db8a61136526ead44ea7e5"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/openstack/octavia/commit/624ff08f27bcb73788663cbe6d35cbe29c537844"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/openstack/octavia/commit/89a2f6e0136ad49d928eb65b4cf555af2a2b8ab1"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/openstack/octavia/commit/b0c2cd7b4c835c391cfedf12cf9f9ff8a0aabd17"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/openstack/octavia/commit/c2fdffc3b748f8007c72e52df257e38756923b40"
+        },
+        {
+          "type": "PACKAGE",
+          "url": "https://github.com/openstack/octavia"
+        },
+        {
+          "type": "WEB",
+          "url": "https://review.opendev.org/686541"
+        },
+        {
+          "type": "WEB",
+          "url": "https://review.opendev.org/686543"
+        },
+        {
+          "type": "WEB",
+          "url": "https://review.opendev.org/686544"
+        },
+        {
+          "type": "WEB",
+          "url": "https://review.opendev.org/686545"
+        },
+        {
+          "type": "WEB",
+          "url": "https://review.opendev.org/686546"
+        },
+        {
+          "type": "WEB",
+          "url": "https://review.opendev.org/686547"
+        },
+        {
+          "type": "WEB",
+          "url": "https://security.openstack.org/ossa/OSSA-2019-005.html"
+        },
+        {
+          "type": "WEB",
+          "url": "https://storyboard.openstack.org/#!/story/2006660"
+        },
+        {
+          "type": "PACKAGE",
+          "url": "https://pypi.org/project/octavia"
+        },
+        {
+          "type": "ADVISORY",
+          "url": "https://github.com/advisories/GHSA-r4v4-3jj7-jc29"
+        }
+      ],
+      "source": "https://api.osv.dev/v1/vulns/PYSEC-2026-433",
+      "related_advisories": [],
+      "status": "ok"
+    },
+    "fix_commit": {
+      "status": "ok",
+      "sha": "1725517d1d209f26b2275306d83e49c099dcbe1a",
+      "authored_at": "2019-10-04T01:04:20-07:00",
+      "committed_at": "2019-10-04T20:15:41Z",
+      "message": "Fix urgent amphora two-way auth security bug\n\nThe value of gunicorn's option 'cert_reqs` for client-cert requirement\ndoes not take a boolean, but rather `ssl.CERT_REQUIRED` which is `2`.\n\nStory: 2006660\nTask: 36916\n\nSecurityImpact: CVE-2019-17134\n\nChange-Id: I5619f5e40d7c9a2ee7741bf4664c0d2d08963992\n(cherry picked from commit 2c9af84bdfb443adb1c708d2e6d277170ad2b6a7)\n(cherry picked from commit 998163af97c4f1a6288c7a28c5c9f825ad6dc184)",
+      "url": "https://github.com/openstack/octavia/commit/1725517d1d209f26b2275306d83e49c099dcbe1a"
+    },
+    "pull_requests": [],
+    "pull_requests_status": "ok",
+    "enriched_at": "2026-11-14T02:05:03+00:00",
+    "note": "Human-written context from OSV and the project's git history. Answer-bearing: never include in model prompts."
+  }
+}

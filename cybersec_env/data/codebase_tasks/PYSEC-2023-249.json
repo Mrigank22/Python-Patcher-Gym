@@ -1,0 +1,260 @@
+{
+  "id": "PYSEC-2023-249",
+  "aliases": [
+    "CVE-2023-51449",
+    "GHSA-6qm2-wpxq-7qh2"
+  ],
+  "cwes": [
+    "unknown"
+  ],
+  "severity": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:N/A:N",
+  "package": "gradio",
+  "repo": {
+    "owner": "gradio-app",
+    "name": "gradio",
+    "url": "https://github.com/gradio-app/gradio"
+  },
+  "base_commit": "992d540c3df23bf23b897eb99da8c2c39eb59d50",
+  "fix_commit": "1b9d4234d6c25ef250d882c7b90e1f4039ed2d76",
+  "python_requires": ">=3.8",
+  "changed_source_files": [
+    "gradio/utils.py"
+  ],
+  "changed_test_files": [
+    "test/test_utils.py"
+  ],
+  "source_patch": "diff --git a/gradio/utils.py b/gradio/utils.py\nindex fdb6447..ab42006 100644\n--- a/gradio/utils.py\n+++ b/gradio/utils.py\n@@ -932,7 +932,7 @@ def is_in_or_equal(path_1: str | Path, path_2: str | Path):\n     \"\"\"\n     path_1, path_2 = abspath(path_1), abspath(path_2)\n     try:\n-        if str(path_1.relative_to(path_2)).startswith(\"..\"):  # prevent path traversal\n+        if \"..\" in str(path_1.relative_to(path_2)):  # prevent path traversal\n             return False\n     except ValueError:\n         return False\n",
+  "test_patch": "diff --git a/test/test_utils.py b/test/test_utils.py\nindex d10bafd..15c2697 100644\n--- a/test/test_utils.py\n+++ b/test/test_utils.py\n@@ -403,6 +403,7 @@ def test_is_in_or_equal():\n     assert is_in_or_equal(\"/home/usr/notes.txt\", \"/home/usr/\")\n     assert not is_in_or_equal(\"/home/usr/subdirectory\", \"/home/usr/notes.txt\")\n     assert not is_in_or_equal(\"/home/usr/../../etc/notes.txt\", \"/home/usr/\")\n+    assert not is_in_or_equal(\"/safe_dir/subdir/../../unsafe_file.txt\", \"/safe_dir/\")\n \n \n @pytest.mark.parametrize(\n",
+  "summary": "",
+  "era": "recent",
+  "verified": true,
+  "instruction": "The package `gradio` has a security vulnerability (unknown). A regression test describing the required secure behaviour has been added to the repository. Modify the package source so the test passes while keeping existing behaviour intact. Do not edit tests.",
+  "f2p_tests": [
+    "test.test_utils::test_is_in_or_equal"
+  ],
+  "p2p_tests": [
+    "test.test_utils.TestAbspath::test_abspath_no_symlink",
+    "test.test_utils.TestAbspath::test_abspath_symlink_dir",
+    "test.test_utils.TestAbspath::test_abspath_symlink_path",
+    "test.test_utils.TestAppendUniqueSuffix::test_first_suffix",
+    "test.test_utils.TestAppendUniqueSuffix::test_later_suffix",
+    "test.test_utils.TestAppendUniqueSuffix::test_no_suffix",
+    "test.test_utils.TestCheckFunctionInputsMatch::test_check_function_inputs_match",
+    "test.test_utils.TestDeleteNone::test_delete_none",
+    "test.test_utils.TestFormatNERList::test_format_ner_list_empty",
+    "test.test_utils.TestFormatNERList::test_format_ner_list_standard",
+    "test.test_utils.TestGetContinuousFn::test_get_continuous_fn",
+    "test.test_utils.TestGetContinuousFn::test_get_continuous_fn_with_async_function",
+    "test.test_utils.TestGetContinuousFn::test_get_continuous_fn_with_async_generator",
+    "test.test_utils.TestGetTypeHints::test_get_type_hints",
+    "test.test_utils.TestGetTypeHints::test_is_special_typed_parameter",
+    "test.test_utils.TestGetTypeHints::test_is_special_typed_parameter_with_pipe",
+    "test.test_utils.TestSanitizeForCSV::test_list",
+    "test.test_utils.TestSanitizeForCSV::test_safe_value",
+    "test.test_utils.TestSanitizeForCSV::test_unsafe_value",
+    "test.test_utils.TestUtils::test_kaggle_check_false",
+    "test.test_utils.TestUtils::test_kaggle_check_false_when_neither_set",
+    "test.test_utils.TestUtils::test_kaggle_check_true_when_both_set",
+    "test.test_utils.TestUtils::test_kaggle_check_true_when_run_type_set",
+    "test.test_utils.TestUtils::test_readme_to_html_correct_parse",
+    "test.test_utils.TestUtils::test_readme_to_html_doesnt_crash_on_connection_error",
+    "test.test_utils.TestUtils::test_sagemaker_check_false",
+    "test.test_utils.TestUtils::test_sagemaker_check_false_if_boto3_not_installed",
+    "test.test_utils.TestValidateURL::test_invalid_urls",
+    "test.test_utils::test_assert_configs_are_equivalent",
+    "test.test_utils::test_get_extension_from_file_path_or_url[/home/user/documents/example.pdf-pdf]",
+    "test.test_utils::test_get_extension_from_file_path_or_url[C:/Users/user/documents/example-]",
+    "test.test_utils::test_get_extension_from_file_path_or_url[C:\\\\Users\\\\user\\\\documents\\\\example.png-png]",
+    "test.test_utils::test_get_extension_from_file_path_or_url[https://example.com/avatar/xxxx.mp4?se=2023-11-16T06:51:23Z&sp=r-mp4]",
+    "test.test_utils::test_tex2svg_preserves_matplotlib_backend"
+  ],
+  "test_files": [
+    "test/test_utils.py"
+  ],
+  "python": "3.8",
+  "n_before_pass": 34,
+  "n_after_pass": 35,
+  "stability": {
+    "runs": 3,
+    "f2p_dropped": 0,
+    "p2p_dropped": 0
+  },
+  "pip_freeze": [
+    "aiofiles==23.2.1",
+    "altair==5.4.1",
+    "annotated-doc==0.0.4",
+    "annotated-types==0.7.0",
+    "anyio==4.5.2",
+    "attrs==25.3.0",
+    "certifi==2026.10.23",
+    "charset-normalizer==3.5.2",
+    "click==8.1.8",
+    "contourpy==1.1.1",
+    "cycler==0.12.1",
+    "exceptiongroup==1.3.1",
+    "fastapi==0.124.4",
+    "ffmpy==0.5.0",
+    "filelock==3.16.1",
+    "fonttools==4.57.0",
+    "freezegun==1.5.5",
+    "fsspec==2025.3.0",
+    "gradio_client==0.7.3",
+    "h11==0.16.0",
+    "hf-xet==1.8.0",
+    "httpcore==1.0.9",
+    "httpx==0.28.1",
+    "huggingface_hub==0.36.2",
+    "idna==3.15",
+    "importlib_resources==6.4.5",
+    "iniconfig==2.1.0",
+    "Jinja2==3.1.6",
+    "jsonschema==4.23.0",
+    "jsonschema-specifications==2023.12.1",
+    "kiwisolver==1.4.7",
+    "markdown-it-py==3.0.0",
+    "MarkupSafe==2.1.5",
+    "matplotlib==3.7.5",
+    "mdurl==0.1.2",
+    "mock==5.2.0",
+    "narwhals==1.42.1",
+    "nose==1.3.7",
+    "numpy==1.24.4",
+    "orjson==3.10.15",
+    "packaging==26.2",
+    "pandas==2.0.3",
+    "pillow==10.4.0",
+    "pip==23.0.1",
+    "pkgutil_resolve_name==1.3.10",
+    "pluggy==1.5.0",
+    "pydantic==2.10.6",
+    "pydantic_core==2.27.2",
+    "pydub==0.25.1",
+    "Pygments==2.19.2",
+    "pyparsing==3.1.4",
+    "pytest==8.3.5",
+    "pytest-asyncio==0.24.0",
+    "pytest-mock==3.14.1",
+    "python-dateutil==3.0.0",
+    "python-multipart==0.0.20",
+    "pytz==2026.6",
+    "PyYAML==6.0.3",
+    "referencing==0.35.1",
+    "requests==2.32.4",
+    "requests-mock==1.12.1",
+    "responses==0.26.3",
+    "rich==14.3.4",
+    "rpds-py==0.20.1",
+    "semantic-version==2.10.0",
+    "setuptools==57.5.0",
+    "shellingham==1.5.4",
+    "six==1.17.0",
+    "sniffio==1.3.1",
+    "starlette==0.44.0",
+    "tomli==2.5.0",
+    "tomlkit==0.12.0",
+    "tqdm==4.70.1",
+    "typer==0.20.1",
+    "typing_extensions==4.13.2",
+    "tzdata==2026.6",
+    "urllib3==2.2.3",
+    "uvicorn==0.33.0",
+    "websockets==11.0.3",
+    "wheel==0.44.0",
+    "zipp==3.20.2"
+  ],
+  "reference": {
+    "schema": 1,
+    "advisory": {
+      "id": "PYSEC-2023-249",
+      "summary": "",
+      "details": "Gradio is an open-source Python package that allows you to quickly build a demo or web application for your machine learning model, API, or any arbitary Python function. Versions of `gradio` prior to 4.11.0 contained a vulnerability in the `/file` route which made them susceptible to file traversal attacks in which an attacker could access arbitrary files on a machine running a Gradio app with a public URL (e.g. if the demo was created with `share=True`, or on Hugging Face Spaces) if they knew the path of files to look for. This issue has been patched in version 4.11.0.",
+      "aliases": [
+        "CVE-2023-51449",
+        "GHSA-6qm2-wpxq-7qh2"
+      ],
+      "published": "2023-12-22T21:15:00Z",
+      "modified": "2024-01-17T11:41:26.397785Z",
+      "severity": null,
+      "cwe_ids": [],
+      "affected": [
+        {
+          "package": "gradio",
+          "ranges": [
+            {
+              "type": "GIT",
+              "repo": "https://github.com/gradio-app/gradio",
+              "events": [
+                {
+                  "introduced": "0"
+                },
+                {
+                  "fixed": "1b9d4234d6c25ef250d882c7b90e1f4039ed2d76"
+                },
+                {
+                  "fixed": "7ba8c5da45b004edd12c0460be9222f5b5f5f055"
+                }
+              ]
+            },
+            {
+              "type": "ECOSYSTEM",
+              "events": [
+                {
+                  "introduced": "0"
+                },
+                {
+                  "fixed": "4.11.0"
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "references": [
+        {
+          "type": "ADVISORY",
+          "url": "https://github.com/gradio-app/gradio/security/advisories/GHSA-6qm2-wpxq-7qh2"
+        },
+        {
+          "type": "FIX",
+          "url": "https://github.com/gradio-app/gradio/commit/1b9d4234d6c25ef250d882c7b90e1f4039ed2d76"
+        },
+        {
+          "type": "FIX",
+          "url": "https://github.com/gradio-app/gradio/commit/7ba8c5da45b004edd12c0460be9222f5b5f5f055"
+        }
+      ],
+      "source": "https://api.osv.dev/v1/vulns/PYSEC-2023-249",
+      "related_advisories": [
+        {
+          "id": "GHSA-6qm2-wpxq-7qh2",
+          "summary": "Gradio makes the `/file` secure against file traversal and server-side request forgery attacks",
+          "details": "Older versions of `gradio` contained a vulnerability in the `/file` route which made them susceptible to file traversal attacks in which an attacker could access arbitrary files on a machine running a Gradio app with a public URL (e.g. if the demo was created with `share=True`, or on Hugging Face Spaces) if they knew the path of files to look for. \n\nThis was not possible through regular URLs passed into a browser, but it was possible through the use of programmatic tools such as `curl` with the `--pass-as-is` flag. \n\nFurthermore,  the `/file` route in Gradio apps also contained a vulnerability that made it possible to use it for SSRF attacks.\n\nBoth of these vulnerabilities have been fixed in `gradio==4.11.0`",
+          "source": "https://api.osv.dev/v1/vulns/GHSA-6qm2-wpxq-7qh2"
+        }
+      ],
+      "status": "ok"
+    },
+    "fix_commit": {
+      "status": "ok",
+      "sha": "1b9d4234d6c25ef250d882c7b90e1f4039ed2d76",
+      "authored_at": "2023-12-18T14:30:22-08:00",
+      "committed_at": "2023-12-18T14:30:22-08:00",
+      "message": "Prevent file traversals (#6833)\n\n* prevent file traversal\n\n* fix\n\n* add changeset\n\n* unit test\n\n---------\n\nCo-authored-by: gradio-pr-bot <<email>>",
+      "url": "https://github.com/gradio-app/gradio/commit/1b9d4234d6c25ef250d882c7b90e1f4039ed2d76"
+    },
+    "pull_requests": [
+      {
+        "status": "ok",
+        "number": 6833,
+        "url": "https://github.com/gradio-app/gradio/pull/6833",
+        "title": "Prevent file traversals",
+        "body": "[Internal thread](https://huggingface.slack.com/archives/C02QZLG8GMN/p1702901295299349)\r\n\r\nCloses: #6816",
+        "merged_at": "2023-12-18T22:30:22Z",
+        "merge_commit_sha": "1b9d4234d6c25ef250d882c7b90e1f4039ed2d76"
+      }
+    ],
+    "pull_requests_status": "ok",
+    "enriched_at": "2026-11-13T23:50:09+00:00",
+    "note": "Human-written context from OSV and the project's git history. Answer-bearing: never include in model prompts."
+  }
+}

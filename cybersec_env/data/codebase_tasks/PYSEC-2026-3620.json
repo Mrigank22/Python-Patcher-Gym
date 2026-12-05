@@ -1,0 +1,211 @@
+{
+  "id": "PYSEC-2026-3620",
+  "aliases": [
+    "CVE-2026-53501",
+    "GHSA-mw3h-qjxj-6xg9"
+  ],
+  "cwes": [
+    "unknown"
+  ],
+  "severity": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:N/I:H/A:L",
+  "package": "thumbor",
+  "repo": {
+    "owner": "thumbor",
+    "name": "thumbor",
+    "url": "https://github.com/thumbor/thumbor"
+  },
+  "base_commit": "68876715350c6c8f49c324e5515e64908830aed7",
+  "fix_commit": "e3ae3e2500537b4d735df4144129a649374bb70b",
+  "python_requires": ">=3.10",
+  "changed_source_files": [
+    "thumbor/handlers/imaging.py"
+  ],
+  "changed_test_files": [
+    "tests/handlers/test_base_handler_without_unsafe.py"
+  ],
+  "source_patch": "diff --git a/thumbor/handlers/imaging.py b/thumbor/handlers/imaging.py\nindex a358349..787254c 100644\n--- a/thumbor/handlers/imaging.py\n+++ b/thumbor/handlers/imaging.py\n@@ -19,6 +19,14 @@ class ImagingHandler(ContextHandler):\n             return super().compute_etag()\n         return None\n \n+    @staticmethod\n+    def _strip_url_signature_prefix(url, url_signature, quoted_hash):\n+        prefixes = (f\"/{url_signature}/\", f\"/{quoted_hash}/\")\n+        for prefix in prefixes:\n+            if url.startswith(prefix):\n+                return url[len(prefix) :]\n+        return url\n+\n     async def check_image(\n         self, kwargs\n     ):  # pylint: disable=too-many-return-statements\n@@ -86,9 +94,9 @@ class ImagingHandler(ContextHandler):\n                 self._error(400, f\"Invalid hash: {self.context.request.hash}\")\n                 return\n \n-            url_to_validate = url.replace(\n-                f\"/{self.context.request.hash}/\", \"\"\n-            ).replace(f\"/{quoted_hash}/\", \"\")\n+            url_to_validate = self._strip_url_signature_prefix(\n+                url, self.context.request.hash, quoted_hash\n+            )\n \n             valid = signer.validate(\n                 unquote(url_signature).encode(), url_to_validate\n",
+  "test_patch": "diff --git a/tests/handlers/test_base_handler_without_unsafe.py b/tests/handlers/test_base_handler_without_unsafe.py\nindex 5e5a4e7..0540a42 100644\n--- a/tests/handlers/test_base_handler_without_unsafe.py\n+++ b/tests/handlers/test_base_handler_without_unsafe.py\n@@ -47,3 +47,39 @@ class ImageOperationsWithoutUnsafeTestCase(BaseImagingTestCase):\n     async def test_getting_unsafe_image_fails(self):\n         response = await self.async_fetch(\"/unsafe/smart/image.jpg\")\n         expect(response.code).to_equal(400)\n+\n+    @gen_test\n+    async def test_hash_injection_in_image_path_is_rejected(self):\n+        # Hash for 'smart/image.jpg' with key ACME-SEC is\n+        # _wIUeSaeHw8dricKG2MGhqu5thk=.  By duplicating that hash inside the\n+        # image path the vulnerable str.replace() would strip both occurrences\n+        # and reconstruct 'smart/image.jpg', making validation pass for a URL\n+        # that actually points at a different resource.\n+        #\n+        # Attack URL structure: /{hash}/sma/{hash}/rt/image.jpg\n+        # Vulnerable code: removes all /{hash}/ → \"sma\" + \"rt/image.jpg\"\n+        #                  = \"smart/image.jpg\" → validates incorrectly.\n+        # Fixed code: strips only the leading /{hash}/ → validates\n+        #             \"sma/_wIUeSaeHw8dricKG2MGhqu5thk=/rt/image.jpg\"\n+        #             which does not match the original signature.\n+        response = await self.async_fetch(\n+            \"/_wIUeSaeHw8dricKG2MGhqu5thk=\"\n+            \"/sma\"\n+            \"/_wIUeSaeHw8dricKG2MGhqu5thk=\"\n+            \"/rt/image.jpg\"\n+        )\n+        expect(response.code).to_equal(400)\n+\n+    @gen_test\n+    async def test_url_encoded_hash_injection_in_image_path_is_rejected(self):\n+        # Same bypass using the URL-percent-encoded hash (%3D instead of =).\n+        # The vulnerable code performed a second str.replace() for the quoted\n+        # form, so inserting the quoted hash between the two halves of the\n+        # plain hash also collapsed to the original signed URL.\n+        response = await self.async_fetch(\n+            \"/_wIUeSaeHw8dricKG2MGhqu5thk=\"\n+            \"/sma\"\n+            \"/_wIUeSaeHw8dricKG2MGhqu5thk%3D\"\n+            \"/rt/image.jpg\"\n+        )\n+        expect(response.code).to_equal(400)\n",
+  "summary": "Thumbor has HMAC validation bypass via multiple .replace() calls when removing URL signature",
+  "era": "post_cutoff",
+  "verified": true,
+  "instruction": "The package `thumbor` has a security vulnerability (unknown). A regression test describing the required secure behaviour has been added to the repository. Modify the package source so the test passes while keeping existing behaviour intact. Do not edit tests.",
+  "f2p_tests": [
+    "tests.handlers.test_base_handler_without_unsafe.ImageOperationsWithoutUnsafeTestCase::test_hash_injection_in_image_path_is_rejected",
+    "tests.handlers.test_base_handler_without_unsafe.ImageOperationsWithoutUnsafeTestCase::test_url_encoded_hash_injection_in_image_path_is_rejected"
+  ],
+  "p2p_tests": [
+    "tests.handlers.test_base_handler_without_unsafe.ImageOperationsWithoutUnsafeTestCase::test_can_get_image_with_signed_url",
+    "tests.handlers.test_base_handler_without_unsafe.ImageOperationsWithoutUnsafeTestCase::test_getting_unsafe_image_fails"
+  ],
+  "test_files": [
+    "tests/handlers/test_base_handler_without_unsafe.py"
+  ],
+  "python": "3.10",
+  "n_before_pass": 2,
+  "n_after_pass": 4,
+  "stability": {
+    "runs": 3,
+    "f2p_dropped": 0,
+    "p2p_dropped": 0
+  },
+  "pip_freeze": [
+    "astroid==4.3.4",
+    "async-timeout==5.0.1",
+    "build==1.6.1",
+    "certifi==2026.10.23",
+    "cfgv==3.5.0",
+    "charset-normalizer==3.5.2",
+    "click==8.5.1",
+    "click-option-group==0.5.9",
+    "colorama==0.4.6",
+    "coverage==7.16.2",
+    "derpconf==0.8.4",
+    "dill==0.4.1",
+    "distlib==0.4.4",
+    "exceptiongroup==1.3.1",
+    "execnet==2.1.2",
+    "filelock==4.1.0",
+    "flake8==7.4.1",
+    "freezegun==1.5.5",
+    "identify==2.6.20",
+    "idna==3.20",
+    "iniconfig==2.3.1",
+    "isort==8.0.1",
+    "JpegIPTC==1.5",
+    "libthumbor==2.0.2",
+    "mccabe==0.7.0",
+    "mock==5.2.0",
+    "nodeenv==1.12.0",
+    "nose==1.3.7",
+    "numpy==2.2.6",
+    "opencv-python-headless==4.14.0.94",
+    "packaging==26.3",
+    "piexif==1.1.3",
+    "pillow==12.3.0",
+    "pip==23.0.1",
+    "platformdirs==4.12.4",
+    "pluggy==1.7.0",
+    "pre_commit==4.6.2",
+    "preggy==1.4.4",
+    "pycodestyle==2.15.0",
+    "pyflakes==4.0.3",
+    "pylint==4.1.3",
+    "pyproject_hooks==1.3.3",
+    "pyres==1.5",
+    "pyssim==0.7.1",
+    "pytest==7.4.4",
+    "pytest-asyncio==0.23.8",
+    "pytest-cov==7.1.0",
+    "pytest-mock==3.17.0",
+    "pytest-tldr==0.2.6",
+    "pytest-xdist==3.8.0",
+    "python-dateutil==3.0.0",
+    "python-discovery==1.9.5",
+    "pytz==2026.6",
+    "PyWavelets==1.8.0",
+    "PyYAML==6.0.3",
+    "redis==5.0.1",
+    "remotecv==5.2.0",
+    "requests==2.34.2",
+    "requests-mock==1.12.1",
+    "responses==0.26.3",
+    "scipy==1.15.3",
+    "sentry-sdk==1.45.1",
+    "setproctitle==1.3.8",
+    "setuptools==79.0.1",
+    "simplejson==4.3.0",
+    "six==1.17.0",
+    "statsd==4.0.1",
+    "thumbor-plugins-gifv==0.1.5",
+    "tomli==2.5.0",
+    "tomlkit==0.15.2",
+    "tornado==6.5.10",
+    "typing_extensions==4.16.0",
+    "tzdata==2026.6",
+    "Unidecode==1.4.0",
+    "urllib3==2.8.0",
+    "virtualenv==21.15.6",
+    "webcolors==1.13",
+    "wheel==0.46.3",
+    "yanc==0.3.3"
+  ],
+  "reference": {
+    "schema": 1,
+    "advisory": {
+      "id": "PYSEC-2026-3620",
+      "summary": "Thumbor has HMAC validation bypass via multiple .replace() calls when removing URL signature",
+      "details": "# HMAC validation bypass via multiple `.replace()` calls when removing URL signature\n\n## Summary\n\nThumbor’s HMAC validation can be bypassed due to the use of Python’s `.replace()` when removing the signature from the URL before validation. Since `.replace()` removes **all occurrences** of the substring, an attacker can insert the same signature multiple times in the URL and manipulate the final URL used for validation.\n\nThis allows crafting URLs where the validated string differs from the actual requested resource, enabling loading images from unintended domains or paths.\n\n## Details\n\nThumbor signs URLs using **HMAC-SHA1** to prevent abuse such as loading arbitrary external images or invoking filters without authorization.\n\nDuring request validation, Thumbor removes the signature from the request URL before recalculating the HMAC. The relevant code:\n\n```python\nurl_signature = self.context.request.hash\nif url_signature:\n    signer = self.context.modules.url_signer(\n        self.context.server.security_key\n    )\n\n    try:\n        quoted_hash = quote(self.context.request.hash)\n    except KeyError:\n        self._error(400, f\"Invalid hash: {self.context.request.hash}\")\n        return\n\n    url_to_validate = url.replace(\n        f\"/{self.context.request.hash}/\", \"\"\n    ).replace(f\"/{quoted_hash}/\", \"\")\n\n    valid = signer.validate(\n        unquote(url_signature).encode(), url_to_validate\n    )\n```\n\nThe issue is that `.replace()` removes **every occurrence** of the substring in the URL, not just the first one.\n\nBecause the signature itself appears in the URL, an attacker can **inject additional copies of the signature** elsewhere in the path. When Thumbor performs `.replace()`, these extra occurrences are also removed, resulting in a different `url_to_validate` than the original request.\n\n## Example\n\nValid request:\n\n```\n/ddoyYVYUbDf6Po_dzOrBhCDrXLc=/300x200/s3.glbimg.com/v1/.../image.jpg\n```\n\nBy injecting the same hash inside the URL:\n\n```\n/ddoyYVYUbDf6Po_dzOrBhCDrXLc=/300x200/s3.glbimg.co/ddoyYVYUbDf6Po_dzOrBhCDrXLc=/m/v1/.../image.jpg\n```\n\nAfter `.replace()` removes all occurrences of the hash, the URL used for validation differs from the effective request path. This allows manipulation of the upstream host or path.\n\nFurther manipulation is possible due to the **second `.replace()` for the URL-encoded hash (`%3D`)**, enabling more precise path manipulation.\n\nExample:\n\n```\n/ddoyYVYUbDf6Po_dzOrBhCDrXLc=/300x200/s3.glbimg.com/ddoyYVYUbDf6Po/ddoyYVYUbDf6Po_dzOrBhCDrXLc%3D/ddoyYVYUbDf6Po/v1/...\n```\n\n## Impact\n\nThis behavior may allow attackers to:\n\n- Bypass HMAC URL validation\n- Load images from arbitrary domains\n- Abuse Thumbor deployments as an open proxy / image fetcher\n- Circumvent domain restrictions intended by the signed URL mechanism\n\n## Root Cause\n\nUse of `.replace()` without limiting the number of replacements when removing the signature from the URL.\n\nSince the signature is part of the request path, using a global replacement allows attackers to place additional occurrences of the same substring to influence the validated string.\n\n## Suggested Fix\n\nRemove only the first occurrence of the signature or explicitly parse the URL components instead of performing global string replacement.\n\nExample:\n\n```python\nurl.replace(f\"/{self.context.request.hash}/\", \"\", 1)\n```\n\nAlternatively, reconstruct the unsigned URL deterministically from the parsed request components.",
+      "aliases": [
+        "CVE-2026-53501",
+        "GHSA-mw3h-qjxj-6xg9"
+      ],
+      "published": "2026-08-04T11:34:46.281991Z",
+      "modified": "2026-08-04T14:30:16.418003073Z",
+      "severity": null,
+      "cwe_ids": [],
+      "affected": [
+        {
+          "package": "thumbor",
+          "ranges": [
+            {
+              "type": "ECOSYSTEM",
+              "events": [
+                {
+                  "introduced": "0"
+                },
+                {
+                  "fixed": "7.8.0"
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "references": [
+        {
+          "type": "WEB",
+          "url": "https://github.com/thumbor/thumbor/security/advisories/GHSA-mw3h-qjxj-6xg9"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/thumbor/thumbor/commit/e3ae3e2500537b4d735df4144129a649374bb70b"
+        },
+        {
+          "type": "PACKAGE",
+          "url": "https://github.com/thumbor/thumbor"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/thumbor/thumbor/releases/tag/7.8.0"
+        },
+        {
+          "type": "PACKAGE",
+          "url": "https://pypi.org/project/thumbor"
+        },
+        {
+          "type": "ADVISORY",
+          "url": "https://github.com/advisories/GHSA-mw3h-qjxj-6xg9"
+        },
+        {
+          "type": "ADVISORY",
+          "url": "https://nvd.nist.gov/vuln/detail/CVE-2026-53501"
+        }
+      ],
+      "source": "https://api.osv.dev/v1/vulns/PYSEC-2026-3620",
+      "related_advisories": [],
+      "status": "ok"
+    },
+    "fix_commit": {
+      "status": "ok",
+      "sha": "e3ae3e2500537b4d735df4144129a649374bb70b",
+      "authored_at": "2026-03-06T09:02:51-03:00",
+      "committed_at": "2026-05-30T20:05:18-03:00",
+      "message": "fix(security): strip URL hash from prefix only to prevent signature bypass\n\nThe hash was removed from the URL before HMAC validation using\nstr.replace(), which replaces all occurrences. An attacker could inject\nthe valid hash at arbitrary positions in the image path so that both\noccurrences were stripped, reconstructing the original signed URL while\nthe actual request pointed at a different host or path. Replace the\nreplace() chain with a startswith() prefix strip so the hash is only\nremoved from the one position where it is legitimately expected. Add two\nregression tests covering the plain-hash and URL-encoded-hash injection\nvariants.",
+      "url": "https://github.com/thumbor/thumbor/commit/e3ae3e2500537b4d735df4144129a649374bb70b"
+    },
+    "pull_requests": [],
+    "pull_requests_status": "ok",
+    "enriched_at": "2026-11-14T13:08:38+00:00",
+    "note": "Human-written context from OSV and the project's git history. Answer-bearing: never include in model prompts."
+  }
+}

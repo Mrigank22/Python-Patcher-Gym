@@ -1,0 +1,241 @@
+{
+  "id": "GHSA-8mgp-746c-j5xp",
+  "aliases": [
+    "CVE-2026-81726",
+    "PYSEC-2026-3740"
+  ],
+  "cwes": [
+    "CWE-22",
+    "CWE-59",
+    "CWE-73"
+  ],
+  "severity": "HIGH",
+  "package": "nltk",
+  "repo": {
+    "owner": "nltk",
+    "name": "nltk",
+    "url": "https://github.com/nltk/nltk"
+  },
+  "base_commit": "838b4aa6692c5cfd49f8605146f9e0e453d28cc0",
+  "fix_commit": "2a92b71827d754ae8920261e7ed0c4bb283ab2d7",
+  "python_requires": ">=3.10",
+  "changed_source_files": [
+    "nltk/chunk/named_entity.py",
+    "nltk/classify/maxent.py"
+  ],
+  "changed_test_files": [
+    "nltk/test/unit/test_maxent_ne_save_security.py"
+  ],
+  "source_patch": "diff --git a/nltk/chunk/named_entity.py b/nltk/chunk/named_entity.py\nindex f1314ea..084d26c 100644\n--- a/nltk/chunk/named_entity.py\n+++ b/nltk/chunk/named_entity.py\n@@ -14,17 +14,19 @@ import os\n import re\n \n from nltk.pathsec import open as pathsec_open\n+from nltk.pathsec import validate_path\n from nltk.tag import ClassifierBasedTagger, pos_tag\n from nltk.xmlsec import parse as safe_parse\n \n try:\n     from nltk.classify import MaxentClassifier\n+    from nltk.classify.maxent import save_maxent_params\n except ImportError:\n     pass\n \n from nltk.chunk.api import ChunkParserI\n from nltk.chunk.util import ChunkScore\n-from nltk.data import find\n+from nltk.data import find, make_staging_dir\n from nltk.tokenize import word_tokenize\n from nltk.tree import Tree\n \n@@ -169,7 +171,7 @@ class NEChunkParser(ChunkParserI):\n         for child in sent:\n             if isinstance(child, Tree):\n                 if len(child) == 0:\n-                    print(\"Warning -- empty chunk in sentence\")\n+                    print(\"Warning; empty chunk in sentence\")\n                     continue\n                 toks.append((child[0], f\"B-{child.label()}\"))\n                 for tok in child[1:]:\n@@ -232,7 +234,7 @@ def load_ace_file(textfile, fmt):\n     annfile = textfile + \".tmx.rdc.xml\"\n \n     # Read the xml file, and get a list of entities. These ACE paths are walked\n-    # from a corpus root, so keep them inside the allowed data roots -- a\n+    # from a corpus root, so keep them inside the allowed data roots; a\n     # symlinked .sgm/.xml must not resolve outside (CWE-59, GHSA-7qj2).\n     entities = []\n     with pathsec_open(annfile, context=\"load_ace_file\") as infile:\n@@ -328,6 +330,7 @@ class Maxent_NE_Chunker(NEChunkParser):\n     def __init__(self, fmt=\"multiclass\"):\n \n         self._fmt = fmt\n+        self._save_dir = None\n         self._tab_dir = find(f\"chunkers/maxent_ne_chunker_tab/english_ace_{fmt}/\")\n         self.load_params()\n \n@@ -340,17 +343,51 @@ class Maxent_NE_Chunker(NEChunkParser):\n         )\n         self._tagger = NEChunkParserTagger(classifier=mc)\n \n-    def save_params(self):\n-        from nltk.classify.maxent import save_maxent_params\n+    @property\n+    def save_dir(self) -> str:\n+        \"\"\"This chunker's private directory for saved model artifacts.\n \n+        Created lazily on first use with an unpredictable name and mode 0700, so\n+        (unlike the old guessable ``/tmp/...``) another local user cannot\n+        pre-create or symlink it to redirect or read the write (CWE-377/378).\n+        The same directory is reused across calls, so a chunker's saved\n+        artifacts share one known, private location.\n+        \"\"\"\n+        if self._save_dir is None:\n+            self._save_dir = make_staging_dir(prefix=f\"nltk_ne_chunker_{self._fmt}_\")\n+        return self._save_dir\n+\n+    def save_params(self, tab_dir: str | None = None) -> str:\n+        \"\"\"Write the trained maxent parameters as tab files.\n+\n+        The old default was a *guessable* name in the shared, world-writable\n+        system temp (``/tmp/english_ace_<fmt>/``). That is a threat by itself: on\n+        a multi-user host another user can pre-create or symlink that exact path\n+        to redirect or read the write (CWE-377/378), and pathsec refuses a\n+        shared-temp destination anyway (so it would not even work). Default\n+        instead to this chunker's :attr:`save_dir`; a private (mode 0700),\n+        unpredictably-named directory that no other user can pre-plant. A caller\n+        may still pass an explicit ``tab_dir``; it is validated against the NLTK\n+        data sandbox before the parameter files are written, so an outside path\n+        is refused (GHSA-8mgp-746c-j5xp).\n+\n+        :param tab_dir: destination directory; defaults to :attr:`save_dir`.\n+        :type tab_dir: str or None\n+        :return: the directory the parameter files were written to.\n+        :rtype: str\n+        \"\"\"\n         classif = self._tagger._classifier\n         ecg = classif._encoding\n         wgt = classif._weights\n         mpg = ecg._mapping\n         lab = ecg._labels\n         aon = ecg._alwayson\n-        fmt = self._fmt\n-        save_maxent_params(wgt, mpg, lab, aon, tab_dir=f\"/tmp/english_ace_{fmt}/\")\n+        if tab_dir is None:\n+            tab_dir = self.save_dir\n+        validate_path(tab_dir, context=\"Maxent_NE_Chunker.save_params\")\n+\n+        save_maxent_params(wgt, mpg, lab, aon, tab_dir=tab_dir)\n+        return tab_dir\n \n \n def build_model(fmt=\"multiclass\"):\n@@ -394,10 +431,11 @@ def build_model(fmt=\"binary\"):\n             cmp_chunks(correct, guess)\n     print(chunkscore)\n \n-    outfilename = f\"/tmp/ne_chunker_{fmt}.pickle\"\n+    outdir = make_staging_dir(prefix=f\"nltk_ne_chunker_{fmt}_\")\n+    outfilename = f\"{outdir}/ne_chunker_{fmt}.pickle\"\n     print(f\"Saving chunker to {outfilename}...\")\n \n-    with open(outfilename, \"wb\") as outfile:\n+    with pathsec_open(outfilename, \"wb\", context=\"build_model\") as outfile:\n         pickle.dump(cp, outfile, -1)\n \n     return cp\ndiff --git a/nltk/classify/maxent.py b/nltk/classify/maxent.py\nindex 73ff4b0..a17cbed 100644\n--- a/nltk/classify/maxent.py\n+++ b/nltk/classify/maxent.py\n@@ -51,6 +51,7 @@ For all values of ``feat_val`` and ``some_label``.  This mapping is\n performed by classes that implement the ``MaxentFeatureEncodingI``\n interface.\n \"\"\"\n+\n try:\n     import numpy\n except ImportError:\n@@ -64,8 +65,11 @@ from nltk.classify.api import ClassifierI\n from nltk.classify.megam import call_megam, parse_megam_weights, write_megam_file\n from nltk.classify.tadm import call_tadm, parse_tadm_weights, write_tadm_file\n from nltk.classify.util import CutoffChecker, accuracy, log_likelihood\n-from nltk.data import gzip_open_unicode\n+from nltk.data import gzip_open_unicode, make_staging_dir\n+from nltk.pathsec import open as pathsec_open\n+from nltk.pathsec import validate_path\n from nltk.probability import DictionaryProbDist\n+from nltk.tabdata import MaxentEncoder\n from nltk.util import OrderedDict\n \n __docformat__ = \"epytext en\"\n@@ -398,7 +402,7 @@ class MaxentFeatureEncodingI:\n \n     def labels(self):\n         \"\"\"\n-        :return: A list of the \\\"known labels\\\" -- i.e., all labels\n+        :return: A list of the \\\"known labels\\\"; i.e., all labels\n             ``l`` such that ``self.encode(fs,l)`` can be a nonzero\n             joint-feature vector for some value of ``fs``.\n         :rtype: list\n@@ -452,7 +456,7 @@ class FunctionBackedMaxentFeatureEncoding(MaxentFeatureEncodingI):\n \n         :type labels: list\n         :param labels: A list of the \\\"known labels\\\" for this\n-            encoding -- i.e., all labels ``l`` such that\n+            encoding; i.e., all labels ``l`` such that\n             ``self.encode(fs,l)`` can be a nonzero joint-feature vector\n             for some value of ``fs``.\n         \"\"\"\n@@ -579,7 +583,7 @@ class BinaryMaxentFeatureEncoding(MaxentFeatureEncodingI):\n                 for label2 in self._labels:\n                     if (fname, fval, label2) in self._mapping:\n                         break  # we've seen this fname/fval combo\n-                # We haven't -- fire the unseen-value feature\n+                # We haven't; fire the unseen-value feature\n                 else:\n                     if fname in self._unseen:\n                         encoding.append((self._unseen[fname], 1))\n@@ -602,7 +606,7 @@ class BinaryMaxentFeatureEncoding(MaxentFeatureEncodingI):\n                 self._inv_mapping[i] = info\n \n         if f_id < len(self._mapping):\n-            (fname, fval, label) = self._inv_mapping[f_id]\n+            fname, fval, label = self._inv_mapping[f_id]\n             return f\"{fname}=={fval!r} and label is {label!r}\"\n         elif self._alwayson and f_id in self._alwayson.values():\n             for label, f_id2 in self._alwayson.items():\n@@ -919,7 +923,7 @@ class TypedMaxentFeatureEncoding(MaxentFeatureEncodingI):\n                     for label2 in self._labels:\n                         if (fname, fval, label2) in self._mapping:\n                             break  # we've seen this fname/fval combo\n-                    # We haven't -- fire the unseen-value feature\n+                    # We haven't; fire the unseen-value feature\n                     else:\n                         if fname in self._unseen:\n                             encoding.append((self._unseen[fname], 1))\n@@ -942,7 +946,7 @@ class TypedMaxentFeatureEncoding(MaxentFeatureEncodingI):\n                 self._inv_mapping[i] = info\n \n         if f_id < len(self._mapping):\n-            (fname, fval, label) = self._inv_mapping[f_id]\n+            fname, fval, label = self._inv_mapping[f_id]\n             return f\"{fname}=={fval!r} and label is {label!r}\"\n         elif self._alwayson and f_id in self._alwayson.values():\n             for label, f_id2 in self._alwayson.items():\n@@ -1580,27 +1584,52 @@ def load_maxent_params(tab_dir):\n     return wgt, mpg, lab, aon\n \n \n-def save_maxent_params(wgt, mpg, lab, aon, tab_dir=\"/tmp\"):\n-\n-    from os import mkdir\n-    from os.path import isdir\n+def save_maxent_params(wgt, mpg, lab, aon, tab_dir: str | None = None) -> str:\n+    \"\"\"Write maxent classifier parameters as tab files; return the directory.\n \n-    from nltk.tabdata import MaxentEncoder\n+    The old default was the shared, world-writable system temp (``/tmp``); a\n+    guessable destination another local user could pre-create or symlink\n+    (CWE-377/378), and one pathsec refuses anyway. Default instead to a fresh\n+    private (mode 0700), unpredictably-named directory. A caller-supplied\n+    ``tab_dir`` is validated against the NLTK data sandbox before the directory\n+    is created or any file is written (GHSA-8mgp-746c-j5xp).\n \n+    :param tab_dir: destination directory; defaults to a fresh private one.\n+    :type tab_dir: str or None\n+    :return: the directory the parameter files were written to.\n+    :rtype: str\n+    \"\"\"\n     menc = MaxentEncoder()\n-    if not isdir(tab_dir):\n-        mkdir(tab_dir)\n+    if tab_dir is None:\n+        tab_dir = make_staging_dir(prefix=\"nltk_maxent_params_\")\n+    validate_path(tab_dir, context=\"save_maxent_params\")\n+    if not os.path.isdir(tab_dir):\n+        # 0700 so a caller-supplied output dir is private regardless of umask,\n+        # matching the private default staging dir.\n+        os.mkdir(tab_dir, 0o700)\n \n     print(f\"Saving Maxent parameters in {tab_dir}\")\n \n-    with open(f\"{tab_dir}/weights.txt\", \"w\") as f:\n+    # newline=\"\" writes LF, not the platform default, so the tab files reload\n+    # cleanly on Windows (a default text write there emits CRLF, leaving a stray\n+    # \\r on every reloaded token).\n+    with pathsec_open(\n+        f\"{tab_dir}/weights.txt\", \"w\", context=\"save_maxent_params\", newline=\"\"\n+    ) as f:\n         f.write(f\"{menc.list2txt(map(repr, wgt.tolist()))}\")\n-    with open(f\"{tab_dir}/mapping.tab\", \"w\") as f:\n+    with pathsec_open(\n+        f\"{tab_dir}/mapping.tab\", \"w\", context=\"save_maxent_params\", newline=\"\"\n+    ) as f:\n         f.write(f\"{menc.tupdict2tab(mpg)}\")\n-    with open(f\"{tab_dir}/labels.txt\", \"w\") as f:\n+    with pathsec_open(\n+        f\"{tab_dir}/labels.txt\", \"w\", context=\"save_maxent_params\", newline=\"\"\n+    ) as f:\n         f.write(f\"{menc.list2txt(lab)}\")\n-    with open(f\"{tab_dir}/alwayson.tab\", \"w\") as f:\n+    with pathsec_open(\n+        f\"{tab_dir}/alwayson.tab\", \"w\", context=\"save_maxent_params\", newline=\"\"\n+    ) as f:\n         f.write(f\"{menc.ivdict2tab(aon)}\")\n+    return tab_dir\n \n \n def maxent_pos_tagger():\n",
+  "test_patch": "diff --git a/nltk/test/unit/test_maxent_ne_save_security.py b/nltk/test/unit/test_maxent_ne_save_security.py\nnew file mode 100644\nindex 0000000..0c1b5ad\n--- /dev/null\n+++ b/nltk/test/unit/test_maxent_ne_save_security.py\n@@ -0,0 +1,208 @@\n+\"\"\"\n+Regression tests for the model-artifact save hardening in\n+``nltk.classify.maxent`` and ``nltk.chunk.named_entity`` (GHSA-8mgp-746c-j5xp,\n+CWE-377/378).\n+\n+``save_maxent_params`` and ``Maxent_NE_Chunker.save_params`` used to write to a\n+guessable path in the shared, world-writable system temp\n+(``/tmp/english_ace_<fmt>/`` / ``/tmp``): on a multi-user host another local user\n+could pre-create or symlink that exact path to redirect or read the write. They\n+now default to a fresh private (mode 0700), unpredictably-named staging directory\n+under an allowed data root, validate any caller-supplied destination against the\n+pathsec sandbox before writing, and emit LF line endings so the tab files reload\n+cleanly on Windows.\n+\n+The \"outside\" target is a fresh directory under the real ``$HOME``; never a temp\n+dir, because the private system temp directory is itself an allowed pathsec root\n+on macOS, which would make a temp target a false \"outside\".\n+\"\"\"\n+\n+import inspect\n+import os\n+import shutil\n+import tempfile\n+import types\n+from pathlib import Path\n+\n+import pytest\n+\n+import nltk.data\n+import nltk.pathsec as pathsec\n+\n+\n+@pytest.fixture\n+def restricted_sandbox():\n+    \"\"\"Restrict pathsec's allowed roots to one throwaway data dir with\n+    ``ENFORCE`` on, restoring every mutated global afterwards.\"\"\"\n+    saved_enforce = pathsec.ENFORCE\n+    saved_path = list(nltk.data.path)\n+    saved_cache = pathsec._ALLOWED_ROOTS_CACHE\n+    saved_last = pathsec._LAST_DATA_PATHS\n+    data_root = tempfile.mkdtemp()\n+    try:\n+        pathsec.ENFORCE = True\n+        nltk.data.path[:] = [data_root]\n+        pathsec._ALLOWED_ROOTS_CACHE = None\n+        pathsec._LAST_DATA_PATHS = None\n+        yield data_root\n+    finally:\n+        pathsec.ENFORCE = saved_enforce\n+        nltk.data.path[:] = saved_path\n+        pathsec._ALLOWED_ROOTS_CACHE = saved_cache\n+        pathsec._LAST_DATA_PATHS = saved_last\n+        shutil.rmtree(data_root, ignore_errors=True)\n+\n+\n+def _outside_dir():\n+    \"\"\"A fresh directory path under the real ``$HOME``; guaranteed outside every\n+    allowed pathsec root. Deliberately NOT a temp dir: the private system temp is\n+    itself an allowed root, so a temp target would be a false \"outside\".\"\"\"\n+    return Path.home() / f\".nltk_maxent_ne_{os.getpid()}\"\n+\n+\n+# --- nltk.classify.maxent.save_maxent_params --------------------------------\n+\n+\n+def test_save_maxent_params_refuses_outside_tab_dir(restricted_sandbox):\n+    \"\"\"maxent.save_maxent_params: a caller-controlled ``tab_dir`` must not let the\n+    4 ``{tab_dir}/*`` writes land outside the sandbox.\"\"\"\n+    numpy = pytest.importorskip(\"numpy\")\n+    from nltk.classify.maxent import save_maxent_params\n+\n+    outside = _outside_dir()\n+    param_files = (\"weights.txt\", \"mapping.tab\", \"labels.txt\", \"alwayson.tab\")\n+    try:\n+        # NEGATIVE CONTROL: prove the target is genuinely outside every root.\n+        with pytest.raises(PermissionError):\n+            pathsec.open(str(outside / \"weights.txt\"), \"w\")\n+\n+        # ATTACK: point tab_dir at the outside directory.\n+        wgt = numpy.array([0.1, 0.2])\n+        with pytest.raises(PermissionError):\n+            save_maxent_params(wgt, {}, [], {}, tab_dir=str(outside))\n+\n+        # Containment: no parameter file was written outside the sandbox.\n+        for name in param_files:\n+            assert not (outside / name).exists()\n+    finally:\n+        shutil.rmtree(outside, ignore_errors=True)\n+\n+\n+def test_save_maxent_params_default_is_private_dir_not_shared_tmp(restricted_sandbox):\n+    \"\"\"The default destination must be a fresh *private* (0700),\n+    unpredictably-named directory (returned by the call); never the historical\n+    guessable shared ``/tmp`` (CWE-377/378).\"\"\"\n+    numpy = pytest.importorskip(\"numpy\")\n+    from nltk.classify.maxent import save_maxent_params\n+\n+    out = save_maxent_params(numpy.array([0.1, 0.2]), {}, [], {})\n+    try:\n+        # is_private_dir (0700, user-owned) is the real \"not shared /tmp\" check;\n+        # a fresh mkdtemp lives under /tmp on Linux, so assert privacy plus the\n+        # unpredictable mkdtemp name, not that the path avoids /tmp.\n+        assert pathsec.is_private_dir(out), \"default dir must be private (0700)\"\n+        assert os.path.basename(out).startswith(\"nltk_maxent_params_\")\n+        assert (Path(out) / \"weights.txt\").exists()\n+    finally:\n+        shutil.rmtree(out, ignore_errors=True)\n+\n+\n+def test_save_maxent_params_round_trip(restricted_sandbox):\n+    \"\"\"Functional check: params written by save_maxent_params reload identically\n+    via load_maxent_params (given a PathPointer, as the loaders use), and the tab\n+    files are LF-only so a reload cannot pick up a stray CR on Windows.\"\"\"\n+    numpy = pytest.importorskip(\"numpy\")\n+    from nltk.classify.maxent import load_maxent_params, save_maxent_params\n+    from nltk.data import FileSystemPathPointer\n+\n+    wgt = numpy.array([0.5, -1.25, 3.0])\n+    mpg = {(\"word\", \"cat\", \"L1\"): 5, (\"shape\", \"upcase\", \"L2\"): 7}\n+    lab = [\"L1\", \"L2\"]\n+    aon = {}\n+    out = save_maxent_params(wgt, mpg, lab, aon)\n+    try:\n+        for name in (\"weights.txt\", \"mapping.tab\", \"labels.txt\", \"alwayson.tab\"):\n+            assert b\"\\r\" not in Path(out, name).read_bytes(), f\"{name} has CR\"\n+        w2, m2, l2, a2 = load_maxent_params(FileSystemPathPointer(out))\n+        assert numpy.allclose(w2, wgt)\n+        assert l2 == lab\n+        assert m2 == mpg\n+        assert a2 == aon\n+    finally:\n+        shutil.rmtree(out, ignore_errors=True)\n+\n+\n+# --- nltk.chunk.named_entity.Maxent_NE_Chunker.save_params -------------------\n+\n+\n+def _stub_chunker(ne, fmt=\"multiclass\"):\n+    \"\"\"A Maxent_NE_Chunker built without __init__ (which needs on-disk model\n+    data) plus a stub tagger, so the in-memory parameter reads in save_params\n+    succeed and the path guard is what decides the outcome.\"\"\"\n+    chunker = object.__new__(ne.Maxent_NE_Chunker)\n+    chunker._fmt = fmt\n+    chunker._save_dir = None\n+    chunker._tagger = types.SimpleNamespace(\n+        _classifier=types.SimpleNamespace(\n+            _encoding=types.SimpleNamespace(_mapping={}, _labels=[], _alwayson={}),\n+            _weights=[],\n+        )\n+    )\n+    return chunker\n+\n+\n+def test_ne_chunker_save_params_refuses_outside_path(restricted_sandbox):\n+    \"\"\"Maxent_NE_Chunker.save_params() must refuse an outside tab_dir before the\n+    parameter files are written.\"\"\"\n+    ne = pytest.importorskip(\"nltk.chunk.named_entity\")\n+    target_dir = _outside_dir() / \"english_ace_multiclass\"\n+    chunker = _stub_chunker(ne)\n+    try:\n+        with pytest.raises((PermissionError, ValueError)):\n+            chunker.save_params(tab_dir=str(target_dir))\n+        assert not target_dir.exists() or not any(target_dir.iterdir())\n+    finally:\n+        shutil.rmtree(_outside_dir(), ignore_errors=True)\n+\n+\n+def test_ne_chunker_save_params_default_is_private_dir(restricted_sandbox, monkeypatch):\n+    \"\"\"The default destination must be a fresh *private* (0700),\n+    unpredictably-named directory, reused across calls; never the historical\n+    guessable ``/tmp/english_ace_<fmt>/`` (CWE-377/378).\"\"\"\n+    ne = pytest.importorskip(\"nltk.chunk.named_entity\")\n+\n+    captured = {}\n+\n+    def fake_save(wgt, mpg, lab, aon, tab_dir=\"/tmp\"):\n+        captured[\"tab_dir\"] = tab_dir\n+\n+    # save_params uses the name imported into named_entity's namespace, so patch\n+    # it there (not on nltk.classify.maxent).\n+    monkeypatch.setattr(ne, \"save_maxent_params\", fake_save)\n+\n+    chunker = _stub_chunker(ne)\n+    out = chunker.save_params()\n+    try:\n+        assert out == captured[\"tab_dir\"], \"save_params must return its dir\"\n+        assert \"english_ace\" not in out, \"must not use the guessable historic name\"\n+        assert os.path.basename(out).startswith(\"nltk_ne_chunker_\")\n+        assert pathsec.is_private_dir(out), \"default dir must be private (0700)\"\n+        assert chunker.save_dir == out\n+        assert chunker.save_params() == out, \"repeated save must reuse save_dir\"\n+    finally:\n+        shutil.rmtree(out, ignore_errors=True)\n+\n+\n+def test_maxent_and_ne_sinks_route_through_pathsec():\n+    \"\"\"Grep-style guard: the patched sinks must reference the pathsec sentinels,\n+    so a future refactor that reverts to a bare open()/``/tmp`` is caught here.\"\"\"\n+    ne = pytest.importorskip(\"nltk.chunk.named_entity\")\n+    from nltk.classify import maxent\n+\n+    ne_src = inspect.getsource(ne.Maxent_NE_Chunker.save_params)\n+    assert \"validate_path(\" in ne_src\n+\n+    mx_src = inspect.getsource(maxent.save_maxent_params)\n+    assert \"pathsec_open(\" in mx_src\n+    assert \"validate_path(\" in mx_src\n+    assert '\"/tmp' not in mx_src and \"'/tmp\" not in mx_src\n",
+  "summary": "NLTK: Model-artifact APIs bypass pathsec and touch files outside allowed roots",
+  "era": "post_cutoff",
+  "verified": true,
+  "instruction": "The package `nltk` has a security vulnerability (CWE-22, CWE-59, CWE-73). A regression test describing the required secure behaviour has been added to the repository. Modify the package source so the test passes while keeping existing behaviour intact. Do not edit tests.",
+  "f2p_tests": [
+    "unit.test_maxent_ne_save_security::test_maxent_and_ne_sinks_route_through_pathsec",
+    "unit.test_maxent_ne_save_security::test_ne_chunker_save_params_default_is_private_dir",
+    "unit.test_maxent_ne_save_security::test_ne_chunker_save_params_refuses_outside_path"
+  ],
+  "p2p_tests": [],
+  "test_files": [
+    "nltk/test/unit/test_maxent_ne_save_security.py"
+  ],
+  "python": "3.10",
+  "n_before_pass": 0,
+  "n_after_pass": 3,
+  "stability": {
+    "runs": 3,
+    "f2p_dropped": 0,
+    "p2p_dropped": 0
+  },
+  "pip_freeze": [
+    "astroid==4.3.4",
+    "backports.asyncio.runner==1.2.0",
+    "cachetools==7.3.1",
+    "certifi==2026.10.23",
+    "charset-normalizer==3.5.2",
+    "click==8.5.1",
+    "cloudpickle==3.1.2",
+    "colorama==0.4.6",
+    "coverage==7.16.2",
+    "defusedxml==0.7.1",
+    "dill==0.4.1",
+    "distlib==0.4.4",
+    "exceptiongroup==1.3.1",
+    "filelock==4.1.0",
+    "freezegun==1.5.5",
+    "idna==3.20",
+    "iniconfig==2.3.1",
+    "isort==9.0.2",
+    "joblib==1.6.0",
+    "mccabe==0.7.0",
+    "mock==5.2.0",
+    "mypy_extensions==1.2.0",
+    "nose==1.3.7",
+    "packaging==26.3",
+    "pip==23.0.1",
+    "platformdirs==4.12.4",
+    "pluggy==1.7.0",
+    "Pygments==2.21.0",
+    "pylint==4.1.3",
+    "pyproject-api==1.11.4",
+    "pytest==9.2.0",
+    "pytest-asyncio==1.5.0",
+    "pytest-cov==7.1.0",
+    "pytest-mock==3.17.0",
+    "python-dateutil==3.0.0",
+    "python-discovery==1.9.5",
+    "PyYAML==6.0.3",
+    "regex==2026.9.29",
+    "requests==2.34.2",
+    "requests-mock==1.12.1",
+    "responses==0.26.3",
+    "setuptools==79.0.1",
+    "six==1.17.0",
+    "tomli==2.5.0",
+    "tomli_w==1.2.0",
+    "tomlkit==0.15.2",
+    "tox==4.65.0",
+    "tqdm==4.70.1",
+    "typing_extensions==4.16.0",
+    "tzdata==2026.6",
+    "urllib3==2.8.0",
+    "virtualenv==21.15.6",
+    "wheel==0.46.3"
+  ],
+  "reference": {
+    "schema": 1,
+    "advisory": {
+      "id": "GHSA-8mgp-746c-j5xp",
+      "summary": "NLTK: Model-artifact APIs bypass pathsec and touch files outside allowed roots",
+      "details": "### Summary\n\nSeveral model-artifact APIs still treat caller-controlled model paths as ordinary filenames even when NLTK path security is enforced. The same outside-root paths are rejected by guarded helpers, but these public read and write flows still use raw file APIs.\n\n### Details\n\n- **Vulnerability type:** File sandbox bypass\n- **Affected component:** `TransitionParser.train`, `TransitionParser.parse`, `AveragedPerceptron.save`, `AveragedPerceptron.load`, `PerceptronTagger.save_to_json`, `save_maxent_params`\n- **Affected versions:** Published `3.9.4` and current source `v3.10.0-rc2` both reproduced.\n- **Patched versions:** Not yet patched\n- **Root cause:** Model import and export helpers use built-in `open()` on caller-controlled paths instead of pathsec-aware helpers.\n\n`TransitionParser.train()` writes outside allowed roots, `TransitionParser.parse()` reads outside allowed roots, `AveragedPerceptron` bypasses the sandbox in both directions, and adjacent read-side helpers in the same family already show the intended guarded behavior. I confirmed outside-root reads and writes while `pathsec.open()` or the guarded sibling helpers rejected the same paths.\n\n### PoC\n\n**Preconditions**\n- The application enables `pathsec` enforcement and lets untrusted workflows choose model import or export paths.\n\n**Steps**\n1. Enable `pathsec.ENFORCE=True` and restrict allowed roots to a dedicated sandbox directory.\n2. Use public model import or export APIs with paths that point outside that root.\n3. Observe the same paths are rejected by negative-control guarded helpers such as `pathsec.open()`, `PerceptronTagger.load_from_json()`, or `load_maxent_params()`.\n4. Observe the vulnerable APIs still read or write outside-root files successfully.\n\n**Minimal reproducible excerpt**\n\n```text\ntransition_train_exists True\ntransition_parse_loader_read_bytes 13\naveraged_load_keys ['bias']\nmaxent_save wrote ['alwayson.tab', 'labels.txt']\n```\n\n### Impact\n\nConsumers that rely on `pathsec` for local containment can be tricked into reading or overwriting files outside approved roots through normal model persistence and loading APIs.\n\n### Remediation\n\nRoute all model-path file access through `nltk.pathsec.open()` or existing pathsec-aware helpers, and add regression tests that pair each vulnerable API with a negative control on the same path.\n\n### References\n\n- https://github.com/nltk/nltk/blob/v3.10.0-rc2/nltk/parse/transitionparser.py#L551-L571\n- https://github.com/nltk/nltk/blob/v3.10.0-rc2/nltk/tag/perceptron.py#L106-L113\n- https://github.com/nltk/nltk/blob/v3.10.0-rc2/nltk/tag/perceptron.py#L262-L273\n- https://github.com/nltk/nltk/blob/v3.10.0-rc2/nltk/classify/maxent.py#L1583-L1602",
+      "aliases": [
+        "CVE-2026-81726",
+        "PYSEC-2026-3740"
+      ],
+      "published": "2026-09-02T14:35:04Z",
+      "modified": "2026-11-02T22:15:04.414504485Z",
+      "severity": "HIGH",
+      "cwe_ids": [
+        "CWE-22",
+        "CWE-59",
+        "CWE-73"
+      ],
+      "affected": [
+        {
+          "package": "nltk",
+          "ranges": [
+            {
+              "type": "ECOSYSTEM",
+              "events": [
+                {
+                  "introduced": "0"
+                },
+                {
+                  "fixed": "3.10.4"
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "references": [
+        {
+          "type": "WEB",
+          "url": "https://github.com/nltk/nltk/security/advisories/GHSA-8mgp-746c-j5xp"
+        },
+        {
+          "type": "ADVISORY",
+          "url": "https://nvd.nist.gov/vuln/detail/CVE-2026-81726"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/nltk/nltk/pull/3757"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/nltk/nltk/pull/3759"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/nltk/nltk/pull/3813"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/nltk/nltk/commit/2a92b71827d754ae8920261e7ed0c4bb283ab2d7"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/nltk/nltk/commit/a44a7af69bca87e92d9c4a701fcbbe4512e8d450"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/nltk/nltk/commit/cbc98458b43de5f792f0382583c16df39e5c5117"
+        },
+        {
+          "type": "PACKAGE",
+          "url": "https://github.com/nltk/nltk"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/pypa/advisory-database/tree/main/vulns/nltk/PYSEC-2026-3740.yaml"
+        },
+        {
+          "type": "WEB",
+          "url": "https://www.vulncheck.com/advisories/nltk-through-3.10.3-path-traversal-via-model-artifact-apis"
+        }
+      ],
+      "source": "https://api.osv.dev/v1/vulns/GHSA-8mgp-746c-j5xp",
+      "related_advisories": [
+        {
+          "id": "PYSEC-2026-3740",
+          "summary": "",
+          "details": "NLTK through 3.10.3 contains a path traversal vulnerability in model-artifact APIs that bypass pathsec enforcement by using raw file operations on caller-controlled paths. Attackers can read or write files outside allowed sandbox roots through TransitionParser, AveragedPerceptron, PerceptronTagger, and maxent parameter APIs when pathsec is enabled.",
+          "source": "https://api.osv.dev/v1/vulns/PYSEC-2026-3740"
+        }
+      ],
+      "status": "ok"
+    },
+    "fix_commit": {
+      "status": "ok",
+      "sha": "2a92b71827d754ae8920261e7ed0c4bb283ab2d7",
+      "authored_at": "2026-08-17T06:17:42-04:00",
+      "committed_at": "2026-08-17T06:17:42-04:00",
+      "message": "Harden maxent / named-entity model-artifact saves against shared-tmp planting\n\nsave_maxent_params and Maxent_NE_Chunker.save_params wrote model parameter files\nto a guessable path in the shared, world-writable system temp\n(/tmp/english_ace_<fmt>/ and /tmp): on a multi-user host another local user can\npre-create or symlink that exact path to redirect or read the write\n(CWE-377/378), and pathsec refuses a shared-temp destination anyway.\n\nBoth now default to a fresh private (mode 0700), unpredictably-named staging\ndirectory created under an allowed data root, validate any caller-supplied\ndestination against the pathsec sandbox before creating the directory or writing,\nroute the writes through pathsec.open, and return the directory used. The tab\nfiles are written with LF line endings so they reload cleanly on Windows.\nMaxent_NE_Chunker gains a reusable, lazily-created save_dir, and build_model\nwrites its pickle through the sandbox too.\n\nAdds test_maxent_ne_save_security.py: outside-path refusal with no file left\nbehind, the private-default-dir guarantee, an LF round-trip, and a source guard\nthat fails if a sink reverts to a bare open()/tmp path.",
+      "url": "https://github.com/nltk/nltk/commit/2a92b71827d754ae8920261e7ed0c4bb283ab2d7"
+    },
+    "pull_requests": [
+      {
+        "status": "ok",
+        "number": 3757,
+        "url": "https://github.com/nltk/nltk/pull/3757",
+        "title": "Harden untrusted-model pickle allowlist (exact globals + numpy.lib denylist)",
+        "body": "`TransitionParser.parse(depgraphs, modelFile)` loads a caller-supplied `modelFile` through `allowlisted_pickle_load`. This tightens that path against pickle deserialization RCE / file-I/O sinks (CWE-502).\n\n### Changes\n- **`nltk/parse/transitionparser.py`** — replace the broad `allowed_modules=(\"numpy\",\"scipy\",\"sklearn\")` with `allowed_modules=()` plus an **exact** `_MODEL_ALLOWED_GLOBALS` list of the `(module, qualname)` pairs a genuine fitted scikit-learn `SVC` pickle actually references (SVC; numpy `ndarray`/`dtype`/`_reconstruct`/`scalar` for numpy 1.x **and** 2.x; scipy sparse `csr`/`csc`; a few container primitives). A broad namespace allow lets in-namespace gadgets ride the allow; an exact allowlist does not. The model read is also routed through `pathsec.open` so an out-of-sandbox `modelFile` path is refused before it is opened.\n- **`nltk/picklesec.py`** — add `numpy.lib` to `_DENIED_MODULE_PREFIXES`. numpy's submodule-local file-I/O callables (`numpy.lib.npyio`/`_npyio_impl` `recfromtxt`/`recfromcsv`/`NpzFile` and `numpy.lib.format` `open_memmap`/`read_array`/`write_array`) are **not** rewritten to `__module__ == \"numpy\"`, so the export-name denylist never matched them and a broad `numpy` allow could reconstruct them for arbitrary file **read** and file **create/write**. Denying the whole `numpy.lib` subtree closes both request forms on numpy 1.x and 2.x; no array/model reconstruct global lives there, so legitimate loads are unaffected.\n\n### Tests (`nltk/test/unit/test_pickle_allowlist_security.py`)\n- the exact-globals model allowlist: no broad namespace, io/network/call gadgets refused, and a real `SVC` model still loads;\n- the shared denylist under a broad allow;\n- `TestNumpySubmoduleFileIOSinks`: every `numpy.lib` sink refused by both request forms (submodule module string and any top-level re-export), an `open_memmap` write payload creates no file, a `recfromtxt` read payload is refused, and a genuine numpy array still round-trips.\n\n42 tests pass on macOS and Linux.",
+        "merged_at": "2026-08-20T03:10:12Z",
+        "merge_commit_sha": "628ebd2fa1b81d961edb6eff6b2eddd9d64588ba"
+      },
+      {
+        "status": "ok",
+        "number": 3759,
+        "url": "https://github.com/nltk/nltk/pull/3759",
+        "title": "Harden maxent / named-entity model-artifact saves against shared-tmp planting",
+        "body": "Split out of #3753 so the classify/chunk/sentiment model- and data-save hardening\ncan be reviewed and merged on its own. Depends only on `nltk.pathsec` and\n`nltk.data.make_staging_dir`, which are already on `develop`.\n\n### Problem\nSeveral sinks wrote or read a **caller-controlled / guessable path** with a bare\n`open()` / `codecs.open()`, with no containment:\n- `nltk.classify.maxent.save_maxent_params` and\n  `nltk.chunk.named_entity.Maxent_NE_Chunker.save_params` wrote the trained model\n  parameter files to the shared, world-writable system temp\n  (`/tmp/english_ace_<fmt>/` and `/tmp`) — a path another local user can\n  pre-create or symlink to redirect or read the write (CWE-377/378).\n- `nltk.sentiment.sentiment_analyzer.SentimentAnalyzer.save_file` pickled a\n  classifier to a caller-supplied path.\n- `nltk.sentiment.util.output_markdown` / `json2csv_preprocess` /\n  `parse_tweets_set` opened a caller-supplied markdown / JSON / CSV path.\n\n### Fix\n- The maxent / NE parameter saves default to a fresh **private (mode 0700),\n  unpredictably-named** staging directory under an allowed data root\n  (`make_staging_dir`), **validate** any caller-supplied destination against the\n  pathsec sandbox before writing, route the writes through `pathsec.open`, return\n  the directory used, and write **LF** line endings (clean reload on Windows).\n  `Maxent_NE_Chunker` gains a reusable `save_dir`; `build_model` writes its pickle\n  through the sandbox too.\n- `SentimentAnalyzer.save_file` and the three `nltk.sentiment.util` sinks route\n  their reads/writes through `pathsec.open`, refusing an out-of-sandbox path\n  before any bytes move.\n\n### Tests\n- `test_pathsec_sweep_chunk.py` — `Maxent_NE_Chunker.save_params` /\n  `SentimentAnalyzer.save_file` refuse an outside path (nothing written), the\n  chunker default is a private 0700 dir, plus a source guard.\n- `test_pathsec_sweep_sentiment_util.py` — `output_markdown` / `parse_tweets_set`\n  refuse an outside path, with a negative control.\n- `test_maxent_save_security.py` — `save_maxent_params`: outside-`tab_dir`\n  refusal, private-default-dir guarantee, an LF-only round-trip, and a source\n  guard.\n",
+        "merged_at": "2026-08-18T14:12:44Z",
+        "merge_commit_sha": "a167e94bca8075198a3af176bfd6f6a997886f8f"
+      },
+      {
+        "status": "ok",
+        "number": 3813,
+        "url": "https://github.com/nltk/nltk/pull/3813",
+        "title": "Harden tagger model loads and tool paths (perceptron/crf/hunpos/stanford)",
+        "body": "## What\n\nHardens the caller-controlled model/param paths and scratch-file staging in the\ntagger family under GHSA-8mgp-746c-j5xp. Each of these taggers hands a\ncaller-supplied path to a native extension or an external process that\n`pathsec.open` cannot wrap, or stages a temporary file in the shared system temp\ndir, so a caller (or a poisoned `HUNPOS_TAGGER` / `STANFORD_MODELS` environment\nvariable) could turn a model path into an arbitrary-file read/write.\n\n## Files changed\n\n- `nltk/tag/perceptron.py` - `AveragedPerceptron.save`/`load` validate the path\n  and route through `pathsec.open` instead of builtin `open`; the trained-model\n  directory is now allocated lazily by `nltk.data.make_staging_dir` inside an\n  allowed data root (mode 0700, unpredictable name) instead of the guessable\n  `<tempdir>/averaged_perceptron_tagger_<lang>`; the sandbox-widening helper that\n  appended a caller directory to `nltk.data.path` is removed; `lang` and\n  `TAGGER_NAME` are validated as single filename components at the `param_files`\n  chokepoint; the pinned model-dir descriptor is re-validated against its real\n  landed path.\n- `nltk/tag/crf.py` - `CRFTagger.set_model_file` and `CRFTagger.train` validate\n  the caller path before the pycrfsuite C extension opens/writes it.\n- `nltk/tag/hunpos.py` - `HunposTagger` validates the resolved model path before\n  it becomes `hunpos-tag` subprocess argv; the token-newline check is a real\n  `ValueError` rather than a bare `assert` that `python -O` strips.\n- `nltk/tag/stanford.py` - `StanfordTagger` validates the resolved model path\n  (in `__init__` and again before the JVM hand-off) and stages its temporary\n  input file under `nltk.data.staging_tempdir` rather than the shared temp dir.\n\n## Vulnerability classes closed\n\n- Native/JSON model-load into an arbitrary path (arbitrary-file read/write).\n- Model/param path traversal, including filename-component traversal via\n  `lang` / `TAGGER_NAME`.\n- CWD-relative and out-of-sandbox tool paths (also reachable via env vars).\n- Scratch-file placement in a shared, world-writable temp dir.\n\nSSRF is not applicable: these taggers load local model files and spawn local\nbinaries; there is no URL fetching in the changed code paths.\n\n## Tests\n\n`nltk/test/unit/test_pathsec_sweep_tag.py` drives every guarded sink with a full\nescape matrix (traversal, symlink/hardlink/FIFO/socket, URL-shaped,\nunicode-confusable, seeded fuzz) plus benign over-block controls that assert\nordinary language codes and odd-but-contained filenames still round-trip. It\nalso includes load-bearing negative controls that neuter each guard and prove\nthe escape becomes reachable again, so a future refactor that drops a check is\ncaught.\n\nCross-platform: POSIX-only filesystem shapes (symlinks, FIFO/socket, `/dev`,\n`/proc`, the pinned directory descriptor) are `skipif`/`skip`ped off POSIX, and\nWindows device-name and trailing-space cases are asserted where they apply. No\nreal Stanford jar, senna binary or pycrfsuite model is required: JVM/binary\nsinks are driven with `object.__new__` stubs and `importorskip`, and outside-root\nfixtures stage under `$HOME`, never `/tmp`.\n\n## Self-contained split\n\nThis is one slice of a larger hardening effort, split so it reviews on its own.\nIt depends only on primitives already on `develop` (`nltk.pathsec`\nvalidate/open, `nltk.data` staging, `nltk.internals` find_binary CWD refusal);\nthe maxent chunker and punkt are referenced only as shared-primitive\ncross-checks that already exist on `develop`. The maxent model-artifact cases\nare deliberately left to their own split and are not duplicated here. All 751\ntests pass on `origin/develop` plus these four tagger files alone.\n",
+        "merged_at": "2026-08-28T12:52:32Z",
+        "merge_commit_sha": "574270e2ad368c8816976e584da56ddfb3fefbad"
+      }
+    ],
+    "pull_requests_status": "ok",
+    "enriched_at": "2026-11-13T23:38:44+00:00",
+    "note": "Human-written context from OSV and the project's git history. Answer-bearing: never include in model prompts."
+  }
+}

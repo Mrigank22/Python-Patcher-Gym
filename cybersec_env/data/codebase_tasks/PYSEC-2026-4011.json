@@ -1,0 +1,220 @@
+{
+  "id": "PYSEC-2026-4011",
+  "aliases": [
+    "BIT-virtualenv-2026-102930",
+    "CVE-2026-102930",
+    "GHSA-94p9-xgh2-xp45"
+  ],
+  "cwes": [
+    "unknown"
+  ],
+  "severity": "",
+  "package": "virtualenv",
+  "repo": {
+    "owner": "pypa",
+    "name": "virtualenv",
+    "url": "https://github.com/pypa/virtualenv"
+  },
+  "base_commit": "d721ff140ce4afdc2a9b76751e4584e25d9fbea6",
+  "fix_commit": "a01ed3e2f239d6ab1fce62c5c7664ccf268fff6d",
+  "python_requires": ">=3.9",
+  "changed_source_files": [
+    "src/virtualenv/seed/wheels/acquire.py",
+    "src/virtualenv/seed/wheels/periodic_update.py"
+  ],
+  "changed_test_files": [
+    "tests/unit/seed/wheels/test_acquire.py",
+    "tests/unit/seed/wheels/test_periodic_update.py"
+  ],
+  "source_patch": "diff --git a/src/virtualenv/seed/wheels/acquire.py b/src/virtualenv/seed/wheels/acquire.py\nindex 9659b57..a4fc7a3 100644\n--- a/src/virtualenv/seed/wheels/acquire.py\n+++ b/src/virtualenv/seed/wheels/acquire.py\n@@ -8,10 +8,10 @@ import sys\n from operator import eq, lt\n from pathlib import Path\n from subprocess import PIPE, CalledProcessError, Popen\n-from typing import TYPE_CHECKING\n+from typing import TYPE_CHECKING, Final\n \n from .bundle import from_bundle\n-from .periodic_update import add_wheel_to_update_log\n+from .periodic_update import add_wheel_to_update_log, verify_wheel_digest\n from .util import Version, Wheel, discover_wheels\n \n if TYPE_CHECKING:\n@@ -19,6 +19,20 @@ if TYPE_CHECKING:\n \n LOGGER = logging.getLogger(__name__)\n \n+# A private index can legitimately serve a rebuilt wheel under the same distribution, version, and\n+# filename PyPI also uses - an internal mirror re-signing or re-packaging a release for policy reasons,\n+# for example. Verifying that file against PyPI's own digest would then reject a wheel that came from\n+# exactly the source it was configured to come from, not a compromised one. This does not attempt to\n+# find every way pip can be pointed elsewhere (a pip.conf file has the same effect and is invisible\n+# here), only the common, explicit one, so treat this as a conservative signal rather than proof either\n+# way: it exists to avoid false rejections, not to guarantee verification runs whenever it safely could.\n+_CUSTOM_INDEX_ENV_VARS: Final[tuple[str, ...]] = (\"PIP_INDEX_URL\", \"PIP_EXTRA_INDEX_URL\", \"PIP_INDEX\")\n+\n+\n+def _uses_default_index(env: dict[str, str]) -> bool:\n+    return not any(env.get(var) for var in _CUSTOM_INDEX_ENV_VARS)\n+\n+\n # PEP 503 normalized distribution name. Anything outside this character set on the way to ``pip download`` means\n # somebody is smuggling pip options or extras, so reject it before we build the command line.\n _DISTRIBUTION_RE = re.compile(\n@@ -108,6 +122,9 @@ def download_wheel(  # ruff:ignore[too-many-arguments]\n \n     :raises ValueError: if ``distribution`` or ``version_spec`` fail the strict allow-list check.\n     :raises CalledProcessError: if ``pip download`` exits with a non-zero status.\n+    :raises RuntimeError: if no downloaded wheel can be identified from ``pip``'s output or the search directory, or if\n+        the caller has not configured a custom index and PyPI has a published digest for the downloaded filename that\n+        does not match, see :func:`virtualenv.seed.wheels.periodic_update.verify_wheel_digest`.\n \n     \"\"\"\n     _check_distribution(distribution)\n@@ -130,6 +147,7 @@ def download_wheel(  # ruff:ignore[too-many-arguments]\n         str(to_folder),\n         to_download,\n     ]\n+    verify_against_pypi = _uses_default_index(env)\n     # pip has no interface in python - must be a new sub-process\n     env = pip_wheel_env_run(search_dirs, app_data, env)\n     process = Popen(cmd, env=env, stdout=PIPE, stderr=PIPE, universal_newlines=True, encoding=\"utf-8\")\n@@ -138,8 +156,13 @@ def download_wheel(  # ruff:ignore[too-many-arguments]\n         kwargs = {\"output\": out, \"stderr\": err}\n         raise CalledProcessError(process.returncode, cmd, **kwargs)\n     result = _find_downloaded_wheel(distribution, version_spec, for_py_version, to_folder, out)\n-    LOGGER.debug(\"downloaded wheel %s\", result.name)  # ty: ignore[unresolved-attribute]\n-    return result  # ty: ignore[invalid-return-type]\n+    if result is None:\n+        msg = f\"could not find downloaded wheel for {to_download}\"\n+        raise RuntimeError(msg)\n+    LOGGER.debug(\"downloaded wheel %s\", result.name)\n+    if verify_against_pypi:\n+        verify_wheel_digest(result)\n+    return result\n \n \n def _find_downloaded_wheel(\ndiff --git a/src/virtualenv/seed/wheels/periodic_update.py b/src/virtualenv/seed/wheels/periodic_update.py\nindex 5294c54..2c4f567 100644\n--- a/src/virtualenv/seed/wheels/periodic_update.py\n+++ b/src/virtualenv/seed/wheels/periodic_update.py\n@@ -2,6 +2,7 @@\n \n from __future__ import annotations\n \n+import hashlib\n import json\n import logging\n import os\n@@ -360,6 +361,42 @@ def release_date_for_wheel_path(dest: Path) -> datetime | None:\n     return None\n \n \n+def verify_wheel_digest(wheel: Wheel) -> None:\n+    \"\"\"Verify a downloaded wheel's sha256 against the digest PyPI's JSON API reports for that release.\n+\n+    ``pip download`` trusts whatever index it is configured to use, and nothing else in this module checks the bytes it\n+    hands back. A missing PyPI record only means this check cannot run - the wheel may come from a private index PyPI\n+    has never heard of - so that case is logged and let through. An actual mismatch means the file on disk is not the\n+    release PyPI published under that filename, which is what a compromised index, a stale mirror, or a MITM'd download\n+    would produce, so that case is fatal: the wheel must never be cached or seeded into a venv.\n+\n+    :raises RuntimeError: if PyPI's record for this exact filename exists and the digest does not match.\n+\n+    \"\"\"\n+    entry = _pypi_release_entry_for_wheel(wheel)\n+    if entry is None:\n+        LOGGER.debug(\"could not verify %s against PyPI: no matching release record\", wheel.name)\n+        return\n+    digests = entry.get(\"digests\")\n+    expected = digests.get(\"sha256\") if isinstance(digests, dict) else None\n+    if not isinstance(expected, str):\n+        LOGGER.debug(\"could not verify %s against PyPI: no sha256 digest published\", wheel.name)\n+        return\n+    actual = hashlib.sha256(wheel.path.read_bytes()).hexdigest()\n+    if actual != expected:\n+        msg = f\"downloaded wheel {wheel.name} has sha256 {actual}, but PyPI reports {expected} for this release\"\n+        raise RuntimeError(msg)\n+\n+\n+def _pypi_release_entry_for_wheel(wheel: Wheel) -> dict[str, object] | None:\n+    content = _pypi_get_distribution_info_cached(wheel.distribution)\n+    releases = content.get(\"releases\") if isinstance(content, dict) else None\n+    entries = releases.get(wheel.version) if isinstance(releases, dict) else None\n+    if not isinstance(entries, list):\n+        return None\n+    return next((entry for entry in entries if isinstance(entry, dict) and entry.get(\"filename\") == wheel.name), None)\n+\n+\n #: Opt-in escape hatch to restore the pre-2026 behavior of falling back to an unverified HTTPS context when the\n #: verified request fails. Off by default: a failed TLS handshake on the PyPI metadata lookup now aborts the update\n #: instead of silently downgrading, because the response drives which wheel version virtualenv thinks is up to date.\n@@ -470,4 +507,5 @@ __all__ = [\n     \"periodic_update\",\n     \"release_date_for_wheel_path\",\n     \"trigger_update\",\n+    \"verify_wheel_digest\",\n ]\n",
+  "test_patch": "diff --git a/tests/unit/seed/wheels/test_acquire.py b/tests/unit/seed/wheels/test_acquire.py\nindex a3b7756..aae6650 100644\n--- a/tests/unit/seed/wheels/test_acquire.py\n+++ b/tests/unit/seed/wheels/test_acquire.py\n@@ -38,6 +38,7 @@ def test_download_wheel_bad_output(mocker, for_py_version, session_app_data) ->\n     distribution = \"setuptools\"\n     p_open = mocker.MagicMock()\n     mocker.patch(\"virtualenv.seed.wheels.acquire.Popen\", return_value=p_open)\n+    mocker.patch(\"virtualenv.seed.wheels.acquire.verify_wheel_digest\")\n     p_open.communicate.return_value = \"\", \"\"\n     p_open.returncode = 0\n \n@@ -58,6 +59,19 @@ def test_download_wheel_bad_output(mocker, for_py_version, session_app_data) ->\n     assert result.path == embed.path\n \n \n+def test_download_wheel_not_found_raises(mocker, for_py_version, session_app_data) -> None:\n+    \"\"\"download_wheel must raise a clear error rather than crash when no wheel can be identified at all.\"\"\"\n+    p_open = mocker.MagicMock()\n+    mocker.patch(\"virtualenv.seed.wheels.acquire.Popen\", return_value=p_open)\n+    p_open.communicate.return_value = \"\", \"\"\n+    p_open.returncode = 0\n+    as_path = mocker.MagicMock()\n+    as_path.iterdir.return_value = []\n+\n+    with pytest.raises(RuntimeError, match=\"could not find downloaded wheel\"):\n+        download_wheel(\"setuptools\", None, for_py_version, [], session_app_data, as_path, os.environ)\n+\n+\n def test_download_fails(mocker, for_py_version, session_app_data) -> None:\n     p_open = mocker.MagicMock()\n     mocker.patch(\"virtualenv.seed.wheels.acquire.Popen\", return_value=p_open)\n@@ -94,6 +108,7 @@ def test_download_wheel_python_io_encoding(mocker, for_py_version, session_app_d\n     mock_popen.return_value.communicate.return_value = \"Saved a-b-c.whl\", \"\"\n     mock_popen.return_value.returncode = 0\n     mocker.patch(\"pathlib.Path.absolute\", return_value=Path(\"a-b-c.whl\"))\n+    mocker.patch(\"virtualenv.seed.wheels.acquire.verify_wheel_digest\")\n \n     download_wheel(\"pip\", \"==1\", for_py_version, [], session_app_data, \"folder\", os.environ.copy())\n \n@@ -101,6 +116,43 @@ def test_download_wheel_python_io_encoding(mocker, for_py_version, session_app_d\n     assert env[\"PYTHONIOENCODING\"] == \"utf-8\"\n \n \n+def test_download_wheel_verifies_digest(mocker, for_py_version, session_app_data) -> None:\n+    \"\"\"download_wheel must reject a wheel whose bytes do not match PyPI's published digest.\"\"\"\n+    mock_popen = mocker.patch(\"virtualenv.seed.wheels.acquire.Popen\")\n+    mock_popen.return_value.communicate.return_value = \"Saved a-b-c.whl\", \"\"\n+    mock_popen.return_value.returncode = 0\n+    mocker.patch(\"pathlib.Path.absolute\", return_value=Path(\"a-b-c.whl\"))\n+    verify = mocker.patch(\n+        \"virtualenv.seed.wheels.acquire.verify_wheel_digest\",\n+        side_effect=RuntimeError(\"digest mismatch\"),\n+    )\n+\n+    with pytest.raises(RuntimeError, match=\"digest mismatch\"):\n+        download_wheel(\"pip\", \"==1\", for_py_version, [], session_app_data, \"folder\", os.environ.copy())\n+\n+    assert verify.call_count == 1\n+\n+\n+@pytest.mark.parametrize(\"env_var\", [\"PIP_INDEX_URL\", \"PIP_EXTRA_INDEX_URL\", \"PIP_INDEX\"])\n+def test_download_wheel_skips_digest_check_for_custom_index(mocker, for_py_version, session_app_data, env_var) -> None:\n+    \"\"\"A configured custom index may legitimately serve a same-named wheel PyPI never built.\"\"\"\n+    mock_popen = mocker.patch(\"virtualenv.seed.wheels.acquire.Popen\")\n+    mock_popen.return_value.communicate.return_value = \"Saved a-b-c.whl\", \"\"\n+    mock_popen.return_value.returncode = 0\n+    mocker.patch(\"pathlib.Path.absolute\", return_value=Path(\"a-b-c.whl\"))\n+    verify = mocker.patch(\n+        \"virtualenv.seed.wheels.acquire.verify_wheel_digest\",\n+        side_effect=RuntimeError(\"would have rejected a legitimate wheel\"),\n+    )\n+    env = os.environ.copy()\n+    env[env_var] = \"https://example.com/simple\"\n+\n+    result = download_wheel(\"pip\", \"==1\", for_py_version, [], session_app_data, \"folder\", env)\n+\n+    assert result.name == \"a-b-c.whl\"\n+    assert verify.call_count == 0\n+\n+\n @pytest.fixture\n def downloaded_wheel(mocker):\n     wheel = Wheel.from_path(Path(\"setuptools-0.0.0-py2.py3-none-any.whl\"))\ndiff --git a/tests/unit/seed/wheels/test_periodic_update.py b/tests/unit/seed/wheels/test_periodic_update.py\nindex 448fe97..e470203 100644\n--- a/tests/unit/seed/wheels/test_periodic_update.py\n+++ b/tests/unit/seed/wheels/test_periodic_update.py\n@@ -1,5 +1,6 @@\n from __future__ import annotations\n \n+import hashlib\n import json\n import os\n import subprocess\n@@ -29,6 +30,7 @@ from virtualenv.seed.wheels.periodic_update import (\n     periodic_update,\n     release_date_for_wheel_path,\n     trigger_update,\n+    verify_wheel_digest,\n )\n from virtualenv.util.subprocess import CREATE_NO_WINDOW\n \n@@ -545,6 +547,56 @@ def test_get_release_fails(mocker, caplog) -> None:\n     assert repr(exc) in caplog.text\n \n \n+def _pypi_release_response(mocker, filename, digests, version=\"20.1\"):\n+    entry = {\"filename\": filename, \"digests\": digests}\n+    body = json.dumps({\"releases\": {version: [entry]}})\n+    return mocker.patch(\"virtualenv.seed.wheels.periodic_update.urlopen\", return_value=StringIO(body))\n+\n+\n+def test_verify_wheel_digest_matches(tmp_path, mocker) -> None:\n+    wheel = Wheel(tmp_path / \"pip-20.1-py3-none-any.whl\")\n+    wheel.path.write_bytes(b\"content\")\n+    sha256 = hashlib.sha256(b\"content\").hexdigest()\n+    _pypi_release_response(mocker, wheel.name, {\"sha256\": sha256})\n+\n+    verify_wheel_digest(wheel)  # must not raise\n+\n+\n+def test_verify_wheel_digest_mismatch(tmp_path, mocker) -> None:\n+    wheel = Wheel(tmp_path / \"pip-20.1-py3-none-any.whl\")\n+    wheel.path.write_bytes(b\"content\")\n+    _pypi_release_response(mocker, wheel.name, {\"sha256\": \"0\" * 64})\n+\n+    with pytest.raises(RuntimeError, match=r\"has sha256 .* but PyPI reports\"):\n+        verify_wheel_digest(wheel)\n+\n+\n+@pytest.mark.parametrize(\n+    (\"filename\", \"digests\", \"version\"),\n+    [\n+        pytest.param(\"setuptools-99.0-py3-none-any.whl\", {\"sha256\": \"0\" * 64}, \"20.1\", id=\"filename_not_in_release\"),\n+        pytest.param(\n+            \"pip-20.1-py3-none-any.whl\", {\"md5\": \"d41d8cd98f00b204e9800998ecf8427e\"}, \"20.1\", id=\"no_sha256_digest\"\n+        ),\n+        pytest.param(\"pip-20.1-py3-none-any.whl\", {\"sha256\": \"0\" * 64}, \"19.0\", id=\"version_not_in_releases\"),\n+    ],\n+)\n+def test_verify_wheel_digest_skips_when_unverifiable(tmp_path, mocker, filename, digests, version) -> None:\n+    wheel = Wheel(tmp_path / \"pip-20.1-py3-none-any.whl\")\n+    wheel.path.write_bytes(b\"content\")\n+    _pypi_release_response(mocker, filename, digests, version)\n+\n+    verify_wheel_digest(wheel)  # must not raise: nothing to compare against\n+\n+\n+def test_verify_wheel_digest_skips_on_pypi_lookup_failure(tmp_path, mocker) -> None:\n+    wheel = Wheel(tmp_path / \"pip-20.1-py3-none-any.whl\")\n+    wheel.path.write_bytes(b\"content\")\n+    mocker.patch(\"virtualenv.seed.wheels.periodic_update.urlopen\", side_effect=URLError(\"offline\"))\n+\n+    verify_wheel_digest(wheel)  # must not raise: a private mirror PyPI never heard of is legitimate\n+\n+\n def mock_download(mocker, pip_version_remote):\n     def download():\n         index = 0\n",
+  "summary": "Downloaded seed wheels (pip/setuptools) are not integrity-checked before use",
+  "era": "post_cutoff",
+  "verified": true,
+  "instruction": "The package `virtualenv` has a security vulnerability (unknown). A regression test describing the required secure behaviour has been added to the repository. Modify the package source so the test passes while keeping existing behaviour intact. Do not edit tests.",
+  "f2p_tests": [
+    "tests.unit.seed.wheels.test_acquire::test_download_fails",
+    "tests.unit.seed.wheels.test_acquire::test_download_wheel_bad_output",
+    "tests.unit.seed.wheels.test_acquire::test_download_wheel_not_found_raises",
+    "tests.unit.seed.wheels.test_acquire::test_download_wheel_python_io_encoding",
+    "tests.unit.seed.wheels.test_acquire::test_download_wheel_rejects_bad_distribution[--index-url=http://evil]",
+    "tests.unit.seed.wheels.test_acquire::test_download_wheel_rejects_bad_distribution[-r requirements.txt]",
+    "tests.unit.seed.wheels.test_acquire::test_download_wheel_rejects_bad_distribution[.pip]",
+    "tests.unit.seed.wheels.test_acquire::test_download_wheel_rejects_bad_distribution[]",
+    "tests.unit.seed.wheels.test_acquire::test_download_wheel_rejects_bad_distribution[pip space]",
+    "tests.unit.seed.wheels.test_acquire::test_download_wheel_rejects_bad_distribution[pip-]",
+    "tests.unit.seed.wheels.test_acquire::test_download_wheel_rejects_bad_distribution[pip;os.system('x')]",
+    "tests.unit.seed.wheels.test_acquire::test_download_wheel_rejects_bad_distribution[pip[extra]]",
+    "tests.unit.seed.wheels.test_acquire::test_download_wheel_rejects_bad_version_spec[== 1.0]",
+    "tests.unit.seed.wheels.test_acquire::test_download_wheel_rejects_bad_version_spec[==1.0 --index-url=http://evil]",
+    "tests.unit.seed.wheels.test_acquire::test_download_wheel_rejects_bad_version_spec[==1.0;echo]",
+    "tests.unit.seed.wheels.test_acquire::test_download_wheel_rejects_bad_version_spec[>=1.0]",
+    "tests.unit.seed.wheels.test_acquire::test_download_wheel_skips_digest_check_for_custom_index[PIP_EXTRA_INDEX_URL]",
+    "tests.unit.seed.wheels.test_acquire::test_download_wheel_skips_digest_check_for_custom_index[PIP_INDEX]",
+    "tests.unit.seed.wheels.test_acquire::test_download_wheel_skips_digest_check_for_custom_index[PIP_INDEX_URL]",
+    "tests.unit.seed.wheels.test_acquire::test_download_wheel_verifies_digest",
+    "tests.unit.seed.wheels.test_acquire::test_get_wheel_download_called[0.0.0]",
+    "tests.unit.seed.wheels.test_acquire::test_get_wheel_download_called[bundle]",
+    "tests.unit.seed.wheels.test_acquire::test_get_wheel_download_not_called[embed]",
+    "tests.unit.seed.wheels.test_acquire::test_get_wheel_download_not_called[pinned]",
+    "tests.unit.seed.wheels.test_periodic_update::test_get_release_fails",
+    "tests.unit.seed.wheels.test_periodic_update::test_get_release_unsecure",
+    "tests.unit.seed.wheels.test_periodic_update::test_get_release_verified_failure_does_not_fallback",
+    "tests.unit.seed.wheels.test_periodic_update::test_manual_update_honored",
+    "tests.unit.seed.wheels.test_periodic_update::test_manual_upgrade",
+    "tests.unit.seed.wheels.test_periodic_update::test_new_version_eq",
+    "tests.unit.seed.wheels.test_periodic_update::test_new_version_ne",
+    "tests.unit.seed.wheels.test_periodic_update::test_periodic_update_latest_per_patch",
+    "tests.unit.seed.wheels.test_periodic_update::test_periodic_update_latest_per_patch_prev_is_manual",
+    "tests.unit.seed.wheels.test_periodic_update::test_periodic_update_stops_at_current",
+    "tests.unit.seed.wheels.test_periodic_update::test_pick_periodic_update",
+    "tests.unit.seed.wheels.test_periodic_update::test_trigger_update_debug",
+    "tests.unit.seed.wheels.test_periodic_update::test_trigger_update_no_debug",
+    "tests.unit.seed.wheels.test_periodic_update::test_verify_wheel_digest_matches",
+    "tests.unit.seed.wheels.test_periodic_update::test_verify_wheel_digest_mismatch",
+    "tests.unit.seed.wheels.test_periodic_update::test_verify_wheel_digest_skips_on_pypi_lookup_failure",
+    "tests.unit.seed.wheels.test_periodic_update::test_verify_wheel_digest_skips_when_unverifiable[filename_not_in_release]",
+    "tests.unit.seed.wheels.test_periodic_update::test_verify_wheel_digest_skips_when_unverifiable[no_sha256_digest]",
+    "tests.unit.seed.wheels.test_periodic_update::test_verify_wheel_digest_skips_when_unverifiable[version_not_in_releases]"
+  ],
+  "p2p_tests": [],
+  "test_files": [
+    "tests/unit/seed/wheels/test_acquire.py",
+    "tests/unit/seed/wheels/test_periodic_update.py"
+  ],
+  "python": "3.9",
+  "n_before_pass": 0,
+  "n_after_pass": 43,
+  "stability": {
+    "runs": 3,
+    "f2p_dropped": 0,
+    "p2p_dropped": 0
+  },
+  "pip_freeze": [
+    "backports.asyncio.runner==1.2.0",
+    "certifi==2026.10.23",
+    "charset-normalizer==3.5.2",
+    "distlib==0.4.4",
+    "exceptiongroup==1.3.1",
+    "filelock==3.19.1",
+    "freezegun==1.5.5",
+    "idna==3.20",
+    "iniconfig==2.1.0",
+    "mock==5.2.0",
+    "nose==1.3.7",
+    "packaging==26.3",
+    "pip==23.0.1",
+    "platformdirs==4.4.0",
+    "pluggy==1.6.0",
+    "Pygments==2.21.0",
+    "pytest==8.4.2",
+    "pytest-asyncio==1.2.0",
+    "pytest-mock==3.15.1",
+    "python-dateutil==3.0.0",
+    "python-discovery==1.9.5",
+    "PyYAML==6.0.3",
+    "requests==2.32.5",
+    "requests-mock==1.12.1",
+    "responses==0.26.3",
+    "setuptools==79.0.1",
+    "six==1.17.0",
+    "tomli==2.5.0",
+    "typing_extensions==4.16.0",
+    "tzdata==2026.6",
+    "urllib3==2.6.3",
+    "wheel==0.45.1"
+  ],
+  "reference": {
+    "schema": 1,
+    "advisory": {
+      "id": "PYSEC-2026-4011",
+      "summary": "Downloaded seed wheels (pip/setuptools) are not integrity-checked before use",
+      "details": "`download_wheel()` runs `pip download` and hands the result straight to the\nseeder, with nothing checking the bytes it gets back. The embedded pip and\nsetuptools wheels carry a `BUNDLE_SHA256` that virtualenv checks on every load,\nbut a wheel fetched over the network for the periodic-update feature or the\n`--download` flag had no equivalent verification.\n\nA compromised index, a stale mirror, or a MITM'd download (when TLS is\nintercepted, e.g. via a misconfigured or malicious CA) could substitute a\ndifferent wheel under the same distribution/version/filename, and virtualenv\nwould cache and seed it into every environment created afterward with no\nwarning.\n\nFixed in 21.7.12 by computing the downloaded wheel's sha256 and comparing it\nagainst the digest PyPI's public JSON API reports for that exact release,\nindependent of which index actually served the file. The check is skipped, not\ntreated as failure, when a custom index (`PIP_INDEX_URL`,\n`PIP_EXTRA_INDEX_URL`, `PIP_INDEX`) is configured, since a private index can\nlegitimately serve a different, intentionally rebuilt wheel.\n",
+      "aliases": [
+        "BIT-virtualenv-2026-102930",
+        "CVE-2026-102930",
+        "GHSA-94p9-xgh2-xp45"
+      ],
+      "published": "2026-09-18T01:41:45Z",
+      "modified": "2026-10-06T15:26:06.490658879Z",
+      "severity": null,
+      "cwe_ids": [],
+      "affected": [
+        {
+          "package": "virtualenv",
+          "ranges": [
+            {
+              "type": "ECOSYSTEM",
+              "events": [
+                {
+                  "introduced": "0"
+                },
+                {
+                  "fixed": "21.7.12"
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "references": [
+        {
+          "type": "WEB",
+          "url": "https://github.com/pypa/virtualenv/security/advisories/GHSA-94p9-xgh2-xp45"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/pypa/virtualenv/pull/3251"
+        },
+        {
+          "type": "FIX",
+          "url": "https://github.com/pypa/virtualenv/commit/a01ed3e2f239d6ab1fce62c5c7664ccf268fff6d"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/pypa/virtualenv/releases/tag/21.7.12"
+        },
+        {
+          "type": "PACKAGE",
+          "url": "https://github.com/pypa/virtualenv"
+        },
+        {
+          "type": "PACKAGE",
+          "url": "https://pypi.org/project/virtualenv"
+        }
+      ],
+      "source": "https://api.osv.dev/v1/vulns/PYSEC-2026-4011",
+      "related_advisories": [
+        {
+          "id": "GHSA-94p9-xgh2-xp45",
+          "summary": "virtualenv: Downloaded seed wheels (pip/setuptools) are not integrity-checked before use",
+          "details": "`download_wheel()` runs `pip download` and hands the result straight to the seeder, with nothing checking the bytes it gets back. The embedded pip and setuptools wheels carry a `BUNDLE_SHA256` that virtualenv checks on every load, but a wheel fetched over the network for the periodic-update feature or the `--download` flag had no equivalent verification.\n\nA compromised index, a stale mirror, or a MITM'd download (when TLS is intercepted, e.g. via a misconfigured or malicious CA) could substitute a different wheel under the same distribution/version/filename, and virtualenv would cache and seed it into every environment created afterward with no warning.\n\nFixed by computing the downloaded wheel's sha256 and comparing it against the digest PyPI's public JSON API reports for that exact release, independent of which index actually served the file. The check is skipped, not treated as failure, when a custom index (`PIP_INDEX_URL`, `PIP_EXTRA_INDEX_URL`, `PIP_INDEX`) is configured, since a private index can legitimately serve a different, intentionally rebuilt wheel. Fix: https://github.com/pypa/virtualenv/pull/3251",
+          "source": "https://api.osv.dev/v1/vulns/GHSA-94p9-xgh2-xp45"
+        }
+      ],
+      "status": "ok"
+    },
+    "fix_commit": {
+      "status": "ok",
+      "sha": "a01ed3e2f239d6ab1fce62c5c7664ccf268fff6d",
+      "authored_at": "2026-09-18T03:37:42+02:00",
+      "committed_at": "2026-09-17T18:37:42-07:00",
+      "message": "🐛 fix(seed): verify downloaded wheel digests (#3251)\n\nCo-authored-by: pre-commit-ci[bot] <66853113+pre-commit-ci[bot]@users.noreply.github.com>",
+      "url": "https://github.com/pypa/virtualenv/commit/a01ed3e2f239d6ab1fce62c5c7664ccf268fff6d"
+    },
+    "pull_requests": [
+      {
+        "status": "ok",
+        "number": 3251,
+        "url": "https://github.com/pypa/virtualenv/pull/3251",
+        "title": "🐛 fix(seed): verify downloaded wheel digests",
+        "body": "`download_wheel()` handed pip's output straight to the seeder with no integrity check. A compromised index or MITM'd download could substitute a different wheel under the same name.\n\n`verify_wheel_digest()` checks the downloaded sha256 against PyPI's public JSON record for that filename. Missing record: logged, not fatal (private indexes are legitimate). Mismatch: fatal, wheel is never seeded.\n\nSkipped entirely when `PIP_INDEX_URL`, `PIP_EXTRA_INDEX_URL`, or `PIP_INDEX` is set - a private index can legitimately serve a different, intentionally rebuilt wheel under the same identity, and PyPI's digest isn't the right check for a wheel that never came from PyPI.\n\n\nTracked as [GHSA-94p9-xgh2-xp45](https://github.com/pypa/virtualenv/security/advisories/GHSA-94p9-xgh2-xp45).\n",
+        "merged_at": "2026-09-18T01:37:42Z",
+        "merge_commit_sha": "a01ed3e2f239d6ab1fce62c5c7664ccf268fff6d"
+      }
+    ],
+    "pull_requests_status": "ok",
+    "enriched_at": "2026-11-14T13:53:55+00:00",
+    "note": "Human-written context from OSV and the project's git history. Answer-bearing: never include in model prompts."
+  }
+}

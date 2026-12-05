@@ -1,0 +1,239 @@
+{
+  "id": "GHSA-cwvm-v4w8-q58c",
+  "aliases": [
+    "CVE-2023-41040",
+    "PYSEC-2023-165"
+  ],
+  "cwes": [
+    "CWE-22"
+  ],
+  "severity": "MODERATE",
+  "package": "gitpython",
+  "repo": {
+    "owner": "gitpython-developers",
+    "name": "GitPython",
+    "url": "https://github.com/gitpython-developers/GitPython"
+  },
+  "base_commit": "830025bbfabc079ff803491920c2453dee4ce24f",
+  "fix_commit": "74e55ee4544867e1bd976b7df5a45869ee397b0b",
+  "python_requires": ">=3.7",
+  "changed_source_files": [
+    "git/refs/symbolic.py"
+  ],
+  "changed_test_files": [
+    "test/test_refs.py"
+  ],
+  "source_patch": "diff --git a/git/refs/symbolic.py b/git/refs/symbolic.py\nindex 33c3bf1..5c293aa 100644\n--- a/git/refs/symbolic.py\n+++ b/git/refs/symbolic.py\n@@ -168,6 +168,8 @@ class SymbolicReference(object):\n         \"\"\"Return: (str(sha), str(target_ref_path)) if available, the sha the file at\n         rela_path points to, or None. target_ref_path is the reference we\n         point to, or None\"\"\"\n+        if \"..\" in str(ref_path):\n+            raise ValueError(f\"Invalid reference '{ref_path}'\")\n         tokens: Union[None, List[str], Tuple[str, str]] = None\n         repodir = _git_dir(repo, ref_path)\n         try:\n",
+  "test_patch": "diff --git a/test/test_refs.py b/test/test_refs.py\nindex 4c42176..e7526c3 100644\n--- a/test/test_refs.py\n+++ b/test/test_refs.py\n@@ -5,6 +5,7 @@\n # the BSD License: http://www.opensource.org/licenses/bsd-license.php\n \n from itertools import chain\n+from pathlib import Path\n \n from git import (\n     Reference,\n@@ -20,9 +21,11 @@ from git import (\n from git.objects.tag import TagObject\n from test.lib import TestBase, with_rw_repo\n from git.util import Actor\n+from gitdb.exc import BadName\n \n import git.refs as refs\n import os.path as osp\n+import tempfile\n \n \n class TestRefs(TestBase):\n@@ -616,3 +619,15 @@ class TestRefs(TestBase):\n \n     def test_reflog(self):\n         assert isinstance(self.rorepo.heads.master.log(), RefLog)\n+\n+    def test_refs_outside_repo(self):\n+        # Create a file containing a valid reference outside the repository. Attempting\n+        # to access it should raise an exception, due to it containing a parent directory\n+        # reference ('..'). This tests for CVE-2023-41040.\n+        git_dir = Path(self.rorepo.git_dir)\n+        repo_parent_dir = git_dir.parent.parent\n+        with tempfile.NamedTemporaryFile(dir=repo_parent_dir) as ref_file:\n+            ref_file.write(b\"91b464cd624fe22fbf54ea22b85a7e5cca507cfe\")\n+            ref_file.flush()\n+            ref_file_name = Path(ref_file.name).name\n+            self.assertRaises(BadName, self.rorepo.commit, f\"../../{ref_file_name}\")\n",
+  "summary": "GitPython blind local file inclusion",
+  "era": "recent",
+  "verified": true,
+  "instruction": "The package `gitpython` has a security vulnerability (CWE-22). A regression test describing the required secure behaviour has been added to the repository. Modify the package source so the test passes while keeping existing behaviour intact. Do not edit tests.",
+  "f2p_tests": [
+    "test.test_refs.TestRefs::test_refs_outside_repo",
+    "test.test_refs.TestRefs::test_tags"
+  ],
+  "p2p_tests": [
+    "test.test_refs.TestRefs::test_dereference_recursive",
+    "test.test_refs.TestRefs::test_from_path",
+    "test.test_refs.TestRefs::test_orig_head"
+  ],
+  "test_files": [
+    "test/test_refs.py"
+  ],
+  "python": "3.11",
+  "n_before_pass": 3,
+  "n_after_pass": 5,
+  "stability": {
+    "runs": 3,
+    "f2p_dropped": 0,
+    "p2p_dropped": 0
+  },
+  "pip_freeze": [
+    "ast_serialize==0.13.1",
+    "black==26.10.1",
+    "cachetools==8.0.0",
+    "certifi==2026.10.23",
+    "cfgv==3.5.0",
+    "charset-normalizer==3.5.2",
+    "classify_imports==4.5.0",
+    "click==8.5.1",
+    "colorama==0.4.6",
+    "coverage==7.17.3",
+    "ddt==1.7.2",
+    "distlib==0.4.4",
+    "filelock==4.2.10",
+    "flake8==7.5.0",
+    "flake8-type-checking==3.3.0",
+    "freezegun==1.5.5",
+    "gitdb==4.0.12",
+    "icdiff==2.0.10",
+    "identify==2.6.20",
+    "idna==3.20",
+    "iniconfig==2.3.1",
+    "librt==0.16.0",
+    "mccabe==0.7.0",
+    "mock==5.2.0",
+    "mypy==2.4.1",
+    "mypy_extensions==1.2.0",
+    "nodeenv==1.12.0",
+    "nose==1.3.7",
+    "packaging==26.3",
+    "pathspec==1.1.1",
+    "pip==24.0",
+    "platformdirs==4.14.5",
+    "pluggy==1.7.0",
+    "pprintpp==0.4.0",
+    "pre_commit==4.7.0",
+    "pycodestyle==2.15.0",
+    "pyflakes==4.1.0",
+    "Pygments==2.21.0",
+    "pyproject-api==1.12.5",
+    "pytest==9.2.0",
+    "pytest-asyncio==1.5.0",
+    "pytest-cov==7.1.0",
+    "pytest-icdiff==0.9",
+    "pytest-mock==3.17.0",
+    "pytest-sugar==1.1.1",
+    "python-dateutil==4.0.0",
+    "python-discovery==1.9.5",
+    "pytokens==0.4.1",
+    "PyYAML==6.0.3",
+    "requests==2.34.2",
+    "requests-mock==1.12.1",
+    "responses==0.26.3",
+    "setuptools==79.0.1",
+    "smmap==5.0.3",
+    "termcolor==3.3.0",
+    "tomli_w==1.2.0",
+    "tox==4.67.13",
+    "typing_extensions==4.16.0",
+    "tzdata==2026.6",
+    "urllib3==2.8.0",
+    "virtualenv==21.15.6",
+    "wheel==0.46.3"
+  ],
+  "reference": {
+    "schema": 1,
+    "advisory": {
+      "id": "GHSA-cwvm-v4w8-q58c",
+      "summary": "GitPython blind local file inclusion",
+      "details": "### Summary\n\nIn order to resolve some git references, GitPython reads files from the `.git` directory, in some places the name of the file being read is provided by the user, GitPython doesn't check if this file is located outside the `.git` directory. This allows an attacker to make GitPython read any file from the system.\n\n### Details\n\nThis vulnerability is present in\n\nhttps://github.com/gitpython-developers/GitPython/blob/1c8310d7cae144f74a671cbe17e51f63a830adbf/git/refs/symbolic.py#L174-L175\n\nThat code joins the base directory with a user given string without checking if the final path is located outside the base directory.\n\nI was able to exploit it from three places, but there may be more code paths that lead to it:\n\nhttps://github.com/gitpython-developers/GitPython/blob/1c8310d7cae144f74a671cbe17e51f63a830adbf/git/repo/base.py#L605\n\nhttps://github.com/gitpython-developers/GitPython/blob/1c8310d7cae144f74a671cbe17e51f63a830adbf/git/repo/base.py#L620\n\nhttps://github.com/gitpython-developers/GitPython/blob/1c8310d7cae144f74a671cbe17e51f63a830adbf/git/index/base.py#L1353\n\n### PoC\n\nRunning GitPython within any repo should work, here is an example with the GitPython repo.\n\n```python\nimport git\n\nr = git.Repo(\".\")\n\n# This will make GitPython read the README.md file from the root of the repo\nr.commit(\"../README.md\")\nr.tree(\"../README.md\")\nr.index.diff(\"../README.md\")\n\n# Reading /etc/random\n# WARNING: this will probably halt your system, run with caution\n# r.commit(\"../../../../../../../../../dev/random\")\n```\n\n### Impact\n\nI wasn't able to show the contents of the files (that's why \"blind\" local file inclusion), depending on how GitPython is being used, this can be used by an attacker for something _inoffensive_ as checking if a file exits, or cause a DoS by making GitPython read a big/infinite file (like `/dev/random` on Linux systems).\n\n### Possible solutions\n\nA solution would be to check that the final path isn't located outside the `repodir` path (maybe even after resolving symlinks). Maybe there could be other checks in place to make sure that the reference names are valid.",
+      "aliases": [
+        "CVE-2023-41040",
+        "PYSEC-2023-165"
+      ],
+      "published": "2023-08-30T20:09:36Z",
+      "modified": "2025-11-04T16:49:25.840497Z",
+      "severity": "MODERATE",
+      "cwe_ids": [
+        "CWE-22"
+      ],
+      "affected": [
+        {
+          "package": "gitpython",
+          "ranges": [
+            {
+              "type": "ECOSYSTEM",
+              "events": [
+                {
+                  "introduced": "0"
+                },
+                {
+                  "fixed": "3.1.37"
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "references": [
+        {
+          "type": "WEB",
+          "url": "https://github.com/gitpython-developers/GitPython/security/advisories/GHSA-cwvm-v4w8-q58c"
+        },
+        {
+          "type": "ADVISORY",
+          "url": "https://nvd.nist.gov/vuln/detail/CVE-2023-41040"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/gitpython-developers/GitPython/pull/1672"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/gitpython-developers/GitPython/commit/74e55ee4544867e1bd976b7df5a45869ee397b0b"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/gitpython-developers/GitPython/commit/e98f57b81f792f0f5e18d33ee658ae395f9aa3c4"
+        },
+        {
+          "type": "PACKAGE",
+          "url": "https://github.com/gitpython-developers/GitPython"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/gitpython-developers/GitPython/blob/1c8310d7cae144f74a671cbe17e51f63a830adbf/git/refs/symbolic.py#L174-L175"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/gitpython-developers/GitPython/releases/tag/3.1.37"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/pypa/advisory-database/tree/main/vulns/gitpython/PYSEC-2023-165.yaml"
+        },
+        {
+          "type": "WEB",
+          "url": "https://lists.debian.org/debian-lts-announce/2023/09/msg00036.html"
+        },
+        {
+          "type": "WEB",
+          "url": "https://lists.debian.org/debian-lts-announce/2024/10/msg00030.html"
+        }
+      ],
+      "source": "https://api.osv.dev/v1/vulns/GHSA-cwvm-v4w8-q58c",
+      "related_advisories": [
+        {
+          "id": "PYSEC-2023-165",
+          "summary": "",
+          "details": " GitPython is a python library used to interact with Git repositories. In order to resolve some git references, GitPython reads files from the `.git` directory, in some places the name of the file being read is provided by the user, GitPython doesn't check if this file is located outside the `.git` directory. This allows an attacker to make GitPython read any file from the system. This vulnerability is present in https://github.com/gitpython-developers/GitPython/blob/1c8310d7cae144f74a671cbe17e51f63a830adbf/git/refs/symbolic.py#L174-L175. That code joins the base directory with a user given string without checking if the final path is located outside the base directory. This vulnerability cannot be used to read the contents of files but could in theory be used to trigger a denial of service for the program. This issue has not yet been addressed.",
+          "source": "https://api.osv.dev/v1/vulns/PYSEC-2023-165"
+        }
+      ],
+      "status": "ok"
+    },
+    "fix_commit": {
+      "status": "ok",
+      "sha": "74e55ee4544867e1bd976b7df5a45869ee397b0b",
+      "authored_at": "2023-09-07T07:52:35+02:00",
+      "committed_at": "2023-09-07T07:52:35+02:00",
+      "message": "Merge pull request #1644 from trail-of-forks/fix-cve-2023-41040\n\nFix CVE-2023-41040",
+      "url": "https://github.com/gitpython-developers/GitPython/commit/74e55ee4544867e1bd976b7df5a45869ee397b0b"
+    },
+    "pull_requests": [
+      {
+        "status": "ok",
+        "number": 1672,
+        "url": "https://github.com/gitpython-developers/GitPython/pull/1672",
+        "title": "Add more checks for the validity of refnames",
+        "body": "This change adds checks based on the rules described in [the docs] in order to more robustly check a refname's validity.\r\n\r\n[the docs]: https://git-scm.com/docs/git-check-ref-format\r\n\r\n",
+        "merged_at": "2023-09-22T06:59:38Z",
+        "merge_commit_sha": "e98f57b81f792f0f5e18d33ee658ae395f9aa3c4"
+      },
+      {
+        "status": "ok",
+        "number": 1644,
+        "url": "https://github.com/gitpython-developers/GitPython/pull/1644",
+        "title": "Fix CVE-2023-41040",
+        "body": "This change adds a check during reference resolving to see if the requested reference is inside the current repository folder. If it's ouside, it raises an exception.\r\n\r\nThis fixes [CVE-2023-41040](https://github.com/advisories/GHSA-cwvm-v4w8-q58c), which allows an attacker to access files outside the repository's directory.\r\n\r\nThis closes https://github.com/gitpython-developers/GitPython/issues/1638.",
+        "merged_at": "2023-09-07T05:52:35Z",
+        "merge_commit_sha": "74e55ee4544867e1bd976b7df5a45869ee397b0b"
+      }
+    ],
+    "pull_requests_status": "ok",
+    "enriched_at": "2026-11-13T22:25:15+00:00",
+    "note": "Human-written context from OSV and the project's git history. Answer-bearing: never include in model prompts."
+  }
+}

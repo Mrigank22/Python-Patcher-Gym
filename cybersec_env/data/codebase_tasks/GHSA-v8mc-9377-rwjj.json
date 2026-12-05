@@ -1,0 +1,185 @@
+{
+  "id": "GHSA-v8mc-9377-rwjj",
+  "aliases": [
+    "CVE-2023-35934",
+    "PYSEC-2026-2067"
+  ],
+  "cwes": [
+    "CWE-200",
+    "CWE-601"
+  ],
+  "severity": "MODERATE",
+  "package": "yt-dlp",
+  "repo": {
+    "owner": "yt-dlp",
+    "name": "yt-dlp",
+    "url": "https://github.com/yt-dlp/yt-dlp"
+  },
+  "base_commit": "ad8902f616ad2541f9b9626738f1393fad89a64c",
+  "fix_commit": "1ceb657bdd254ad961489e5060f2ccc7d556b729",
+  "python_requires": ">=3.7",
+  "changed_source_files": [
+    "yt_dlp/cookies.py",
+    "yt_dlp/downloader/external.py"
+  ],
+  "changed_test_files": [
+    "test/test_downloader_external.py"
+  ],
+  "source_patch": "diff --git a/yt_dlp/cookies.py b/yt_dlp/cookies.py\nindex f21e4f7..53fe0ec 100644\n--- a/yt_dlp/cookies.py\n+++ b/yt_dlp/cookies.py\n@@ -1327,6 +1327,13 @@ class YoutubeDLCookieJar(http.cookiejar.MozillaCookieJar):\n         self.add_cookie_header(cookie_req)\n         return cookie_req.get_header('Cookie')\n \n+    def get_cookies_for_url(self, url):\n+        \"\"\"Generate a list of Cookie objects for a given url\"\"\"\n+        # Policy `_now` attribute must be set before calling `_cookies_for_request`\n+        # Ref: https://github.com/python/cpython/blob/3.7/Lib/http/cookiejar.py#L1360\n+        self._policy._now = self._now = int(time.time())\n+        return self._cookies_for_request(urllib.request.Request(escape_url(sanitize_url(url))))\n+\n     def clear(self, *args, **kwargs):\n         with contextlib.suppress(KeyError):\n             return super().clear(*args, **kwargs)\ndiff --git a/yt_dlp/downloader/external.py b/yt_dlp/downloader/external.py\nindex f637a10..d4045e5 100644\n--- a/yt_dlp/downloader/external.py\n+++ b/yt_dlp/downloader/external.py\n@@ -1,9 +1,10 @@\n import enum\n import json\n-import os.path\n+import os\n import re\n import subprocess\n import sys\n+import tempfile\n import time\n import uuid\n \n@@ -42,6 +43,7 @@ class ExternalFD(FragmentFD):\n     def real_download(self, filename, info_dict):\n         self.report_destination(filename)\n         tmpfilename = self.temp_name(filename)\n+        self._cookies_tempfile = None\n \n         try:\n             started = time.time()\n@@ -54,6 +56,9 @@ class ExternalFD(FragmentFD):\n             # should take place\n             retval = 0\n             self.to_screen('[%s] Interrupted by user' % self.get_basename())\n+        finally:\n+            if self._cookies_tempfile:\n+                self.try_remove(self._cookies_tempfile)\n \n         if retval == 0:\n             status = {\n@@ -125,6 +130,16 @@ class ExternalFD(FragmentFD):\n             self.get_basename(), self.params.get('external_downloader_args'), self.EXE_NAME,\n             keys, *args, **kwargs)\n \n+    def _write_cookies(self):\n+        if not self.ydl.cookiejar.filename:\n+            tmp_cookies = tempfile.NamedTemporaryFile(suffix='.cookies', delete=False)\n+            tmp_cookies.close()\n+            self._cookies_tempfile = tmp_cookies.name\n+            self.to_screen(f'[download] Writing temporary cookies file to \"{self._cookies_tempfile}\"')\n+        # real_download resets _cookies_tempfile; if it's None then save() will write to cookiejar.filename\n+        self.ydl.cookiejar.save(self._cookies_tempfile)\n+        return self.ydl.cookiejar.filename or self._cookies_tempfile\n+\n     def _call_downloader(self, tmpfilename, info_dict):\n         \"\"\" Either overwrite this or implement _make_cmd \"\"\"\n         cmd = [encodeArgument(a) for a in self._make_cmd(tmpfilename, info_dict)]\n@@ -184,6 +199,8 @@ class CurlFD(ExternalFD):\n \n     def _make_cmd(self, tmpfilename, info_dict):\n         cmd = [self.exe, '--location', '-o', tmpfilename, '--compressed']\n+        if self.ydl.cookiejar.get_cookie_header(info_dict['url']):\n+            cmd += ['--cookie-jar', self._write_cookies()]\n         if info_dict.get('http_headers') is not None:\n             for key, val in info_dict['http_headers'].items():\n                 cmd += ['--header', f'{key}: {val}']\n@@ -214,6 +231,9 @@ class AxelFD(ExternalFD):\n         if info_dict.get('http_headers') is not None:\n             for key, val in info_dict['http_headers'].items():\n                 cmd += ['-H', f'{key}: {val}']\n+        cookie_header = self.ydl.cookiejar.get_cookie_header(info_dict['url'])\n+        if cookie_header:\n+            cmd += [f'Cookie: {cookie_header}', '--max-redirect=0']\n         cmd += self._configuration_args()\n         cmd += ['--', info_dict['url']]\n         return cmd\n@@ -223,7 +243,9 @@ class WgetFD(ExternalFD):\n     AVAILABLE_OPT = '--version'\n \n     def _make_cmd(self, tmpfilename, info_dict):\n-        cmd = [self.exe, '-O', tmpfilename, '-nv', '--no-cookies', '--compression=auto']\n+        cmd = [self.exe, '-O', tmpfilename, '-nv', '--compression=auto']\n+        if self.ydl.cookiejar.get_cookie_header(info_dict['url']):\n+            cmd += ['--load-cookies', self._write_cookies()]\n         if info_dict.get('http_headers') is not None:\n             for key, val in info_dict['http_headers'].items():\n                 cmd += ['--header', f'{key}: {val}']\n@@ -279,6 +301,8 @@ class Aria2cFD(ExternalFD):\n         else:\n             cmd += ['--min-split-size', '1M']\n \n+        if self.ydl.cookiejar.get_cookie_header(info_dict['url']):\n+            cmd += [f'--load-cookies={self._write_cookies()}']\n         if info_dict.get('http_headers') is not None:\n             for key, val in info_dict['http_headers'].items():\n                 cmd += ['--header', f'{key}: {val}']\n@@ -417,6 +441,14 @@ class HttpieFD(ExternalFD):\n         if info_dict.get('http_headers') is not None:\n             for key, val in info_dict['http_headers'].items():\n                 cmd += [f'{key}:{val}']\n+\n+        # httpie 3.1.0+ removes the Cookie header on redirect, so this should be safe for now. [1]\n+        # If we ever need cookie handling for redirects, we can export the cookiejar into a session. [2]\n+        # 1: https://github.com/httpie/httpie/security/advisories/GHSA-9w4w-cpc8-h2fq\n+        # 2: https://httpie.io/docs/cli/sessions\n+        cookie_header = self.ydl.cookiejar.get_cookie_header(info_dict['url'])\n+        if cookie_header:\n+            cmd += [f'Cookie:{cookie_header}']\n         return cmd\n \n \n@@ -527,6 +559,11 @@ class FFmpegFD(ExternalFD):\n \n         selected_formats = info_dict.get('requested_formats') or [info_dict]\n         for i, fmt in enumerate(selected_formats):\n+            cookies = self.ydl.cookiejar.get_cookies_for_url(fmt['url'])\n+            if cookies:\n+                args.extend(['-cookies', ''.join(\n+                    f'{cookie.name}={cookie.value}; path={cookie.path}; domain={cookie.domain};\\r\\n'\n+                    for cookie in cookies)])\n             if fmt.get('http_headers') and re.match(r'^https?://', fmt['url']):\n                 # Trailing \\r\\n after each HTTP header is important to prevent warning from ffmpeg/avconv:\n                 # [http @ 00000000003d2fa0] No trailing CRLF found in HTTP header.\n",
+  "test_patch": "diff --git a/test/test_downloader_external.py b/test/test_downloader_external.py\nnew file mode 100644\nindex 0000000..e5b02ba\n--- /dev/null\n+++ b/test/test_downloader_external.py\n@@ -0,0 +1,133 @@\n+#!/usr/bin/env python3\n+\n+# Allow direct execution\n+import os\n+import sys\n+import unittest\n+\n+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))\n+\n+import http.cookiejar\n+\n+from test.helper import FakeYDL\n+from yt_dlp.downloader.external import (\n+    Aria2cFD,\n+    AxelFD,\n+    CurlFD,\n+    FFmpegFD,\n+    HttpieFD,\n+    WgetFD,\n+)\n+\n+TEST_COOKIE = {\n+    'version': 0,\n+    'name': 'test',\n+    'value': 'ytdlp',\n+    'port': None,\n+    'port_specified': False,\n+    'domain': '.example.com',\n+    'domain_specified': True,\n+    'domain_initial_dot': False,\n+    'path': '/',\n+    'path_specified': True,\n+    'secure': False,\n+    'expires': None,\n+    'discard': False,\n+    'comment': None,\n+    'comment_url': None,\n+    'rest': {},\n+}\n+\n+TEST_INFO = {'url': 'http://www.example.com/'}\n+\n+\n+class TestHttpieFD(unittest.TestCase):\n+    def test_make_cmd(self):\n+        with FakeYDL() as ydl:\n+            downloader = HttpieFD(ydl, {})\n+            self.assertEqual(\n+                downloader._make_cmd('test', TEST_INFO),\n+                ['http', '--download', '--output', 'test', 'http://www.example.com/'])\n+\n+            # Test cookie header is added\n+            ydl.cookiejar.set_cookie(http.cookiejar.Cookie(**TEST_COOKIE))\n+            self.assertEqual(\n+                downloader._make_cmd('test', TEST_INFO),\n+                ['http', '--download', '--output', 'test', 'http://www.example.com/', 'Cookie:test=ytdlp'])\n+\n+\n+class TestAxelFD(unittest.TestCase):\n+    def test_make_cmd(self):\n+        with FakeYDL() as ydl:\n+            downloader = AxelFD(ydl, {})\n+            self.assertEqual(\n+                downloader._make_cmd('test', TEST_INFO),\n+                ['axel', '-o', 'test', '--', 'http://www.example.com/'])\n+\n+            # Test cookie header is added\n+            ydl.cookiejar.set_cookie(http.cookiejar.Cookie(**TEST_COOKIE))\n+            self.assertEqual(\n+                downloader._make_cmd('test', TEST_INFO),\n+                ['axel', '-o', 'test', 'Cookie: test=ytdlp', '--max-redirect=0', '--', 'http://www.example.com/'])\n+\n+\n+class TestWgetFD(unittest.TestCase):\n+    def test_make_cmd(self):\n+        with FakeYDL() as ydl:\n+            downloader = WgetFD(ydl, {})\n+            self.assertNotIn('--load-cookies', downloader._make_cmd('test', TEST_INFO))\n+            # Test cookiejar tempfile arg is added\n+            ydl.cookiejar.set_cookie(http.cookiejar.Cookie(**TEST_COOKIE))\n+            self.assertIn('--load-cookies', downloader._make_cmd('test', TEST_INFO))\n+\n+\n+class TestCurlFD(unittest.TestCase):\n+    def test_make_cmd(self):\n+        with FakeYDL() as ydl:\n+            downloader = CurlFD(ydl, {})\n+            self.assertNotIn('--cookie-jar', downloader._make_cmd('test', TEST_INFO))\n+            # Test cookiejar tempfile arg is added\n+            ydl.cookiejar.set_cookie(http.cookiejar.Cookie(**TEST_COOKIE))\n+            self.assertIn('--cookie-jar', downloader._make_cmd('test', TEST_INFO))\n+\n+\n+class TestAria2cFD(unittest.TestCase):\n+    def test_make_cmd(self):\n+        with FakeYDL() as ydl:\n+            downloader = Aria2cFD(ydl, {})\n+            downloader._make_cmd('test', TEST_INFO)\n+            self.assertFalse(hasattr(downloader, '_cookies_tempfile'))\n+\n+            # Test cookiejar tempfile arg is added\n+            ydl.cookiejar.set_cookie(http.cookiejar.Cookie(**TEST_COOKIE))\n+            cmd = downloader._make_cmd('test', TEST_INFO)\n+            self.assertIn(f'--load-cookies={downloader._cookies_tempfile}', cmd)\n+\n+\n+@unittest.skipUnless(FFmpegFD.available(), 'ffmpeg not found')\n+class TestFFmpegFD(unittest.TestCase):\n+    _args = []\n+\n+    def _test_cmd(self, args):\n+        self._args = args\n+\n+    def test_make_cmd(self):\n+        with FakeYDL() as ydl:\n+            downloader = FFmpegFD(ydl, {})\n+            downloader._debug_cmd = self._test_cmd\n+\n+            downloader._call_downloader('test', {**TEST_INFO, 'ext': 'mp4'})\n+            self.assertEqual(self._args, [\n+                'ffmpeg', '-y', '-hide_banner', '-i', 'http://www.example.com/',\n+                '-c', 'copy', '-f', 'mp4', 'file:test'])\n+\n+            # Test cookies arg is added\n+            ydl.cookiejar.set_cookie(http.cookiejar.Cookie(**TEST_COOKIE))\n+            downloader._call_downloader('test', {**TEST_INFO, 'ext': 'mp4'})\n+            self.assertEqual(self._args, [\n+                'ffmpeg', '-y', '-hide_banner', '-cookies', 'test=ytdlp; path=/; domain=.example.com;\\r\\n',\n+                '-i', 'http://www.example.com/', '-c', 'copy', '-f', 'mp4', 'file:test'])\n+\n+\n+if __name__ == '__main__':\n+    unittest.main()\n",
+  "summary": "yt-dlp File Downloader cookie leak",
+  "era": "recent",
+  "verified": true,
+  "instruction": "The package `yt-dlp` has a security vulnerability (CWE-200, CWE-601). A regression test describing the required secure behaviour has been added to the repository. Modify the package source so the test passes while keeping existing behaviour intact. Do not edit tests.",
+  "f2p_tests": [
+    "test.test_downloader_external.TestAria2cFD::test_make_cmd",
+    "test.test_downloader_external.TestAxelFD::test_make_cmd",
+    "test.test_downloader_external.TestCurlFD::test_make_cmd",
+    "test.test_downloader_external.TestHttpieFD::test_make_cmd",
+    "test.test_downloader_external.TestWgetFD::test_make_cmd"
+  ],
+  "p2p_tests": [],
+  "test_files": [
+    "test/test_downloader_external.py"
+  ],
+  "python": "3.11",
+  "n_before_pass": 0,
+  "n_after_pass": 5,
+  "stability": {
+    "runs": 3,
+    "f2p_dropped": 0,
+    "p2p_dropped": 0
+  },
+  "pip_freeze": [
+    "brotli==1.2.1",
+    "certifi==2026.10.23",
+    "charset-normalizer==3.5.2",
+    "freezegun==1.5.5",
+    "idna==3.20",
+    "iniconfig==2.3.1",
+    "mock==5.2.0",
+    "mutagen==1.48.1",
+    "nose==1.3.7",
+    "packaging==26.3",
+    "pip==24.0",
+    "pluggy==1.7.0",
+    "pycryptodomex==3.24.2",
+    "Pygments==2.21.0",
+    "pytest==9.2.0",
+    "pytest-asyncio==1.5.0",
+    "pytest-mock==3.17.0",
+    "python-dateutil==4.0.0",
+    "PyYAML==6.0.3",
+    "requests==2.34.2",
+    "requests-mock==1.12.1",
+    "responses==0.26.3",
+    "setuptools==79.0.1",
+    "typing_extensions==4.16.0",
+    "tzdata==2026.6",
+    "urllib3==2.8.0",
+    "websockets==17.4",
+    "wheel==0.46.3"
+  ],
+  "reference": {
+    "schema": 1,
+    "advisory": {
+      "id": "GHSA-v8mc-9377-rwjj",
+      "summary": "yt-dlp File Downloader cookie leak",
+      "details": "### Impact\nDuring file downloads, yt-dlp or the external downloaders that yt-dlp employs may leak cookies on HTTP redirects to a different host, or leak them when the host for download fragments differs from their parent manifest's host.\n\nThis vulnerable behavior is present in all versions of [youtube-dl](https://github.com/ytdl-org/youtube-dl), [youtube-dlc](https://github.com/blackjack4494/yt-dlc) and [yt-dlp](https://github.com/yt-dlp/yt-dlp) released since 2015.01.25. All native and external downloaders are affected, except for `curl` and `httpie` (httpie version 3.1.0 or later).\n\nAt the file download stage, all cookies are passed by yt-dlp to the file downloader as a `Cookie` header, thereby losing their scope. This also occurs in yt-dlp's info JSON output, which may be used by external tools. As a result, the downloader or external tool may indiscriminately send cookies with requests to domains or paths for which the cookies are not scoped.\n\nAn example of a potential attack scenario exploiting this vulnerability:\n1. an attacker has crafted a malicious website with an embedded URL designed to be detected by yt-dlp as a video download. This embedded URL has the domain of a trusted site that the user has loaded cookies for, and conducts an [unvalidated redirect](https://cheatsheetseries.owasp.org/cheatsheets/Unvalidated_Redirects_and_Forwards_Cheat_Sheet.html) to a target URL.\n2. yt-dlp extracts this URL and calculates a `Cookie` header based on its domain for the file downloader to make its request(s) with.\n3. the download URL redirects to a server controlled by the attacker, to which yt-dlp forwards the user's sensitive cookie information.\n\n### Patches\nyt-dlp version 2023.07.06 fixes this issue by doing the following:\n\n- Remove the `Cookie` header upon HTTP redirects\n- Have native downloaders calculate their own `Cookie` header from the cookiejar\n- Utilize external downloaders' built-in support for cookies instead of passing them as header arguments\n- If the external downloader does not have proper cookie support, then disable HTTP redirection (`axel` only)\n- Process cookies passed as HTTP headers to limit their scope (`--add-header \"Cookie:...\"` is scoped to input URL domain only)\n- Store cookies in a separate `cookies` field of the info dict instead of `http_headers` so as not to lose their scope\n\nPatches for youtube-dl are expected and we will update this advisory when they are merged.\n\n### Workarounds\nIt is recommended to upgrade yt-dlp to version 2023.07.06 as soon as possible.\n\nFor users who are not able to upgrade:\n\n - Avoid using cookies and user authentication methods (`--cookies`, `--cookies-from-browser`, `--username`, `--password`, `--netrc`). While extractors may set custom cookies, these usually do not contain sensitive information.\n - Avoid using `--load-info-json`\n\nOr, if authentication is a must:\n\n- Verify the integrity of download links from unknown sources in browser (including redirects) before passing them to yt-dlp\n- Use `curl` as external downloader, since it is not impacted (`--downloader curl`)\n- Avoid fragmented formats such as HLS/m3u8, DASH/mpd and ISM (use `-f \"(bv*+ba/b)[protocol~='^https?$']\"`)\n\n### References\n- https://github.com/yt-dlp/yt-dlp/security/advisories/GHSA-v8mc-9377-rwjj\n- https://nvd.nist.gov/vuln/detail/CVE-2023-35934\n- https://github.com/yt-dlp/yt-dlp/releases/tag/2023.07.06\n- https://github.com/yt-dlp/yt-dlp-nightly-builds/releases/tag/2023.07.06.185519\n- https://github.com/yt-dlp/yt-dlp/commit/1ceb657bdd254ad961489e5060f2ccc7d556b729\n- https://github.com/yt-dlp/yt-dlp/commit/f8b4bcc0a791274223723488bfbfc23ea3276641\n- https://github.com/yt-dlp/yt-dlp/commit/3121512228487c9c690d3d39bfd2579addf96e07",
+      "aliases": [
+        "CVE-2023-35934",
+        "PYSEC-2026-2067"
+      ],
+      "published": "2023-07-06T19:47:40Z",
+      "modified": "2026-09-10T03:49:54.694938041Z",
+      "severity": "MODERATE",
+      "cwe_ids": [
+        "CWE-200",
+        "CWE-601"
+      ],
+      "affected": [
+        {
+          "package": "yt-dlp",
+          "ranges": [
+            {
+              "type": "ECOSYSTEM",
+              "events": [
+                {
+                  "introduced": "0"
+                },
+                {
+                  "fixed": "2023.7.06"
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "references": [
+        {
+          "type": "WEB",
+          "url": "https://github.com/yt-dlp/yt-dlp/security/advisories/GHSA-v8mc-9377-rwjj"
+        },
+        {
+          "type": "ADVISORY",
+          "url": "https://nvd.nist.gov/vuln/detail/CVE-2023-35934"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/yt-dlp/yt-dlp/commit/1ceb657bdd254ad961489e5060f2ccc7d556b729"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/yt-dlp/yt-dlp/commit/3121512228487c9c690d3d39bfd2579addf96e07"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/yt-dlp/yt-dlp/commit/f8b4bcc0a791274223723488bfbfc23ea3276641"
+        },
+        {
+          "type": "PACKAGE",
+          "url": "https://github.com/yt-dlp/yt-dlp"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/yt-dlp/yt-dlp-nightly-builds/releases/tag/2023.07.06.185519"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/yt-dlp/yt-dlp/releases/tag/2023.07.06"
+        },
+        {
+          "type": "WEB",
+          "url": "https://lists.fedoraproject.org/archives/list/package-announce@lists.fedoraproject.org/message/5X6YT6AQE5FHM5VTQLKKJXSYBLLJF26W"
+        },
+        {
+          "type": "WEB",
+          "url": "https://lists.fedoraproject.org/archives/list/package-announce@lists.fedoraproject.org/message/HEOKCGVONGHR2SYUIXU33A4MKXZBDP6L"
+        },
+        {
+          "type": "WEB",
+          "url": "https://lists.fedoraproject.org/archives/list/package-announce@lists.fedoraproject.org/message/IM44RJL2MR2WG3ZY354C5IUEEZUJGEVA"
+        },
+        {
+          "type": "WEB",
+          "url": "https://lists.fedoraproject.org/archives/list/package-announce@lists.fedoraproject.org/message/M7E7CQ5S5KMZHAMCNU7V7KYNBVCPLBHG"
+        }
+      ],
+      "source": "https://api.osv.dev/v1/vulns/GHSA-v8mc-9377-rwjj",
+      "related_advisories": [],
+      "status": "ok"
+    },
+    "fix_commit": {
+      "status": "ok",
+      "sha": "1ceb657bdd254ad961489e5060f2ccc7d556b729",
+      "authored_at": "2023-07-05T15:16:28-05:00",
+      "committed_at": "2023-07-06T23:14:38+05:30",
+      "message": "[fd/external] Scope cookies\n\n- ffmpeg: Calculate cookies from cookiejar and pass with `-cookies` arg instead of `-headers`\n- aria2c, curl, wget: Write cookiejar to file and use external FD built-in cookiejar support\n- httpie: Calculate cookies from cookiejar instead of `http_headers`\n- axel: Calculate cookies from cookiejar and disable http redirection if cookies are passed\n    - May break redirects, but axel simply don't have proper cookie support\n\nRef: https://github.com/yt-dlp/yt-dlp/security/advisories/GHSA-v8mc-9377-rwjj\n\nAuthored by: bashonly, coletdjnz",
+      "url": "https://github.com/yt-dlp/yt-dlp/commit/1ceb657bdd254ad961489e5060f2ccc7d556b729"
+    },
+    "pull_requests": [],
+    "pull_requests_status": "ok",
+    "enriched_at": "2026-11-13T22:25:41+00:00",
+    "note": "Human-written context from OSV and the project's git history. Answer-bearing: never include in model prompts."
+  }
+}

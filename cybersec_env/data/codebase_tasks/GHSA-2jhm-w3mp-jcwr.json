@@ -1,0 +1,221 @@
+{
+  "id": "GHSA-2jhm-w3mp-jcwr",
+  "aliases": [
+    "CVE-2026-12372",
+    "PYSEC-2026-3955"
+  ],
+  "cwes": [
+    "CWE-918"
+  ],
+  "severity": "LOW",
+  "package": "nltk",
+  "repo": {
+    "owner": "nltk",
+    "name": "nltk",
+    "url": "https://github.com/nltk/nltk"
+  },
+  "base_commit": "b792621957f04bff6499d03d251984a54904d833",
+  "fix_commit": "4a820afa58810cd05049b6c6eae306694d6cfe65",
+  "python_requires": ">=3.10",
+  "changed_source_files": [
+    "nltk/pathsec.py"
+  ],
+  "changed_test_files": [
+    "nltk/test/unit/test_pathsec.py"
+  ],
+  "source_patch": "diff --git a/nltk/pathsec.py b/nltk/pathsec.py\nindex 9f14a3c..bda29ca 100644\n--- a/nltk/pathsec.py\n+++ b/nltk/pathsec.py\n@@ -9,6 +9,7 @@\n \n \"\"\"Centralized I/O security sentinel for NLTK.\"\"\"\n import builtins\n+import http.client\n import ipaddress\n import os\n import socket\n@@ -193,13 +194,42 @@ def validate_zip_archive(\n \n @lru_cache(maxsize=256)\n def _resolve_hostname(hostname):\n-    \"\"\"Cached hostname resolution to mitigate DNS rebinding.\"\"\"\n+    \"\"\"Cached hostname resolution for the early SSRF pre-check.\n+\n+    Note: the cache alone does NOT prevent DNS rebinding, because the connection\n+    layer re-resolves the hostname independently. The actual rebinding\n+    protection is the connect-time IP pinning in ``_SafeHTTPConnection`` /\n+    ``_SafeHTTPSConnection``.\n+    \"\"\"\n     try:\n         return socket.getaddrinfo(hostname, None, proto=socket.IPPROTO_TCP)\n     except (OSError, ValueError):\n         return []\n \n \n+def _ip_is_forbidden(ip):\n+    \"\"\"Return True if the SSRF filter must refuse to connect to ``ip``.\n+\n+    Policy (defense in depth): only *globally routable* addresses are allowed;\n+    anything that is not global -- loopback, link-local, private, carrier-grade\n+    NAT (100.64.0.0/10), reserved, unspecified (``0.0.0.0`` / ``::``),\n+    documentation ranges, etc. -- is forbidden. This generalises the previous\n+    explicit ``loopback / link-local / multicast / private`` list and is a strict\n+    superset of it. Multicast is still rejected explicitly because some CPython\n+    versions classify multicast addresses as ``is_global``.\n+\n+    IPv4-mapped IPv6 addresses (e.g. ``::ffff:127.0.0.1``) are evaluated as their\n+    embedded IPv4 address: the stdlib's ``is_*`` classification of mapped\n+    addresses is version dependent and has not always reflected the embedded\n+    address, so the mapped form could otherwise smuggle a forbidden IPv4 past the\n+    check.\n+    \"\"\"\n+    mapped = getattr(ip, \"ipv4_mapped\", None)\n+    if mapped is not None:\n+        ip = mapped\n+    return ip.is_multicast or not ip.is_global\n+\n+\n def validate_network_url(url_input, context=\"NetworkIO\"):\n     \"\"\"Hardened URL validation with SSRF protection.\"\"\"\n     if not url_input or not str(url_input).strip():\n@@ -244,7 +274,7 @@ def validate_network_url(url_input, context=\"NetworkIO\"):\n \n         for result in _resolve_hostname(parsed.hostname or \"\"):\n             ip = ipaddress.ip_address(result[4][0])\n-            if ip.is_loopback or ip.is_link_local or ip.is_multicast or ip.is_private:\n+            if _ip_is_forbidden(ip):\n                 msg = f\"Security Violation [{context}]: SSRF attempt to restricted IP {ip}\"\n                 if ENFORCE:\n                     raise PermissionError(msg)\n@@ -265,6 +295,108 @@ class _ValidatingRedirectHandler(urllib.request.HTTPRedirectHandler):\n         return super().redirect_request(req, fp, code, msg, headers, newurl)\n \n \n+def _resolve_and_validate_host(host, port):\n+    \"\"\"\n+    Resolve ``host`` once and SSRF-validate *every* address it resolves to.\n+\n+    Returns the resolved ``getaddrinfo`` records so the caller can connect to a\n+    **pinned** numeric address. Because validation and the subsequent connection\n+    observe the same resolution (the connection is made to the numeric IP, which\n+    triggers no further name lookup), this closes the DNS-rebinding TOCTOU where\n+    a hostname resolves to a public IP during validation and to an internal /\n+    loopback IP during the actual connect.\n+    \"\"\"\n+    try:\n+        addrinfo = socket.getaddrinfo(host, port, proto=socket.IPPROTO_TCP)\n+    except (OSError, ValueError):\n+        return []\n+    for res in addrinfo:\n+        try:\n+            ip = ipaddress.ip_address(res[4][0])\n+        except ValueError:\n+            continue\n+        if _ip_is_forbidden(ip):\n+            msg = f\"Security Violation [pathsec.urlopen]: SSRF attempt to restricted IP {ip}\"\n+            if ENFORCE:\n+                raise PermissionError(msg)\n+            warnings.warn(msg, RuntimeWarning, stacklevel=2)\n+    return addrinfo\n+\n+\n+def _pinned_connection(host, port, timeout, source_address):\n+    \"\"\"Open a socket to ``host``/``port`` over an SSRF-validated, pinned address.\n+\n+    Every address ``host`` resolves to is validated together, then the socket is\n+    opened to those **numeric** addresses, so no second (unvalidated) name lookup\n+    happens at connect time -- this closes the DNS-rebinding TOCTOU.  All\n+    validated addresses are tried in order, preserving urllib/socket's normal\n+    dual-stack / multi-A fallback.  If nothing resolves to a validated address we\n+    fail closed: we never fall back to connecting by the raw hostname, which\n+    would re-resolve unvalidated and reopen the rebinding hole.\n+    \"\"\"\n+    addrinfo = _resolve_and_validate_host(host, port)\n+    if not addrinfo:\n+        # Fail closed: never fall back to connecting by the raw hostname (that\n+        # would re-resolve unvalidated and reopen the rebinding hole). The host\n+        # produced no usable address, which is a name-resolution failure, so we\n+        # surface it as socket.gaierror rather than a bare OSError. gaierror is\n+        # an OSError subclass, so urllib still wraps it as URLError and the\n+        # fail-closed contract is unchanged; but callers that legitimately\n+        # expect a DNS failure -- e.g. obfuscated/decimal-IP hosts that some\n+        # platforms (Windows) refuse to resolve -- then see the expected\n+        # gaierror reason instead of an opaque OSError.\n+        raise socket.gaierror(\n+            f\"pathsec.urlopen: no validated address for host {host!r}; \"\n+            \"refusing to connect by unvalidated hostname\"\n+        )\n+    last_err = None\n+    for res in addrinfo:\n+        ip = res[4][0]\n+        try:\n+            return socket.create_connection((ip, port), timeout, source_address)\n+        except OSError as e:\n+            last_err = e\n+    raise last_err\n+\n+\n+class _SafeHTTPConnection(http.client.HTTPConnection):\n+    \"\"\"HTTPConnection that resolves, SSRF-validates and pins the address at connect().\"\"\"\n+\n+    def connect(self):\n+        self.sock = _pinned_connection(\n+            self.host, self.port, self.timeout, self.source_address\n+        )\n+\n+\n+class _SafeHTTPSConnection(http.client.HTTPSConnection):\n+    \"\"\"HTTPS variant of :class:`_SafeHTTPConnection`.\n+\n+    Connects to a validated, pinned IP but keeps SNI / certificate verification\n+    against the original hostname.\n+    \"\"\"\n+\n+    def connect(self):\n+        sock = _pinned_connection(\n+            self.host, self.port, self.timeout, self.source_address\n+        )\n+        self.sock = self._context.wrap_socket(sock, server_hostname=self.host)\n+\n+\n+class _SafeHTTPHandler(urllib.request.HTTPHandler):\n+    def http_open(self, req):\n+        return self.do_open(_SafeHTTPConnection, req)\n+\n+\n+class _SafeHTTPSHandler(urllib.request.HTTPSHandler):\n+    def https_open(self, req):\n+        kwargs = {}\n+        if getattr(self, \"_context\", None) is not None:\n+            kwargs[\"context\"] = self._context\n+        if getattr(self, \"_check_hostname\", None) is not None:\n+            kwargs[\"check_hostname\"] = self._check_hostname\n+        return self.do_open(_SafeHTTPSConnection, req, **kwargs)\n+\n+\n def urlopen(url, *args, **kwargs):\n     \"\"\"\n     Secure wrapper for urllib.request.urlopen with redirect validation.\n@@ -279,17 +411,41 @@ def urlopen(url, *args, **kwargs):\n \n     # Safely inherit proxy settings without reusing handler instances\n     # (Reusing instances overwrites their .parent, breaking the global opener)\n+    proxied = False\n+    has_proxy_handler = False\n     if urllib.request._opener is not None:\n         for handler in urllib.request._opener.handlers:\n             if isinstance(handler, urllib.request.ProxyHandler):\n+                has_proxy_handler = True\n                 # Copy the dictionary to prevent shared mutable state\n                 isolated_proxies = dict(handler.proxies) if handler.proxies else {}\n+                if isolated_proxies:\n+                    proxied = True\n                 handlers.append(urllib.request.ProxyHandler(isolated_proxies))\n             elif isinstance(handler, urllib.request.ProxyBasicAuthHandler):\n                 handlers.append(urllib.request.ProxyBasicAuthHandler(handler.passwd))\n             elif isinstance(handler, urllib.request.ProxyDigestAuthHandler):\n                 handlers.append(urllib.request.ProxyDigestAuthHandler(handler.passwd))\n \n+    # If the caller configured no ProxyHandler at all, environment proxies still\n+    # apply: build_opener() would install a default ProxyHandler from\n+    # getproxies(). Treat that as proxied too, because the proxy -- not NLTK --\n+    # is then the egress that resolves names and performs the CONNECT tunnel; the\n+    # connect-time pinning handlers cannot tunnel and would break proxied HTTPS.\n+    if not proxied and not has_proxy_handler and urllib.request.getproxies():\n+        proxied = True\n+\n+    if not proxied:\n+        # No proxy in effect: NLTK makes the connection itself, so pin the\n+        # validated IP (a rebinding hostname cannot be re-resolved to an internal\n+        # address at connect time). Add an explicit empty ProxyHandler so\n+        # build_opener() does not silently re-enable environment proxies, which\n+        # the pinning handlers cannot tunnel through.\n+        if not has_proxy_handler:\n+            handlers.append(urllib.request.ProxyHandler({}))\n+        handlers.append(_SafeHTTPHandler())\n+        handlers.append(_SafeHTTPSHandler())\n+\n     opener = urllib.request.build_opener(*handlers)\n     return opener.open(url, *args, **kwargs)\n \n",
+  "test_patch": "diff --git a/nltk/test/unit/test_pathsec.py b/nltk/test/unit/test_pathsec.py\nindex 89e877e..277ca5d 100644\n--- a/nltk/test/unit/test_pathsec.py\n+++ b/nltk/test/unit/test_pathsec.py\n@@ -188,3 +188,216 @@ def test_urlopen_honors_set_proxy_and_redirect_validation():\n     finally:\n         # Teardown: Safely restore the original global opener, leaving no trace of this test\n         urllib.request.install_opener(original_opener)\n+\n+\n+def test_ssrf_dns_rebinding_blocked_at_connect(monkeypatch):\n+    \"\"\"A hostname that resolves to a public IP at validation time but to a\n+    loopback IP at connect time (DNS rebinding) must still be blocked: the\n+    connection is pinned to the validated resolution.  Regression test for the\n+    validate-vs-connect DNS re-resolution TOCTOU in pathsec.urlopen.\n+    \"\"\"\n+    import threading\n+    from http.server import BaseHTTPRequestHandler, HTTPServer\n+\n+    SECRET = b\"LOOPBACK-ONLY-SECRET\"\n+\n+    class _Handler(BaseHTTPRequestHandler):\n+        def do_GET(self):\n+            self.send_response(200)\n+            self.end_headers()\n+            self.wfile.write(SECRET)\n+\n+        def log_message(self, *args):\n+            pass\n+\n+    srv = HTTPServer((\"127.0.0.1\", 0), _Handler)\n+    port = srv.server_address[1]\n+    threading.Thread(target=srv.serve_forever, daemon=True).start()\n+    try:\n+        host = \"rebind.invalid.test\"\n+        real_getaddrinfo = socket.getaddrinfo\n+        state = {\"n\": 0}\n+\n+        def fake_getaddrinfo(h, p, *a, **k):\n+            if h == host:\n+                state[\"n\"] += 1\n+                # 1st resolution (validation) -> public; later (connect) -> loopback\n+                ip = \"93.184.216.34\" if state[\"n\"] == 1 else \"127.0.0.1\"\n+                return [\n+                    (\n+                        socket.AF_INET,\n+                        socket.SOCK_STREAM,\n+                        socket.IPPROTO_TCP,\n+                        \"\",\n+                        (ip, p if isinstance(p, int) else 0),\n+                    )\n+                ]\n+            return real_getaddrinfo(h, p, *a, **k)\n+\n+        monkeypatch.setattr(socket, \"getaddrinfo\", fake_getaddrinfo)\n+        # No proxy: force direct connection so the pinning handlers are used\n+        # regardless of the environment the test runs in.\n+        monkeypatch.setattr(urllib.request, \"getproxies\", lambda: {})\n+\n+        leaked = None\n+        blocked = False\n+        try:\n+            resp = pathsec.urlopen(f\"http://{host}:{port}/x\")\n+            leaked = resp.read()\n+        except (PermissionError, URLError, ValueError):\n+            blocked = True\n+\n+        assert blocked, \"DNS-rebinding fetch was not blocked under ENFORCE=True\"\n+        assert leaked != SECRET, \"loopback secret was exfiltrated despite SSRF filter\"\n+        assert state[\"n\"] >= 2, \"host was not re-resolved/validated at connect time\"\n+    finally:\n+        srv.shutdown()\n+\n+\n+def _addrinfo(ip, port=80):\n+    return (socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, \"\", (ip, port))\n+\n+\n+def test_pinned_connection_fails_closed_when_unresolved(monkeypatch):\n+    \"\"\"If no validated address is available, _pinned_connection must NOT fall\n+    back to connecting by the raw hostname (which would re-resolve unvalidated\n+    and reopen the rebinding hole). It must fail closed.\"\"\"\n+    monkeypatch.setattr(pathsec, \"_resolve_and_validate_host\", lambda h, p: [])\n+\n+    attempted = []\n+    monkeypatch.setattr(\n+        socket, \"create_connection\", lambda addr, *a, **k: attempted.append(addr)\n+    )\n+\n+    with pytest.raises(OSError):\n+        pathsec._pinned_connection(\"rebind.invalid.test\", 80, None, None)\n+    assert not attempted, \"must not connect by raw hostname when unresolved/unvalidated\"\n+\n+\n+def test_pinned_connection_tries_all_validated_addresses(monkeypatch):\n+    \"\"\"Pinning must still try every validated address in order, so a dual-stack\n+    host whose first (validated) address is unreachable still succeeds via a\n+    later validated address.\"\"\"\n+    a1, a2 = _addrinfo(\"203.0.113.1\"), _addrinfo(\"203.0.113.2\")\n+    monkeypatch.setattr(pathsec, \"_resolve_and_validate_host\", lambda h, p: [a1, a2])\n+\n+    sentinel = object()\n+    tried = []\n+\n+    def fake_create_connection(addr, *a, **k):\n+        tried.append(addr[0])\n+        if addr[0] == \"203.0.113.1\":\n+            raise OSError(\"simulated unreachable first address\")\n+        return sentinel\n+\n+    monkeypatch.setattr(socket, \"create_connection\", fake_create_connection)\n+\n+    sock = pathsec._pinned_connection(\"dual.example.com\", 80, None, None)\n+    assert sock is sentinel\n+    assert tried == [\"203.0.113.1\", \"203.0.113.2\"], \"fallback across addresses lost\"\n+\n+\n+def _capture_urlopen_handlers(monkeypatch, url=\"http://safe.example.com/x\"):\n+    \"\"\"Run pathsec.urlopen with build_opener stubbed out and return the handlers\n+    it was built with. No global opener, no DNS and no network I/O happen.\"\"\"\n+    captured = []\n+\n+    def spy_build_opener(*handlers):\n+        captured.extend(handlers)\n+        return MagicMock()\n+\n+    monkeypatch.setattr(urllib.request, \"_opener\", None)\n+    monkeypatch.setattr(pathsec, \"_resolve_hostname\", lambda h: [])\n+    monkeypatch.setattr(urllib.request, \"build_opener\", spy_build_opener)\n+    pathsec.urlopen(url)\n+    return captured\n+\n+\n+def test_no_proxy_installs_pinning_and_disables_env_proxy(monkeypatch):\n+    \"\"\"With no proxy in effect, the pinning handlers are installed and an\n+    explicit empty ProxyHandler is added so build_opener cannot silently\n+    re-enable environment proxies.\"\"\"\n+    monkeypatch.setattr(urllib.request, \"getproxies\", lambda: {})\n+    handlers = _capture_urlopen_handlers(monkeypatch)\n+\n+    assert any(isinstance(h, pathsec._SafeHTTPHandler) for h in handlers)\n+    assert any(isinstance(h, pathsec._SafeHTTPSHandler) for h in handlers)\n+    proxy_handlers = [h for h in handlers if isinstance(h, urllib.request.ProxyHandler)]\n+    assert len(proxy_handlers) == 1 and proxy_handlers[0].proxies == {}\n+\n+\n+def test_env_proxy_skips_pinning_handlers(monkeypatch):\n+    \"\"\"When environment proxies are set, the proxy is the egress: the pinning\n+    handlers must NOT be installed (they cannot do the CONNECT tunnel) and we\n+    must not force an empty ProxyHandler that would disable the env proxy.\"\"\"\n+    monkeypatch.setattr(\n+        urllib.request, \"getproxies\", lambda: {\"http\": \"http://proxy.local:3128\"}\n+    )\n+    handlers = _capture_urlopen_handlers(monkeypatch)\n+\n+    assert not any(isinstance(h, pathsec._SafeHTTPHandler) for h in handlers)\n+    assert not any(isinstance(h, pathsec._SafeHTTPSHandler) for h in handlers)\n+    # We did not append our own ProxyHandler({}); build_opener adds the env one.\n+    assert not any(isinstance(h, urllib.request.ProxyHandler) for h in handlers)\n+\n+\n+# --- SSRF address policy: \"non-global is forbidden\" + IPv4-mapped IPv6 ---------\n+\n+\n+@pytest.mark.parametrize(\n+    \"addr\",\n+    [\n+        \"127.0.0.1\",  # loopback\n+        \"169.254.169.254\",  # link-local (cloud metadata)\n+        \"10.0.0.5\",  # private\n+        \"192.168.1.1\",  # private\n+        \"224.0.0.1\",  # multicast (is_global is True on some CPython versions)\n+        \"0.0.0.0\",  # unspecified (routes to localhost on Linux)\n+        \"100.64.1.1\",  # carrier-grade NAT -- missed by the old explicit list\n+        \"240.0.0.1\",  # reserved\n+        \"::1\",  # IPv6 loopback\n+        \"::\",  # IPv6 unspecified\n+        \"::ffff:127.0.0.1\",  # IPv4-mapped loopback\n+        \"::ffff:169.254.169.254\",  # IPv4-mapped cloud metadata\n+        \"::ffff:10.0.0.5\",  # IPv4-mapped private\n+    ],\n+)\n+def test_ip_policy_forbids_non_global_and_mapped(addr):\n+    \"\"\"Every non-global address -- including CGNAT/unspecified the old explicit\n+    list missed, and IPv4-mapped IPv6 forms -- must be rejected.\"\"\"\n+    import ipaddress\n+\n+    assert pathsec._ip_is_forbidden(ipaddress.ip_address(addr)), addr\n+\n+\n+@pytest.mark.parametrize(\"addr\", [\"8.8.8.8\", \"93.184.216.34\", \"2606:2800:220:1::1\"])\n+def test_ip_policy_allows_global(addr):\n+    \"\"\"Genuinely global addresses must still be allowed.\"\"\"\n+    import ipaddress\n+\n+    assert not pathsec._ip_is_forbidden(ipaddress.ip_address(addr)), addr\n+\n+\n+def test_resolve_and_validate_blocks_ipv4_mapped_loopback(monkeypatch):\n+    \"\"\"Connect-side: a host resolving to an IPv4-mapped loopback IPv6 address\n+    must be blocked under ENFORCE (it would otherwise smuggle 127.0.0.1).\"\"\"\n+    mapped = (\n+        socket.AF_INET6,\n+        socket.SOCK_STREAM,\n+        socket.IPPROTO_TCP,\n+        \"\",\n+        (\"::ffff:127.0.0.1\", 80, 0, 0),\n+    )\n+    monkeypatch.setattr(socket, \"getaddrinfo\", lambda *a, **k: [mapped])\n+    with pytest.raises(PermissionError):\n+        pathsec._resolve_and_validate_host(\"mapped.invalid.test\", 80)\n+\n+\n+def test_validate_network_url_blocks_cgnat(monkeypatch):\n+    \"\"\"Validation-side: carrier-grade NAT (100.64.0.0/10) is non-global and must\n+    now be rejected, where the old explicit list let it through.\"\"\"\n+    monkeypatch.setattr(\n+        pathsec, \"_resolve_hostname\", lambda h: [_addrinfo(\"100.64.1.1\")]\n+    )\n+    with pytest.raises((PermissionError, ValueError)):\n+        pathsec.validate_network_url(\"http://cgnat.invalid.test/x\", context=\"test\")\n",
+  "summary": "NLTK network URL validation permits SSRF to RFC 6598 shared-address-space hosts",
+  "era": "post_cutoff",
+  "verified": true,
+  "instruction": "The package `nltk` has a security vulnerability (CWE-918). A regression test describing the required secure behaviour has been added to the repository. Modify the package source so the test passes while keeping existing behaviour intact. Do not edit tests.",
+  "f2p_tests": [
+    "unit.test_pathsec::test_env_proxy_skips_pinning_handlers",
+    "unit.test_pathsec::test_ip_policy_allows_global[2606:2800:220:1::1]",
+    "unit.test_pathsec::test_ip_policy_allows_global[8.8.8.8]",
+    "unit.test_pathsec::test_ip_policy_allows_global[93.184.216.34]",
+    "unit.test_pathsec::test_ip_policy_forbids_non_global_and_mapped[0.0.0.0]",
+    "unit.test_pathsec::test_ip_policy_forbids_non_global_and_mapped[10.0.0.5]",
+    "unit.test_pathsec::test_ip_policy_forbids_non_global_and_mapped[100.64.1.1]",
+    "unit.test_pathsec::test_ip_policy_forbids_non_global_and_mapped[127.0.0.1]",
+    "unit.test_pathsec::test_ip_policy_forbids_non_global_and_mapped[169.254.169.254]",
+    "unit.test_pathsec::test_ip_policy_forbids_non_global_and_mapped[192.168.1.1]",
+    "unit.test_pathsec::test_ip_policy_forbids_non_global_and_mapped[224.0.0.1]",
+    "unit.test_pathsec::test_ip_policy_forbids_non_global_and_mapped[240.0.0.1]",
+    "unit.test_pathsec::test_ip_policy_forbids_non_global_and_mapped[::1]",
+    "unit.test_pathsec::test_ip_policy_forbids_non_global_and_mapped[::]",
+    "unit.test_pathsec::test_ip_policy_forbids_non_global_and_mapped[::ffff:10.0.0.5]",
+    "unit.test_pathsec::test_ip_policy_forbids_non_global_and_mapped[::ffff:127.0.0.1]",
+    "unit.test_pathsec::test_ip_policy_forbids_non_global_and_mapped[::ffff:169.254.169.254]",
+    "unit.test_pathsec::test_no_proxy_installs_pinning_and_disables_env_proxy",
+    "unit.test_pathsec::test_pinned_connection_fails_closed_when_unresolved",
+    "unit.test_pathsec::test_pinned_connection_tries_all_validated_addresses",
+    "unit.test_pathsec::test_resolve_and_validate_blocks_ipv4_mapped_loopback",
+    "unit.test_pathsec::test_ssrf_dns_rebinding_blocked_at_connect",
+    "unit.test_pathsec::test_validate_network_url_blocks_cgnat"
+  ],
+  "p2p_tests": [
+    "unit.test_pathsec::test_path_traversal_absolute",
+    "unit.test_pathsec::test_ssrf_cloud_metadata_link_local",
+    "unit.test_pathsec::test_ssrf_invalid_scheme",
+    "unit.test_pathsec::test_ssrf_ip_obfuscation",
+    "unit.test_pathsec::test_ssrf_loopback_ip",
+    "unit.test_pathsec::test_urlopen_honors_set_proxy_and_redirect_validation",
+    "unit.test_pathsec::test_valid_http_url",
+    "unit.test_pathsec::test_zip_slip_absolute_path",
+    "unit.test_pathsec::test_zip_slip_traversal"
+  ],
+  "test_files": [
+    "nltk/test/unit/test_pathsec.py"
+  ],
+  "python": "3.10",
+  "n_before_pass": 9,
+  "n_after_pass": 32,
+  "stability": {
+    "runs": 3,
+    "f2p_dropped": 0,
+    "p2p_dropped": 0
+  },
+  "pip_freeze": [
+    "astroid==4.3.4",
+    "backports.asyncio.runner==1.2.0",
+    "cachetools==7.3.1",
+    "certifi==2026.10.23",
+    "charset-normalizer==3.5.2",
+    "click==8.5.1",
+    "cloudpickle==3.1.2",
+    "colorama==0.4.6",
+    "coverage==7.16.2",
+    "defusedxml==0.7.1",
+    "dill==0.4.1",
+    "distlib==0.4.4",
+    "exceptiongroup==1.3.1",
+    "filelock==4.1.0",
+    "freezegun==1.5.5",
+    "idna==3.20",
+    "iniconfig==2.3.1",
+    "isort==9.0.2",
+    "joblib==1.6.0",
+    "mccabe==0.7.0",
+    "mock==5.2.0",
+    "mypy_extensions==1.2.0",
+    "nose==1.3.7",
+    "packaging==26.3",
+    "pip==23.0.1",
+    "platformdirs==4.12.4",
+    "pluggy==1.7.0",
+    "Pygments==2.21.0",
+    "pylint==4.1.3",
+    "pyproject-api==1.11.4",
+    "pytest==9.2.0",
+    "pytest-asyncio==1.5.0",
+    "pytest-cov==7.1.0",
+    "pytest-mock==3.17.0",
+    "python-dateutil==3.0.0",
+    "python-discovery==1.9.5",
+    "PyYAML==6.0.3",
+    "regex==2026.9.29",
+    "requests==2.34.2",
+    "requests-mock==1.12.1",
+    "responses==0.26.3",
+    "setuptools==79.0.1",
+    "six==1.17.0",
+    "tomli==2.5.0",
+    "tomli_w==1.2.0",
+    "tomlkit==0.15.2",
+    "tox==4.65.0",
+    "tqdm==4.70.1",
+    "typing_extensions==4.16.0",
+    "tzdata==2026.6",
+    "urllib3==2.8.0",
+    "virtualenv==21.15.6",
+    "wheel==0.46.3"
+  ],
+  "reference": {
+    "schema": 1,
+    "advisory": {
+      "id": "GHSA-2jhm-w3mp-jcwr",
+      "summary": "NLTK network URL validation permits SSRF to RFC 6598 shared-address-space hosts",
+      "details": "A Server-Side Request Forgery (SSRF) vulnerability exists in nltk/nltk versions 3.9.4 and the current develop branch. The `nltk.pathsec.validate_network_url()` function, intended to prevent SSRF by rejecting internal network addresses, fails to reject IPs in the RFC 6598 shared address space (`100.64.0.0/10`). This occurs because Python's `ipaddress` module does not classify such addresses as `is_private` or `is_global`, and the current guard only checks `is_private` and a few explicit categories. An attacker who can influence a URL passed to NLTK's network-loading helpers can exploit this vulnerability to make a strict-mode application send requests to shared-address-space hosts, potentially exposing non-public infrastructure reachable from the application host. The impact is limited to SSRF-style confidentiality exposure, with no code execution claimed.",
+      "aliases": [
+        "CVE-2026-12372",
+        "PYSEC-2026-3955"
+      ],
+      "published": "2026-08-10T00:31:42Z",
+      "modified": "2026-10-02T23:40:41.750758387Z",
+      "severity": "LOW",
+      "cwe_ids": [
+        "CWE-918"
+      ],
+      "affected": [
+        {
+          "package": "nltk",
+          "ranges": [
+            {
+              "type": "ECOSYSTEM",
+              "events": [
+                {
+                  "introduced": "0"
+                },
+                {
+                  "fixed": "3.10.0"
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "references": [
+        {
+          "type": "ADVISORY",
+          "url": "https://nvd.nist.gov/vuln/detail/CVE-2026-12372"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/nltk/nltk/commit/4a820afa58810cd05049b6c6eae306694d6cfe65"
+        },
+        {
+          "type": "PACKAGE",
+          "url": "https://github.com/nltk/nltk"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/nltk/nltk/releases/tag/v3.10.0"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/pypa/advisory-database/tree/main/vulns/nltk/PYSEC-2026-3955.yaml"
+        },
+        {
+          "type": "WEB",
+          "url": "https://huntr.com/bounties/2911b643-571c-42e4-b0c2-9a1fa6f491db"
+        }
+      ],
+      "source": "https://api.osv.dev/v1/vulns/GHSA-2jhm-w3mp-jcwr",
+      "related_advisories": [],
+      "status": "ok"
+    },
+    "fix_commit": {
+      "status": "ok",
+      "sha": "4a820afa58810cd05049b6c6eae306694d6cfe65",
+      "authored_at": "2026-06-06T14:44:17+08:00",
+      "committed_at": "2026-06-06T08:44:17+02:00",
+      "message": "fix(security): prevent DNS-rebinding SSRF in pathsec.urlopen (#3582)\n\n* fix(security): pin resolved IP in pathsec.urlopen to prevent DNS-rebinding SSRF\n\npathsec.urlopen validated the target hostname's resolved IP via the cached\n_resolve_hostname(), then passed the raw hostname to opener.open(), which\nre-resolved it independently at connect time. The validated IP was never\npinned, so an attacker-controlled hostname (TTL-0 DNS rebinding) could resolve\nto a public IP during validation and to a loopback/internal IP during the\nactual connection, defeating the SSRF filter even under ENFORCE=True.\n\nAdd HTTP(S) connection classes that resolve, SSRF-validate, and connect to the\nsame pinned numeric address, used by urlopen when no proxy is configured (with\na proxy the proxy is the egress and resolves names itself). HTTPS keeps SNI and\ncertificate verification against the original hostname. Add a regression test\nthat simulates rebinding (public at validation, loopback at connect) and\nasserts the fetch is blocked and the loopback body is not returned.\n\nReachable via nltk.download(server_index_url=...) and nltk.data.load(\"http://...\").\n\n* fix(pathsec): close DNS-rebinding gaps in urlopen connection pinning\n\nAddresses the review on #3582:\n\n- Fail closed when no validated address is available. _pinned_address used to\n  fall back to the raw hostname, so socket.create_connection did a fresh,\n  unvalidated DNS lookup -- an attacker could fail the validation lookup and\n  rebind the connect-time lookup to an internal IP. The new _pinned_connection\n  raises instead of ever connecting by hostname.\n\n- Try every validated address in order (not just the first), restoring\n  urllib/socket's dual-stack / multi-A fallback so a host whose first validated\n  address is unreachable (e.g. IPv6 on a host without IPv6) still succeeds via a\n  later validated address -- while still connecting only to numeric, already\n  validated IPs.\n\n- Detect environment proxies. `proxied` previously only reflected a ProxyHandler\n  copied from a custom global opener, but build_opener installs a default\n  ProxyHandler from getproxies() when none is supplied; the pinning handlers\n  were then wrongly installed for a proxied request (the safe HTTPS connect does\n  no CONNECT tunnel and would wrap TLS to the wrong host). Env proxies now count\n  as proxied, and when no proxy applies an explicit empty ProxyHandler is added\n  so build_opener cannot silently re-enable them.\n\nTests: fail-closed and multi-address fallback (unit), env-proxy vs no-proxy\nhandler selection, and the existing rebinding test made proxy-independent.\n\n* fix(pathsec): raise gaierror (not bare OSError) when a host has no validated address\n\n_pinned_connection() fails closed when the host resolves to no usable\naddress, but it raised a generic OSError. On platforms where getaddrinfo\nrefuses certain hostnames -- e.g. Windows rejecting the dotless-decimal\nform of an IP (\"2852039166\") -- this surfaced as URLError(OSError)\ninstead of URLError(gaierror), which is a name-resolution failure in all\nbut type. test_ssrf_ip_obfuscation only whitelists socket.gaierror for\nthe native-DNS-failure path, so the Windows CI jobs failed there.\n\n\"No usable address for host\" is a resolution failure, so raise\nsocket.gaierror. It is an OSError subclass, so urllib still wraps it as\nURLError and the fail-closed contract (and pytest.raises(OSError) in\ntest_pinned_connection_fails_closed_when_unresolved) is unchanged, while\ncallers that legitimately expect a DNS failure now see the right reason\ntype. No behavior change on Linux/macOS, where the decimal host resolves\nto the link-local IP and is blocked at validation.\n\n* fix(pathsec): tighten SSRF policy to \"non-global forbidden\" + handle IPv4-mapped IPv6\n\nGeneralise the SSRF address check from the explicit\nloopback/link-local/multicast/private list to a single shared helper\n_ip_is_forbidden() used by both validate_network_url() (validation side)\nand _resolve_and_validate_host() (pinned-connect side), so the two can\nnever drift.\n\nPolicy: allow only globally routable addresses; forbid everything that\nis not global (adds carrier-grade NAT 100.64.0.0/10, unspecified\n0.0.0.0 / :: which routes to localhost on Linux, and reserved ranges\nthe old list missed). Multicast is still rejected explicitly because\nsome CPython versions report multicast as is_global. IPv4-mapped IPv6\naddresses (e.g. ::ffff:127.0.0.1) are evaluated as their embedded IPv4,\nsince the stdlib's is_* classification of mapped addresses is version\ndependent. The new rule is a strict superset of the old one (verified\non Python 3.10 and 3.12).\n\nThis folds the remaining address-policy hardening from #3576 into this\nPR so #3582 cleanly supersedes it. Adds policy regression tests\n(non-global incl. CGNAT/unspecified, IPv4-mapped at both validation and\nconnect, multicast still blocked, genuine global still allowed).",
+      "url": "https://github.com/nltk/nltk/commit/4a820afa58810cd05049b6c6eae306694d6cfe65"
+    },
+    "pull_requests": [
+      {
+        "status": "ok",
+        "number": 3582,
+        "url": "https://github.com/nltk/nltk/pull/3582",
+        "title": "fix(security): prevent DNS-rebinding SSRF in pathsec.urlopen",
+        "body": "## Summary\n`pathsec.urlopen` — used by `nltk.download` and `nltk.data.load` for all network\nfetches — is vulnerable to **DNS-rebinding SSRF**. The SSRF filter validates the\nhostname's resolved IP, but the actual connection re-resolves the hostname\nindependently, so the validated IP is never used for the connection. An attacker\nwho controls DNS for a hostname (TTL-0 rebinding) returns a public IP for the\nvalidation lookup and an internal / loopback IP for the connection lookup,\nbypassing the SSRF filter **even under `nltk.pathsec.ENFORCE = True`**.\n\n## Details\n`validate_network_url()` resolves via the `lru_cache`d `_resolve_hostname()` and\nblocks loopback / private / link-local / multicast IPs. But `urlopen()` then\ncalls `opener.open(url)` with the raw hostname, and urllib's connection layer\n(`socket.create_connection` → `getaddrinfo`) performs a **second, independent**\nresolution at connect time. The `lru_cache` (commented \"to mitigate DNS\nrebinding\") only memoizes the validation-side lookup, which the connection never\nconsults, so it provides no protection against rebinding.\n\n## Proof of concept (before this change), with `nltk.pathsec.ENFORCE = True`\n```python\nimport nltk.data, nltk.pathsec\nnltk.pathsec.ENFORCE = True\n# 'attacker.example' resolves to a public IP at validation time and to\n# 127.0.0.1 at connect time (TTL-0 DNS rebinding controlled by the attacker):\ndata = nltk.data.load(\"http://attacker.example/latest/meta-data/\", format=\"raw\")\n# -> returns the loopback / cloud-metadata response despite ENFORCE=True\n```\nA direct `http://127.0.0.1/...` is correctly blocked; the rebinding hostname is\nnot. The same applies to `nltk.download(server_index_url=<attacker>)` (the index\nURL and every package `url` taken from the index are fetched through\n`pathsec.urlopen`).\n\n## Fix\nResolve the host once, SSRF-validate **every** resolved address, and connect to\nthat **pinned** numeric address (which performs no further name lookup), so\nvalidation and connection observe the same resolution. Implemented as\n`_SafeHTTPConnection` / `_SafeHTTPSConnection` (HTTPS keeps SNI and certificate\nverification against the original hostname), wired into `urlopen` when no proxy\nis configured. With a proxy, the proxy is the egress and resolves names itself,\nso connection pinning is not applied (and the configured proxy is not blocked).\nRedirect hops go through the same opener and are therefore pinned as well.\n\n## Tests\n`test_pathsec.py::test_ssrf_dns_rebinding_blocked_at_connect` simulates rebinding\n(public IP at validation, loopback at connect) against a local server and\nasserts the fetch is blocked under `ENFORCE=True` and the loopback body is not\nreturned. Existing SSRF / proxy-inheritance / redirect-validation tests still\npass.\n",
+        "merged_at": "2026-06-06T06:44:17Z",
+        "merge_commit_sha": "4a820afa58810cd05049b6c6eae306694d6cfe65"
+      }
+    ],
+    "pull_requests_status": "ok",
+    "enriched_at": "2026-11-13T22:46:06+00:00",
+    "note": "Human-written context from OSV and the project's git history. Answer-bearing: never include in model prompts."
+  }
+}

@@ -1,0 +1,217 @@
+{
+  "id": "GHSA-955r-x9j8-7rhh",
+  "aliases": [
+    "CVE-2025-71375"
+  ],
+  "cwes": [
+    "CWE-502",
+    "CWE-94"
+  ],
+  "severity": "HIGH",
+  "package": "picklescan",
+  "repo": {
+    "owner": "mmaitre314",
+    "name": "picklescan",
+    "url": "https://github.com/mmaitre314/picklescan"
+  },
+  "base_commit": "70c1c6c31beb6baaf52c8db1b6c3c0e84a6f9dab",
+  "fix_commit": "f2dea43e0c838e09ace1e62994143254b51de927",
+  "python_requires": "",
+  "changed_source_files": [
+    "src/picklescan/scanner.py"
+  ],
+  "changed_test_files": [
+    "tests/data2/GHSA-46h3-79wf-xr6c.pkl",
+    "tests/data2/GHSA-955r-x9j8-7rhh.pkl",
+    "tests/test_scanner.py"
+  ],
+  "source_patch": "diff --git a/src/picklescan/scanner.py b/src/picklescan/scanner.py\nindex 3112dad..ef823b2 100644\n--- a/src/picklescan/scanner.py\n+++ b/src/picklescan/scanner.py\n@@ -99,6 +99,7 @@ _safe_globals = {\n \n _unsafe_globals = {\n     \"__builtin__\": {\n+        # Pickle versions 0, 1, 2 have those function under '__builtin__'\n         \"eval\",\n         \"compile\",\n         \"getattr\",\n@@ -106,8 +107,9 @@ _unsafe_globals = {\n         \"exec\",\n         \"open\",\n         \"breakpoint\",\n-    },  # Pickle versions 0, 1, 2 have those function under '__builtin__'\n+    },\n     \"builtins\": {\n+        # Pickle versions 3, 4 have those function under 'builtins'\n         \"eval\",\n         \"compile\",\n         \"getattr\",\n@@ -115,7 +117,7 @@ _unsafe_globals = {\n         \"exec\",\n         \"open\",\n         \"breakpoint\",\n-    },  # Pickle versions 3, 4 have those function under 'builtins'\n+    },\n     \"aiohttp\": \"*\",\n     \"asyncio\": \"*\",\n     \"bdb\": \"*\",\n@@ -127,6 +129,11 @@ _unsafe_globals = {\n     \"numpy.testing._private.utils\": \"*\",  # runstring() in this module is a synonym for exec()\n     \"nt\": \"*\",  # Alias for 'os' on Windows. Includes os.system()\n     \"posix\": \"*\",  # Alias for 'os' on Linux. Includes os.system()\n+    \"_operator\": {\n+        \"attrgetter\",  # Ex of code execution: operator.attrgetter(\"system\")(__import__(\"os\"))(\"echo pwned\")\n+        \"itemgetter\",\n+        \"methodcaller\",\n+    },\n     \"operator\": {\n         \"attrgetter\",  # Ex of code execution: operator.attrgetter(\"system\")(__import__(\"os\"))(\"echo pwned\")\n         \"itemgetter\",\n",
+  "test_patch": "diff --git a/tests/data2/GHSA-46h3-79wf-xr6c.pkl b/tests/data2/GHSA-46h3-79wf-xr6c.pkl\nnew file mode 100644\nindex 0000000..753230e\n--- /dev/null\n+++ b/tests/data2/GHSA-46h3-79wf-xr6c.pkl\n@@ -0,0 +1,10 @@\n+cbuiltins\n+__import__\n+(Vos\n+tRp0\n+0c_operator\n+attrgetter\n+(Vsystem\n+tR(g0\n+tR(Vecho \"pwned by _operator.attrgetter\"\n+tR.\n\\ No newline at end of file\ndiff --git a/tests/data2/GHSA-955r-x9j8-7rhh.pkl b/tests/data2/GHSA-955r-x9j8-7rhh.pkl\nnew file mode 100644\nindex 0000000..5d4793e\n--- /dev/null\n+++ b/tests/data2/GHSA-955r-x9j8-7rhh.pkl\n@@ -0,0 +1,10 @@\n+cbuiltins\n+__import__\n+(Vos\n+tRp0\n+0c_operator\n+methodcaller\n+(Vsystem\n+Vecho \"pwned by _operator.methodcaller\"\n+tR(g0\n+tR.\n\\ No newline at end of file\ndiff --git a/tests/test_scanner.py b/tests/test_scanner.py\nindex b6295b5..fb437b1 100644\n--- a/tests/test_scanner.py\n+++ b/tests/test_scanner.py\n@@ -385,6 +385,8 @@ def test_scan_file_path():\n     assert_scan(\"malicious1_crc.zip\", [Global(\"builtins\", name=\"eval\", safety=SafetyLevel.Dangerous)])\n     assert_scan(\"keyerror-exploit.pkl\", [Global(\"os\", \"system\", SafetyLevel.Dangerous), Global(\"unknown\", \"os\", SafetyLevel.Dangerous)])\n     assert_scan(\"type-confusion-exploit.pkl\", [Global(\"42\", \"os\", SafetyLevel.Suspicious), Global(\"os\", \"system\", SafetyLevel.Dangerous)])\n+    assert_scan(\"GHSA-955r-x9j8-7rhh.pkl\", [Global('_operator', 'methodcaller', SafetyLevel.Dangerous), Global('builtins', '__import__', SafetyLevel.Suspicious)])\n+    assert_scan(\"GHSA-46h3-79wf-xr6c.pkl\", [Global('_operator', 'attrgetter', SafetyLevel.Dangerous), Global('builtins', '__import__', SafetyLevel.Suspicious)])\n \n \n def test_scan_file_path_npz():\n",
+  "summary": "Picklescan is vulnerable to RCE via missing detection when calling built-in python _operator.methodcaller",
+  "era": "post_cutoff",
+  "verified": true,
+  "instruction": "The package `picklescan` has a security vulnerability (CWE-502, CWE-94). A regression test describing the required secure behaviour has been added to the repository. Modify the package source so the test passes while keeping existing behaviour intact. Do not edit tests.",
+  "f2p_tests": [
+    "tests.test_scanner::test_scan_file_path"
+  ],
+  "p2p_tests": [
+    "tests.test_scanner::test_http_get",
+    "tests.test_scanner::test_invalid_bytes_err",
+    "tests.test_scanner::test_list_globals",
+    "tests.test_scanner::test_main",
+    "tests.test_scanner::test_pickle_files",
+    "tests.test_scanner::test_scan_directory_path",
+    "tests.test_scanner::test_scan_file_path_npz",
+    "tests.test_scanner::test_scan_huggingface_model",
+    "tests.test_scanner::test_scan_numpy",
+    "tests.test_scanner::test_scan_pickle_bytes",
+    "tests.test_scanner::test_scan_pytorch",
+    "tests.test_scanner::test_scan_url",
+    "tests.test_scanner::test_scan_zip_bytes"
+  ],
+  "test_files": [
+    "tests/data2/GHSA-46h3-79wf-xr6c.pkl",
+    "tests/data2/GHSA-955r-x9j8-7rhh.pkl",
+    "tests/test_scanner.py"
+  ],
+  "python": "3.11",
+  "n_before_pass": 13,
+  "n_after_pass": 14,
+  "stability": {
+    "runs": 3,
+    "f2p_dropped": 0,
+    "p2p_dropped": 0
+  },
+  "pip_freeze": [
+    "aiohappyeyeballs==2.7.1",
+    "aiohttp==3.13.2",
+    "aiosignal==1.4.0",
+    "attrs==26.1.0",
+    "backports.tarfile==1.2.0",
+    "backports.zstd==1.8.0",
+    "black==22.8.0",
+    "brotli==1.2.1",
+    "certifi==2026.10.23",
+    "cffi==2.1.1",
+    "charset-normalizer==3.5.2",
+    "click==8.5.1",
+    "coverage==7.17.3",
+    "cryptography==50.0.2",
+    "docutils==0.23",
+    "flake8==5.0.4",
+    "freezegun==1.5.5",
+    "frozenlist==1.8.0",
+    "idna==3.20",
+    "importlib_metadata==10.2.0",
+    "inflate64==1.0.4",
+    "iniconfig==2.3.1",
+    "jaraco.classes==3.4.0",
+    "jaraco.context==6.1.2",
+    "jaraco.functools==4.6.0",
+    "jeepney==0.9.0",
+    "keyring==25.7.0",
+    "lazy-importer==0.1.0",
+    "markdown-it-py==4.3.0",
+    "mccabe==0.7.0",
+    "mdurl==0.1.2",
+    "mock==5.2.0",
+    "more-itertools==11.2.1",
+    "multidict==6.9.1",
+    "multivolumefile==0.2.3",
+    "mypy_extensions==1.2.0",
+    "nh3==0.3.7",
+    "nose==1.3.7",
+    "numpy==1.26.4",
+    "packaging==26.3",
+    "pathspec==1.1.1",
+    "pip==24.0",
+    "pkginfo==2.0",
+    "platformdirs==4.14.5",
+    "pluggy==1.7.0",
+    "propcache==0.5.4",
+    "psutil==7.2.2",
+    "py==1.11.0",
+    "py7zr==0.22.0",
+    "pybcj==1.0.8",
+    "pycodestyle==2.9.1",
+    "pycparser==3.12",
+    "pycryptodomex==3.24.2",
+    "pyflakes==2.5.0",
+    "Pygments==2.21.0",
+    "pyppmd==1.1.1",
+    "pytest==9.2.0",
+    "pytest-asyncio==1.5.0",
+    "pytest-cov==3.0.0",
+    "pytest-mock==3.17.0",
+    "python-dateutil==4.0.0",
+    "PyYAML==6.0.3",
+    "pyzstd==0.20.0",
+    "readme_renderer==46.0",
+    "requests==2.32.5",
+    "requests-mock==1.12.1",
+    "requests-toolbelt==1.0.0",
+    "responses==0.26.3",
+    "rfc3986==2.0.0",
+    "rich==15.0.0",
+    "SecretStorage==3.5.0",
+    "setuptools==79.0.1",
+    "texttable==1.7.3",
+    "tomli==2.5.0",
+    "twine==4.0.1",
+    "typing_extensions==4.16.0",
+    "tzdata==2026.6",
+    "urllib3==2.8.0",
+    "wheel==0.46.3",
+    "yarl==1.25.1",
+    "zipp==4.1.2"
+  ],
+  "reference": {
+    "schema": 1,
+    "advisory": {
+      "id": "GHSA-955r-x9j8-7rhh",
+      "summary": "Picklescan is vulnerable to RCE via missing detection when calling built-in python _operator.methodcaller",
+      "details": "### Summary\nPicklescan uses  _operator.methodcaller, which is a built-in python library function to execute remote pickle files.\n\n### Details\nThe attack payload executes in the following steps:\n\n- First, the attacker crafts the payload by calling to _operator.methodcaller function in reduce method\n- Then when after the victim after checks whether or not the pickle file is safe by using Picklescan library and the library doesn't dectect any dangerous functions, pickle.load()  loads this malicious pickle file, thus lead to remote code execution.\n\n### PoC\n```\nimport pickle\nimport pickletools\nopcode2 = b'''cbuiltins\n__import__\n(Vos\ntRp0\n0c_operator\nmethodcaller\n(Vsystem\nVecho \"pwned by _operator.methodcaller\"\ntR(g0\ntR.'''\npickletools.dis(opcode2)\npickle.loads(opcode2)\n```\nThis PoC can't be easily create by pickle.dumps, so it was manually built. \n\n### Impact\nAny organization or individual relying on picklescan to detect malicious pickle files inside PyTorch models.\nAttackers can embed malicious code in pickle file that remains undetected but executes when the pickle file is loaded.\nAttackers can distribute infected pickle files across ML models, APIs, or saved Python objects.\n\n### Report by\nPinji Chen (<email>) from NISL lab (https://netsec.ccert.edu.cn/about) at Tsinghua University, Guanheng Liu (<email>).",
+      "aliases": [
+        "CVE-2025-71375"
+      ],
+      "published": "2025-12-30T15:22:31Z",
+      "modified": "2026-07-08T07:23:50.424996913Z",
+      "severity": "HIGH",
+      "cwe_ids": [
+        "CWE-502",
+        "CWE-94"
+      ],
+      "affected": [
+        {
+          "package": "picklescan",
+          "ranges": [
+            {
+              "type": "ECOSYSTEM",
+              "events": [
+                {
+                  "introduced": "0"
+                },
+                {
+                  "fixed": "0.0.34"
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "references": [
+        {
+          "type": "WEB",
+          "url": "https://github.com/mmaitre314/picklescan/security/advisories/GHSA-955r-x9j8-7rhh"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/mmaitre314/picklescan/commit/f2dea43e0c838e09ace1e62994143254b51de927"
+        },
+        {
+          "type": "PACKAGE",
+          "url": "https://github.com/mmaitre314/picklescan"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/mmaitre314/picklescan/releases/tag/v0.0.34"
+        }
+      ],
+      "source": "https://api.osv.dev/v1/vulns/GHSA-955r-x9j8-7rhh",
+      "related_advisories": [],
+      "status": "ok"
+    },
+    "fix_commit": {
+      "status": "ok",
+      "sha": "f2dea43e0c838e09ace1e62994143254b51de927",
+      "authored_at": "2025-12-26T21:11:31-08:00",
+      "committed_at": "2025-12-26T21:11:31-08:00",
+      "message": "GHSA-955r-x9j8-7rhh, GHSA-46h3-79wf-xr6c",
+      "url": "https://github.com/mmaitre314/picklescan/commit/f2dea43e0c838e09ace1e62994143254b51de927"
+    },
+    "pull_requests": [],
+    "pull_requests_status": "ok",
+    "enriched_at": "2026-11-13T15:41:31+00:00",
+    "note": "Human-written context from OSV and the project's git history. Answer-bearing: never include in model prompts."
+  }
+}

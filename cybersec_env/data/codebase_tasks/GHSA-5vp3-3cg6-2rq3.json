@@ -1,0 +1,261 @@
+{
+  "id": "GHSA-5vp3-3cg6-2rq3",
+  "aliases": [
+    "CVE-2026-5389"
+  ],
+  "cwes": [
+    "CWE-79",
+    "CWE-80"
+  ],
+  "severity": "HIGH",
+  "package": "justhtml",
+  "repo": {
+    "owner": "EmilStenstrom",
+    "name": "justhtml",
+    "url": "https://github.com/EmilStenstrom/justhtml"
+  },
+  "base_commit": "c5185651a443fb806343e6e5b081b49bab588d21",
+  "fix_commit": "f35f8f723c713bd8f912d86e9ec6881275ff5af9",
+  "python_requires": ">=3.10",
+  "changed_source_files": [
+    "src/justhtml/node.py"
+  ],
+  "changed_test_files": [
+    "tests/test_node.py"
+  ],
+  "source_patch": "diff --git a/src/justhtml/node.py b/src/justhtml/node.py\nindex 5e87b79..c926d97 100644\n--- a/src/justhtml/node.py\n+++ b/src/justhtml/node.py\n@@ -34,6 +34,17 @@ def _markdown_code_span(s: str | None) -> str:\n     if s is None:\n         s = \"\"\n     # Use a backtick fence longer than any run of backticks inside.\n+    fence = _markdown_backtick_fence(s, minimum=1)\n+    # CommonMark requires a space if the content starts/ends with backticks.\n+    needs_space = s.startswith(\"`\") or s.endswith(\"`\")\n+    if needs_space:\n+        return f\"{fence} {s} {fence}\"\n+    return f\"{fence}{s}{fence}\"\n+\n+\n+def _markdown_backtick_fence(s: str | None, *, minimum: int) -> str:\n+    if s is None:\n+        s = \"\"\n     longest = 0\n     run = 0\n     for ch in s:\n@@ -43,12 +54,7 @@ def _markdown_code_span(s: str | None) -> str:\n                 longest = run\n         else:\n             run = 0\n-    fence = \"`\" * (longest + 1)\n-    # CommonMark requires a space if the content starts/ends with backticks.\n-    needs_space = s.startswith(\"`\") or s.endswith(\"`\")\n-    if needs_space:\n-        return f\"{fence} {s} {fence}\"\n-    return f\"{fence}{s}{fence}\"\n+    return \"`\" * max(minimum, longest + 1)\n \n \n def _markdown_link_destination(url: str) -> str:\n@@ -936,13 +942,14 @@ def _to_markdown_walk(\n                 if current_in_link:\n                     current_builder.raw(_markdown_code_span(code))\n                 else:\n+                    fence = _markdown_backtick_fence(code, minimum=3)\n                     current_builder.ensure_newlines(2 if current_builder._buf else 0)\n-                    current_builder.raw(\"```\")\n+                    current_builder.raw(fence)\n                     current_builder.newline(1)\n                     if code:\n                         current_builder.raw(code.rstrip(\"\\n\"))\n                         current_builder.newline(1)\n-                    current_builder.raw(\"```\")\n+                    current_builder.raw(fence)\n                     current_builder.ensure_newlines(2)\n                 continue\n \n",
+  "test_patch": "diff --git a/tests/test_node.py b/tests/test_node.py\nindex 737e8a3..c0daf56 100644\n--- a/tests/test_node.py\n+++ b/tests/test_node.py\n@@ -8,6 +8,7 @@ from justhtml.node import (\n     Node,\n     Template,\n     Text,\n+    _markdown_backtick_fence,\n     _markdown_code_span,\n     _markdown_link_destination,\n     _MarkdownBuilder,\n@@ -557,6 +558,12 @@ class TestNode(unittest.TestCase):\n         # Exercise backtick runs that don't increase the longest run.\n         assert _markdown_code_span(\"a`b`\") == \"`` a`b` ``\"\n \n+    def test_markdown_backtick_fence_helper_edge_cases(self):\n+        assert _markdown_backtick_fence(None, minimum=3) == \"```\"\n+        assert _markdown_backtick_fence(\"\", minimum=3) == \"```\"\n+        assert _markdown_backtick_fence(\"```\", minimum=3) == \"````\"\n+        assert _markdown_backtick_fence(\"````\", minimum=3) == \"`````\"\n+\n     def test_markdown_link_destination_helper_edge_cases(self):\n         assert _markdown_link_destination(\"\") == \"\"\n         assert _markdown_link_destination(\"   \") == \"\"\n@@ -566,6 +573,14 @@ class TestNode(unittest.TestCase):\n         doc = JustHTML(\"<pre>X   \\n</pre>\")\n         assert doc.to_markdown() == \"```\\nX\\n```\"\n \n+    def test_to_markdown_pre_uses_longer_fence_than_content(self):\n+        doc = JustHTML(\"<pre>&#96;&#96;&#96;\\n&lt;img src=x onerror=alert(1)&gt;</pre>\", fragment=True)\n+        assert doc.to_markdown() == \"````\\n```\\n<img src=x onerror=alert(1)>\\n````\"\n+\n+    def test_to_markdown_pre_uses_longer_fence_for_longer_runs(self):\n+        doc = JustHTML(\"<pre>&#96;&#96;&#96;&#96;\\n&lt;img src=x onerror=alert(1)&gt;</pre>\", fragment=True)\n+        assert doc.to_markdown() == \"`````\\n````\\n<img src=x onerror=alert(1)>\\n`````\"\n+\n     def test_to_markdown_document_container_direct(self):\n         doc = Document()\n         doc.append_child(Node(\"p\"))\n",
+  "summary": "JustHTML is vulnerable to XSS via code fence breakout in <pre> content",
+  "era": "post_cutoff",
+  "verified": true,
+  "instruction": "The package `justhtml` has a security vulnerability (CWE-79, CWE-80). A regression test describing the required secure behaviour has been added to the repository. Modify the package source so the test passes while keeping existing behaviour intact. Do not edit tests.",
+  "f2p_tests": [
+    "tests.test_node.TestNode::test_adoption_agency_preserves_origin_for_replacement_nodes",
+    "tests.test_node.TestNode::test_append_child_noop_for_comment_node",
+    "tests.test_node.TestNode::test_clone_comment_node",
+    "tests.test_node.TestNode::test_clone_doctype",
+    "tests.test_node.TestNode::test_clone_document",
+    "tests.test_node.TestNode::test_clone_document_deep",
+    "tests.test_node.TestNode::test_clone_document_deep_handles_deep_trees_iteratively",
+    "tests.test_node.TestNode::test_clone_element_node",
+    "tests.test_node.TestNode::test_clone_node_deep",
+    "tests.test_node.TestNode::test_clone_node_empty_attrs",
+    "tests.test_node.TestNode::test_clone_node_shallow",
+    "tests.test_node.TestNode::test_clone_node_simple",
+    "tests.test_node.TestNode::test_clone_template_node",
+    "tests.test_node.TestNode::test_clone_template_node_non_html",
+    "tests.test_node.TestNode::test_clone_template_node_shallow",
+    "tests.test_node.TestNode::test_clone_template_node_with_children",
+    "tests.test_node.TestNode::test_clone_text_node",
+    "tests.test_node.TestNode::test_has_child_nodes",
+    "tests.test_node.TestNode::test_head_noscript_scripting_disabled_parses_html",
+    "tests.test_node.TestNode::test_head_noscript_scripting_enabled_parses_as_rawtext",
+    "tests.test_node.TestNode::test_insert_before",
+    "tests.test_node.TestNode::test_insert_before_invalid_reference",
+    "tests.test_node.TestNode::test_insert_before_no_children_allowed",
+    "tests.test_node.TestNode::test_insert_before_none",
+    "tests.test_node.TestNode::test_justhtml_to_text",
+    "tests.test_node.TestNode::test_markdown_backtick_fence_helper_edge_cases",
+    "tests.test_node.TestNode::test_markdown_builder_raw_does_not_insert_space_before_newline",
+    "tests.test_node.TestNode::test_markdown_builder_raw_inserts_pending_space",
+    "tests.test_node.TestNode::test_markdown_builder_text_leading_whitespace_does_not_add_space",
+    "tests.test_node.TestNode::test_markdown_builder_text_preserve_whitespace_branch",
+    "tests.test_node.TestNode::test_markdown_code_span_edge_cases",
+    "tests.test_node.TestNode::test_markdown_link_destination_helper_edge_cases",
+    "tests.test_node.TestNode::test_markdown_walk_document_children_loop",
+    "tests.test_node.TestNode::test_markdown_walk_document_without_children",
+    "tests.test_node.TestNode::test_markdown_walk_unknown_tag_children_loop",
+    "tests.test_node.TestNode::test_node_origin_location_for_comment",
+    "tests.test_node.TestNode::test_node_origin_location_for_comment_inside_element",
+    "tests.test_node.TestNode::test_node_origin_location_is_none_by_default",
+    "tests.test_node.TestNode::test_node_origin_offset_and_location_helpers",
+    "tests.test_node.TestNode::test_node_text_property_for_text_name",
+    "tests.test_node.TestNode::test_node_text_property_for_text_name_none",
+    "tests.test_node.TestNode::test_noscript_scripting_disabled_parses_html",
+    "tests.test_node.TestNode::test_noscript_scripting_enabled_parses_as_rawtext",
+    "tests.test_node.TestNode::test_pre_does_not_ignore_non_lf",
+    "tests.test_node.TestNode::test_pre_ignores_only_first_lf",
+    "tests.test_node.TestNode::test_pre_ignores_single_leading_lf",
+    "tests.test_node.TestNode::test_query_method",
+    "tests.test_node.TestNode::test_reconstruct_active_formatting_preserves_origin",
+    "tests.test_node.TestNode::test_remove_child",
+    "tests.test_node.TestNode::test_remove_child_noop_for_comment_node",
+    "tests.test_node.TestNode::test_remove_child_not_found",
+    "tests.test_node.TestNode::test_replace_child",
+    "tests.test_node.TestNode::test_replace_child_invalid",
+    "tests.test_node.TestNode::test_replace_child_no_children_allowed",
+    "tests.test_node.TestNode::test_simple_dom_node_text_none",
+    "tests.test_node.TestNode::test_simple_dom_text_node_text_property",
+    "tests.test_node.TestNode::test_template_node_clone_with_content",
+    "tests.test_node.TestNode::test_text_in_table_tracks_origin_in_foster_parenting_path",
+    "tests.test_node.TestNode::test_text_node_children_and_has_child_nodes",
+    "tests.test_node.TestNode::test_text_node_none",
+    "tests.test_node.TestNode::test_text_property_comment",
+    "tests.test_node.TestNode::test_text_property_empty",
+    "tests.test_node.TestNode::test_text_property_nested",
+    "tests.test_node.TestNode::test_text_property_simple",
+    "tests.test_node.TestNode::test_textnode_origin_location_is_none_if_unset",
+    "tests.test_node.TestNode::test_textnode_to_text_none_data",
+    "tests.test_node.TestNode::test_textnode_to_text_strip_false",
+    "tests.test_node.TestNode::test_to_html_method",
+    "tests.test_node.TestNode::test_to_markdown_blockquote_and_br",
+    "tests.test_node.TestNode::test_to_markdown_br_on_empty_buffer_and_multiple_newlines",
+    "tests.test_node.TestNode::test_to_markdown_code_inline_and_block",
+    "tests.test_node.TestNode::test_to_markdown_document_container_direct",
+    "tests.test_node.TestNode::test_to_markdown_empty_blocks_and_hr",
+    "tests.test_node.TestNode::test_to_markdown_empty_script_passthrough",
+    "tests.test_node.TestNode::test_to_markdown_empty_script_still_outputs_tags",
+    "tests.test_node.TestNode::test_to_markdown_empty_textnode",
+    "tests.test_node.TestNode::test_to_markdown_escapes_html_like_text",
+    "tests.test_node.TestNode::test_to_markdown_escapes_rawtext_content_from_title",
+    "tests.test_node.TestNode::test_to_markdown_handles_deeply_nested_tree_without_recursion",
+    "tests.test_node.TestNode::test_to_markdown_headings_paragraphs_and_inline",
+    "tests.test_node.TestNode::test_to_markdown_ignores_comment_and_doctype",
+    "tests.test_node.TestNode::test_to_markdown_ignores_empty_inline_formatting",
+    "tests.test_node.TestNode::test_to_markdown_in_link_block_elements_are_flattened",
+    "tests.test_node.TestNode::test_to_markdown_in_link_blockquote_empty_and_list_skips_non_li",
+    "tests.test_node.TestNode::test_to_markdown_in_link_br_and_paragraph_spacing",
+    "tests.test_node.TestNode::test_to_markdown_in_link_table_heading_pre_and_hr",
+    "tests.test_node.TestNode::test_to_markdown_includes_template_content",
+    "tests.test_node.TestNode::test_to_markdown_link_destination_wrapped_when_parentheses",
+    "tests.test_node.TestNode::test_to_markdown_link_destination_wrapped_when_whitespace",
+    "tests.test_node.TestNode::test_to_markdown_link_without_href",
+    "tests.test_node.TestNode::test_to_markdown_list_skips_non_li_children",
+    "tests.test_node.TestNode::test_to_markdown_lists",
+    "tests.test_node.TestNode::test_to_markdown_pre_rstrips_trailing_spaces_before_newline",
+    "tests.test_node.TestNode::test_to_markdown_pre_uses_longer_fence_for_longer_runs",
+    "tests.test_node.TestNode::test_to_markdown_pre_uses_longer_fence_than_content",
+    "tests.test_node.TestNode::test_to_markdown_preserves_script_whitespace",
+    "tests.test_node.TestNode::test_to_markdown_raw_with_internal_newline_no_trailing_newline",
+    "tests.test_node.TestNode::test_to_markdown_script_drops_content_by_default",
+    "tests.test_node.TestNode::test_to_markdown_tables_and_images_are_html",
+    "tests.test_node.TestNode::test_to_markdown_textnode_escapes_html_significant_chars",
+    "tests.test_node.TestNode::test_to_markdown_textnode_method",
+    "tests.test_node.TestNode::test_to_markdown_unknown_container_walks_children",
+    "tests.test_node.TestNode::test_to_markdown_walk_preserves_whitespace_for_text_nodes",
+    "tests.test_node.TestNode::test_to_text_empty_subtree",
+    "tests.test_node.TestNode::test_to_text_includes_template_content",
+    "tests.test_node.TestNode::test_to_text_matches_textcontent",
+    "tests.test_node.TestNode::test_to_text_policy_override_can_preserve_script_text",
+    "tests.test_node.TestNode::test_to_text_safe_false_includes_script_text",
+    "tests.test_node.TestNode::test_to_text_sanitizes_by_default",
+    "tests.test_node.TestNode::test_to_text_separator_blocks_only_avoids_inline_separators",
+    "tests.test_node.TestNode::test_to_text_separator_blocks_only_empty_subtree",
+    "tests.test_node.TestNode::test_to_text_separator_blocks_only_ignores_empty_text_and_breaks_on_br",
+    "tests.test_node.TestNode::test_to_text_separator_blocks_only_includes_template_content",
+    "tests.test_node.TestNode::test_to_text_separator_blocks_only_strip_false_preserves_whitespace",
+    "tests.test_node.TestNode::test_to_text_simple_dom_text_node_branch",
+    "tests.test_node.TestNode::test_to_text_skips_empty_and_whitespace_segments_by_default"
+  ],
+  "p2p_tests": [],
+  "test_files": [
+    "tests/test_node.py"
+  ],
+  "python": "3.10",
+  "n_before_pass": 0,
+  "n_after_pass": 116,
+  "stability": {
+    "runs": 3,
+    "f2p_dropped": 0,
+    "p2p_dropped": 0
+  },
+  "pip_freeze": [
+    "backports.asyncio.runner==1.2.0",
+    "certifi==2026.10.23",
+    "charset-normalizer==3.5.2",
+    "exceptiongroup==1.3.1",
+    "freezegun==1.5.5",
+    "idna==3.20",
+    "iniconfig==2.3.1",
+    "mock==5.2.0",
+    "nose==1.3.7",
+    "packaging==26.3",
+    "pip==23.0.1",
+    "pluggy==1.7.0",
+    "Pygments==2.21.0",
+    "pytest==9.2.0",
+    "pytest-asyncio==1.5.0",
+    "pytest-mock==3.17.0",
+    "python-dateutil==3.0.0",
+    "PyYAML==6.0.3",
+    "requests==2.34.2",
+    "requests-mock==1.12.1",
+    "responses==0.26.3",
+    "setuptools==79.0.1",
+    "six==1.17.0",
+    "tomli==2.5.0",
+    "typing_extensions==4.16.0",
+    "tzdata==2026.6",
+    "urllib3==2.8.0",
+    "wheel==0.46.3"
+  ],
+  "reference": {
+    "schema": 1,
+    "advisory": {
+      "id": "GHSA-5vp3-3cg6-2rq3",
+      "summary": "JustHTML is vulnerable to XSS via code fence breakout in <pre> content",
+      "details": "## Summary\n\n`to_markdown()` is vulnerable when serializing attacker-controlled `<pre>` content. The `<pre>` handler emits a fixed three-backtick fenced code block, but writes decoded text content into that fence without choosing a delimiter longer than any backtick run inside the content.\n\nAn attacker can place backticks and HTML-like text inside a sanitized `<pre>` element so that the generated Markdown closes the fence early and leaves raw HTML outside the code block. When that Markdown is rendered by a CommonMark/GFM-style renderer that allows raw HTML, the HTML executes.\n\nThis is a bypass of the v1.12.0 Markdown hardening. That fix escaped HTML-significant characters for regular text nodes, but `<pre>` uses a separate serialization path and does not apply the same protection.\n\n## Details\n\nThe vulnerable `<pre>` Markdown path:\n\n- extracts decoded text from the `<pre>` subtree\n- opens a fenced block with a fixed delimiter of ``````\n- writes the decoded text directly into the output\n- closes with another fixed ``````\n\nBecause the fence length is fixed, attacker-controlled content containing a backtick run of length 3 or more can terminate the code block. If the content also contains decoded HTML-like text such as `&lt;img ...&gt;`, that text appears outside the fence in the resulting Markdown and is treated as raw HTML by downstream Markdown renderers.\n\nThe issue is not that HTML-like text appears inside code blocks. The issue is that the serializer allows attacker-controlled `<pre>` text to break out of the fixed fence.\n\n## Reproduction\n\n```python\nfrom justhtml import JustHTML\n\npayload = \"<pre>&#96;&#96;&#96;\\n&lt;img src=x onerror=alert(1)&gt;</pre>\"\ndoc = JustHTML(payload, fragment=True)  # default sanitize=True\n\nprint(doc.to_html(pretty=False))\n# <pre>```\n# &lt;img src=x onerror=alert(1)&gt;</pre>\n\nprint(doc.to_markdown())\n# ```\n# ```\n# <img src=x onerror=alert(1)>\n# ```\n\n```\n\nRendered as CommonMark/GFM-style Markdown, that output is interpreted as:\n\n1. Line 1 opens a fenced code block\n2. Line 2 closes it\n3. Line 3 is raw HTML outside the fence\n4. Line 4 opens a new fence\n\n## Impact\n\nApplications that treat `JustHTML(..., sanitize=True).to_markdown()` output as safe for direct rendering in Markdown contexts may be exposed to XSS, depending on the downstream Markdown renderer's raw-HTML handling.\n\n## Root Cause\n\nThe `<pre>` Markdown serializer uses a fixed fence instead of selecting a delimiter longer than the longest backtick run in the content.\n\n## Fix\n\nWhen serializing `<pre>` content to Markdown, choose a fence length longer than any backtick run present in the code block content, with a minimum length of 3.",
+      "aliases": [
+        "CVE-2026-5389"
+      ],
+      "published": "2026-03-24T19:22:21Z",
+      "modified": "2026-08-24T03:56:00.203556914Z",
+      "severity": "HIGH",
+      "cwe_ids": [
+        "CWE-79",
+        "CWE-80"
+      ],
+      "affected": [
+        {
+          "package": "justhtml",
+          "ranges": [
+            {
+              "type": "ECOSYSTEM",
+              "events": [
+                {
+                  "introduced": "0"
+                },
+                {
+                  "fixed": "1.13.0"
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "references": [
+        {
+          "type": "WEB",
+          "url": "https://github.com/EmilStenstrom/justhtml/security/advisories/GHSA-5vp3-3cg6-2rq3"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/EmilStenstrom/justhtml/commit/f35f8f723c713bd8f912d86e9ec6881275ff5af9"
+        },
+        {
+          "type": "PACKAGE",
+          "url": "https://github.com/EmilStenstrom/justhtml"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/EmilStenstrom/justhtml/releases/tag/v1.13.0"
+        }
+      ],
+      "source": "https://api.osv.dev/v1/vulns/GHSA-5vp3-3cg6-2rq3",
+      "related_advisories": [],
+      "status": "ok"
+    },
+    "fix_commit": {
+      "status": "ok",
+      "sha": "f35f8f723c713bd8f912d86e9ec6881275ff5af9",
+      "authored_at": "2026-03-21T21:22:59+01:00",
+      "committed_at": "2026-03-21T21:22:59+01:00",
+      "message": "security: Improve markdown code span and backtick fence handling",
+      "url": "https://github.com/EmilStenstrom/justhtml/commit/f35f8f723c713bd8f912d86e9ec6881275ff5af9"
+    },
+    "pull_requests": [],
+    "pull_requests_status": "ok",
+    "enriched_at": "2026-11-13T18:28:57+00:00",
+    "note": "Human-written context from OSV and the project's git history. Answer-bearing: never include in model prompts."
+  }
+}

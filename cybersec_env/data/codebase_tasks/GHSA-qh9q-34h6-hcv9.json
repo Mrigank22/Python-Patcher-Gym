@@ -1,0 +1,236 @@
+{
+  "id": "GHSA-qh9q-34h6-hcv9",
+  "aliases": [
+    "CVE-2021-40978",
+    "PYSEC-2021-878"
+  ],
+  "cwes": [
+    "CWE-12",
+    "CWE-22"
+  ],
+  "severity": "HIGH",
+  "package": "mkdocs",
+  "repo": {
+    "owner": "mkdocs",
+    "name": "mkdocs",
+    "url": "https://github.com/mkdocs/mkdocs"
+  },
+  "base_commit": "e0ba6d7bd970123e73f70f06ef76ed48e8e56a27",
+  "fix_commit": "1b15412f4caae476c262210315fd068d0521a833",
+  "python_requires": ">=3.6",
+  "changed_source_files": [
+    "mkdocs/livereload/__init__.py"
+  ],
+  "changed_test_files": [
+    "mkdocs/tests/livereload_tests.py"
+  ],
+  "source_patch": "diff --git a/mkdocs/livereload/__init__.py b/mkdocs/livereload/__init__.py\nindex 83803e0..c9f7afa 100644\n--- a/mkdocs/livereload/__init__.py\n+++ b/mkdocs/livereload/__init__.py\n@@ -183,10 +183,10 @@ class LiveReloadServer(socketserver.ThreadingMixIn, wsgiref.simple_server.WSGISe\n         if path == \"/js/livereload.js\":\n             file_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), \"livereload.js\")\n         elif path.startswith(self.mount_path):\n+            rel_file_path = path[len(self.mount_path):].lstrip(\"/\")\n             if path.endswith(\"/\"):\n-                path += \"index.html\"\n-            path = path[len(self.mount_path):]\n-            file_path = os.path.join(self.root, path.lstrip(\"/\"))\n+                rel_file_path += \"index.html\"\n+            file_path = os.path.join(self.root, rel_file_path)\n         elif path == \"/\":\n             start_response(\"302 Found\", [(\"Location\", self.mount_path)])\n             return []\n@@ -201,9 +201,12 @@ class LiveReloadServer(socketserver.ThreadingMixIn, wsgiref.simple_server.WSGISe\n         try:\n             file = open(file_path, \"rb\")\n         except OSError:\n+            if not path.endswith(\"/\") and os.path.isfile(os.path.join(file_path, \"index.html\")):\n+                start_response(\"302 Found\", [(\"Location\", path + \"/\")])\n+                return []\n             return None  # Not found\n \n-        if path.endswith(\".html\"):\n+        if file_path.endswith(\".html\"):\n             with file:\n                 content = file.read()\n             content = self._inject_js_into_html(content, epoch)\n",
+  "test_patch": "diff --git a/mkdocs/tests/livereload_tests.py b/mkdocs/tests/livereload_tests.py\nindex cafa21d..6ec81fd 100644\n--- a/mkdocs/tests/livereload_tests.py\n+++ b/mkdocs/tests/livereload_tests.py\n@@ -293,7 +293,7 @@ class BuildTests(unittest.TestCase):\n             self.assertRegex(output, fr\"^<body>foo</body><body>bar{SCRIPT_REGEX}</body>$\")\n \n     @tempdir({\"index.html\": \"<body>aaa</body>\", \"foo/index.html\": \"<body>bbb</body>\"})\n-    def test_serves_modified_index(self, site_dir):\n+    def test_serves_directory_index(self, site_dir):\n         with testing_server(site_dir) as server:\n             headers, output = do_request(server, \"GET /\")\n             self.assertRegex(output, fr\"^<body>aaa{SCRIPT_REGEX}</body>$\")\n@@ -301,8 +301,21 @@ class BuildTests(unittest.TestCase):\n             self.assertEqual(headers.get(\"content-type\"), \"text/html\")\n             self.assertEqual(headers.get(\"content-length\"), str(len(output)))\n \n-            _, output = do_request(server, \"GET /foo/\")\n-            self.assertRegex(output, fr\"^<body>bbb{SCRIPT_REGEX}</body>$\")\n+            for path in \"/foo/\", \"/foo/index.html\":\n+                _, output = do_request(server, \"GET /foo/\")\n+                self.assertRegex(output, fr\"^<body>bbb{SCRIPT_REGEX}</body>$\")\n+\n+            with self.assertLogs(\"mkdocs.livereload\"):\n+                headers, _ = do_request(server, \"GET /foo/index.html/\")\n+            self.assertEqual(headers[\"_status\"], \"404 Not Found\")\n+\n+    @tempdir({\"foo/bar/index.html\": \"<body>aaa</body>\"})\n+    def test_redirects_to_directory(self, site_dir):\n+        with testing_server(site_dir, mount_path=\"/sub\") as server:\n+            with self.assertLogs(\"mkdocs.livereload\"):\n+                headers, _ = do_request(server, \"GET /sub/foo/bar\")\n+            self.assertEqual(headers[\"_status\"], \"302 Found\")\n+            self.assertEqual(headers.get(\"location\"), \"/sub/foo/bar/\")\n \n     @tempdir({\"я.html\": \"<body>aaa</body>\", \"测试2/index.html\": \"<body>bbb</body>\"})\n     def test_serves_with_unicode_characters(self, site_dir):\n",
+  "summary": "Directory traversal in mkdocs",
+  "era": "legacy",
+  "verified": true,
+  "instruction": "The package `mkdocs` has a security vulnerability (CWE-12, CWE-22). A regression test describing the required secure behaviour has been added to the repository. Modify the package source so the test passes while keeping existing behaviour intact. Do not edit tests.",
+  "f2p_tests": [
+    "mkdocs.tests.livereload_tests.BuildTests::test_redirects_to_directory"
+  ],
+  "p2p_tests": [
+    "mkdocs.tests.livereload_tests.BuildTests::test_bad_error_handler",
+    "mkdocs.tests.livereload_tests.BuildTests::test_basic_rebuild",
+    "mkdocs.tests.livereload_tests.BuildTests::test_change_is_detected_while_building",
+    "mkdocs.tests.livereload_tests.BuildTests::test_custom_action_warns",
+    "mkdocs.tests.livereload_tests.BuildTests::test_error_handler",
+    "mkdocs.tests.livereload_tests.BuildTests::test_mime_types",
+    "mkdocs.tests.livereload_tests.BuildTests::test_multiple_dirs_can_cause_rebuild",
+    "mkdocs.tests.livereload_tests.BuildTests::test_multiple_dirs_changes_rebuild_only_once",
+    "mkdocs.tests.livereload_tests.BuildTests::test_rebuild_after_delete",
+    "mkdocs.tests.livereload_tests.BuildTests::test_rebuild_after_rename",
+    "mkdocs.tests.livereload_tests.BuildTests::test_rebuild_on_edit",
+    "mkdocs.tests.livereload_tests.BuildTests::test_redirects_to_mount_path",
+    "mkdocs.tests.livereload_tests.BuildTests::test_serves_directory_index",
+    "mkdocs.tests.livereload_tests.BuildTests::test_serves_from_mount_path",
+    "mkdocs.tests.livereload_tests.BuildTests::test_serves_js",
+    "mkdocs.tests.livereload_tests.BuildTests::test_serves_modified_html",
+    "mkdocs.tests.livereload_tests.BuildTests::test_serves_normal_file",
+    "mkdocs.tests.livereload_tests.BuildTests::test_serves_polling_after_event",
+    "mkdocs.tests.livereload_tests.BuildTests::test_serves_polling_instantly",
+    "mkdocs.tests.livereload_tests.BuildTests::test_serves_polling_with_timeout",
+    "mkdocs.tests.livereload_tests.BuildTests::test_serves_with_unicode_characters",
+    "mkdocs.tests.livereload_tests.BuildTests::test_watch_with_broken_symlinks",
+    "mkdocs.tests.livereload_tests.BuildTests::test_watches_direct_symlinks",
+    "mkdocs.tests.livereload_tests.BuildTests::test_watches_through_relative_symlinks",
+    "mkdocs.tests.livereload_tests.BuildTests::test_watches_through_symlinks"
+  ],
+  "test_files": [
+    "mkdocs/tests/livereload_tests.py"
+  ],
+  "python": "3.11",
+  "n_before_pass": 25,
+  "n_after_pass": 26,
+  "stability": {
+    "runs": 3,
+    "f2p_dropped": 0,
+    "p2p_dropped": 0
+  },
+  "pip_freeze": [
+    "certifi==2026.10.23",
+    "charset-normalizer==3.5.2",
+    "click==8.5.1",
+    "coverage==7.17.3",
+    "flake8==7.5.0",
+    "freezegun==1.5.5",
+    "ghp-import==2.1.0",
+    "idna==3.20",
+    "importlib_metadata==10.2.0",
+    "iniconfig==2.3.1",
+    "Jinja2==3.1.6",
+    "lazy-importer==0.1.0",
+    "Markdown==3.11.3",
+    "MarkupSafe==3.0.4",
+    "mccabe==0.7.0",
+    "mergedeep==1.3.4",
+    "mock==5.2.0",
+    "nose==1.3.7",
+    "packaging==26.3",
+    "pip==24.0",
+    "pluggy==1.7.0",
+    "pycodestyle==2.15.0",
+    "pyflakes==4.1.0",
+    "Pygments==2.21.0",
+    "pytest==9.2.0",
+    "pytest-asyncio==1.5.0",
+    "pytest-mock==3.17.0",
+    "python-dateutil==4.0.0",
+    "PyYAML==6.0.3",
+    "pyyaml_env_tag==1.1",
+    "requests==2.34.2",
+    "requests-mock==1.12.1",
+    "responses==0.26.3",
+    "setuptools==79.0.1",
+    "typing_extensions==4.16.0",
+    "tzdata==2026.6",
+    "urllib3==2.8.0",
+    "watchdog==7.1.0",
+    "wheel==0.46.3",
+    "zipp==4.1.2"
+  ],
+  "reference": {
+    "schema": 1,
+    "advisory": {
+      "id": "GHSA-qh9q-34h6-hcv9",
+      "summary": "Directory traversal in mkdocs",
+      "details": "The mkdocs 1.2.2 built-in dev-server allows directory traversal using the port 8000, enabling remote exploitation to obtain :sensitive information.",
+      "aliases": [
+        "CVE-2021-40978",
+        "PYSEC-2021-878"
+      ],
+      "published": "2021-10-12T18:48:24Z",
+      "modified": "2024-10-01T19:21:31Z",
+      "severity": "HIGH",
+      "cwe_ids": [
+        "CWE-12",
+        "CWE-22"
+      ],
+      "affected": [
+        {
+          "package": "mkdocs",
+          "ranges": [
+            {
+              "type": "ECOSYSTEM",
+              "events": [
+                {
+                  "introduced": "1.2.2"
+                },
+                {
+                  "fixed": "1.2.3"
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "references": [
+        {
+          "type": "ADVISORY",
+          "url": "https://nvd.nist.gov/vuln/detail/CVE-2021-40978"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/mkdocs/mkdocs/issues/2601"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/nisdn/CVE-2021-40978/issues/1"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/mkdocs/mkdocs/pull/2604"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/mkdocs/mkdocs/commit/1b15412f4caae476c262210315fd068d0521a833"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/mkdocs/mkdocs/commit/57540911a0d632674dd23edec765189f96f84f6b"
+        },
+        {
+          "type": "PACKAGE",
+          "url": "https://github.com/mkdocs/mkdocs"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/mkdocs/mkdocs/releases/tag/1.2.3"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/nisdn/CVE-2021-40978"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/pypa/advisory-database/tree/main/vulns/mkdocs/PYSEC-2021-878.yaml"
+        }
+      ],
+      "source": "https://api.osv.dev/v1/vulns/GHSA-qh9q-34h6-hcv9",
+      "related_advisories": [
+        {
+          "id": "PYSEC-2021-878",
+          "summary": "",
+          "details": "The mkdocs 1.2.2 built-in dev-server allows directory traversal using the port 8000, enabling remote exploitation to obtain :sensitive information. NOTE: the vendor has disputed this as described in https://github.com/mkdocs/mkdocs/issues/2601.] and https://github.com/nisdn/CVE-2021-40978/issues/1",
+          "source": "https://api.osv.dev/v1/vulns/PYSEC-2021-878"
+        }
+      ],
+      "status": "ok"
+    },
+    "fix_commit": {
+      "status": "ok",
+      "sha": "1b15412f4caae476c262210315fd068d0521a833",
+      "authored_at": "2021-07-18T17:08:21+02:00",
+      "committed_at": "2021-07-18T17:08:21+02:00",
+      "message": "Don't require trailing slash when serving a directory index (#2507)\n\nin the livereload/local server.\n\nInstead of showing a 404 error, detect if it's a directory and redirect to a path with a trailing slash added",
+      "url": "https://github.com/mkdocs/mkdocs/commit/1b15412f4caae476c262210315fd068d0521a833"
+    },
+    "pull_requests": [
+      {
+        "status": "ok",
+        "number": 2604,
+        "url": "https://github.com/mkdocs/mkdocs/pull/2604",
+        "title": "Prevent directory traversal in the dev server",
+        "body": "Fixes #2601﻿\n",
+        "merged_at": "2021-10-11T17:16:05Z",
+        "merge_commit_sha": "57540911a0d632674dd23edec765189f96f84f6b"
+      },
+      {
+        "status": "ok",
+        "number": 2507,
+        "url": "https://github.com/mkdocs/mkdocs/pull/2507",
+        "title": "Don't require trailing slash when serving a directory index",
+        "body": "Don't require trailing slash when serving a directory index in the livereload/local server.\r\n\r\nInstead of showing a 404 error, detect if it's a directory and redirect to a path with a trailing slash added.\r\n\r\nFixes #2456",
+        "merged_at": "2021-07-18T15:08:21Z",
+        "merge_commit_sha": "1b15412f4caae476c262210315fd068d0521a833"
+      }
+    ],
+    "pull_requests_status": "ok",
+    "enriched_at": "2026-11-13T20:11:20+00:00",
+    "note": "Human-written context from OSV and the project's git history. Answer-bearing: never include in model prompts."
+  }
+}

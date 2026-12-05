@@ -1,0 +1,199 @@
+{
+  "id": "GHSA-vxj7-4xrp-5vr4",
+  "aliases": [
+    "CVE-2026-55558",
+    "PYSEC-2026-3805"
+  ],
+  "cwes": [
+    "CWE-74"
+  ],
+  "severity": "MODERATE",
+  "package": "aiosmtplib",
+  "repo": {
+    "owner": "cole",
+    "name": "aiosmtplib",
+    "url": "https://github.com/cole/aiosmtplib"
+  },
+  "base_commit": "382b3c9c9954c62472a7ebc460b292f36f7c8ca3",
+  "fix_commit": "9fab7ba1361dbf7622ede1315a24be805cff09c9",
+  "python_requires": ">=3.10",
+  "changed_source_files": [
+    "src/aiosmtplib/protocol.py"
+  ],
+  "changed_test_files": [
+    "tests/test_protocol.py"
+  ],
+  "source_patch": "diff --git a/src/aiosmtplib/protocol.py b/src/aiosmtplib/protocol.py\nindex f49811d..acff588 100644\n--- a/src/aiosmtplib/protocol.py\n+++ b/src/aiosmtplib/protocol.py\n@@ -379,6 +379,13 @@ class SMTPProtocol(FlowControlMixin, asyncio.BaseProtocol):\n             if self.transport is None or self.transport.is_closing():\n                 raise SMTPServerDisconnected(\"Connection lost\")\n \n+            # STARTTLS injection defense (RFC 3207 section 4.2): a compliant\n+            # server sends nothing after its 220 reply until TLS is negotiated.\n+            # Any bytes still buffered here are plaintext a MITM may have\n+            # injected; discard them so they cannot be misread as part of the\n+            # encrypted session once the handshake completes.\n+            del self._buffer[:]\n+\n             try:\n                 tls_transport = await self._loop.start_tls(\n                     cast(asyncio.WriteTransport, self.transport),\n",
+  "test_patch": "diff --git a/tests/test_protocol.py b/tests/test_protocol.py\nindex cbfc4b7..042d376 100644\n--- a/tests/test_protocol.py\n+++ b/tests/test_protocol.py\n@@ -237,6 +237,53 @@ async def test_protocol_timeout_on_starttls(\n     transport.close()\n \n \n+async def test_protocol_discards_buffer_before_tls_handshake(\n+    bind_address: str,\n+    hostname: str,\n+    client_tls_context: ssl.SSLContext,\n+    monkeypatch: pytest.MonkeyPatch,\n+) -> None:\n+    \"\"\"\n+    Bytes a MITM injects after the 220 STARTTLS reply must not survive into the\n+    encrypted session.\n+    \"\"\"\n+    event_loop = asyncio.get_running_loop()\n+\n+    async def client_connected(\n+        reader: asyncio.StreamReader, writer: asyncio.StreamWriter\n+    ) -> None:\n+        await reader.readuntil(b\"\\r\\n\")\n+        # 220 reply plus injected plaintext, in a single segment.\n+        writer.write(b\"220 Go ahead\\r\\n250-mx.evil\\r\\n250 AUTH LOGIN\\r\\n\")\n+        await writer.drain()\n+        await reader.read()  # keep the connection open through start_tls\n+\n+    server = await asyncio.start_server(\n+        client_connected, host=bind_address, port=0, family=socket.AF_INET\n+    )\n+    server_port = server.sockets[0].getsockname()[1] if server.sockets else 0\n+    connect_future = event_loop.create_connection(\n+        SMTPProtocol, host=hostname, port=server_port\n+    )\n+    _, protocol = await asyncio.wait_for(connect_future, timeout=1.0)\n+\n+    captured: dict[str, bytes] = {}\n+\n+    async def mock_start_tls(transport, proto, *args, **kwargs):  # type: ignore[no-untyped-def]\n+        captured[\"buffer\"] = bytes(proto._buffer)\n+        return transport\n+\n+    monkeypatch.setattr(event_loop, \"start_tls\", mock_start_tls)\n+\n+    response = await protocol.start_tls(client_tls_context, timeout=1.0)  # type: ignore[union-attr]\n+\n+    assert response.code == 220\n+    assert captured[\"buffer\"] == b\"\"\n+\n+    server.close()\n+    await cleanup_server(server)\n+\n+\n async def test_error_on_readline_with_partial_line(\n     bind_address: str, hostname: str\n ) -> None:\n",
+  "summary": "aiosmtplib: STARTTLS response injection",
+  "era": "post_cutoff",
+  "verified": true,
+  "instruction": "The package `aiosmtplib` has a security vulnerability (CWE-74). A regression test describing the required secure behaviour has been added to the repository. Modify the package source so the test passes while keeping existing behaviour intact. Do not edit tests.",
+  "f2p_tests": [
+    "tests.test_protocol::test_protocol_discards_buffer_before_tls_handshake"
+  ],
+  "p2p_tests": [
+    "tests.test_protocol::test_error_on_readline_with_partial_line",
+    "tests.test_protocol::test_flow_control_mixin_connection_lost_done",
+    "tests.test_protocol::test_flow_control_mixin_connection_lost_exception",
+    "tests.test_protocol::test_flow_control_mixin_connection_lost_no_exception",
+    "tests.test_protocol::test_flow_control_mixin_drain",
+    "tests.test_protocol::test_flow_control_mixin_drain_helper",
+    "tests.test_protocol::test_flow_control_mixin_drain_helper_connection_lost",
+    "tests.test_protocol::test_flow_control_mixin_drain_incomplete",
+    "tests.test_protocol::test_protocol_already_over_tls_check_on_start_tls",
+    "tests.test_protocol::test_protocol_connect",
+    "tests.test_protocol::test_protocol_connected_check_on_read_response",
+    "tests.test_protocol::test_protocol_connected_check_on_start_tls",
+    "tests.test_protocol::test_protocol_connection_lost_after_quit_resolves_waiter",
+    "tests.test_protocol::test_protocol_connection_lost_without_quit_raises",
+    "tests.test_protocol::test_protocol_connection_reset_on_starttls",
+    "tests.test_protocol::test_protocol_data_received_called_twice",
+    "tests.test_protocol::test_protocol_eof_response",
+    "tests.test_protocol::test_protocol_error_on_readline_with_malformed_response",
+    "tests.test_protocol::test_protocol_exception_cleanup_warning",
+    "tests.test_protocol::test_protocol_execute_command_rejects_injected_args[cr]",
+    "tests.test_protocol::test_protocol_execute_command_rejects_injected_args[crlf]",
+    "tests.test_protocol::test_protocol_execute_command_rejects_injected_args[del]",
+    "tests.test_protocol::test_protocol_execute_command_rejects_injected_args[lf]",
+    "tests.test_protocol::test_protocol_execute_command_rejects_injected_args[nul]",
+    "tests.test_protocol::test_protocol_execute_command_rejects_injected_args[tab]",
+    "tests.test_protocol::test_protocol_execute_command_rejects_injected_option",
+    "tests.test_protocol::test_protocol_get_close_waiter",
+    "tests.test_protocol::test_protocol_missing_command_lock_disconnected",
+    "tests.test_protocol::test_protocol_read_limit_overrun",
+    "tests.test_protocol::test_protocol_read_only_transport_error",
+    "tests.test_protocol::test_protocol_response_continuation_overrun",
+    "tests.test_protocol::test_protocol_response_no_newline_overrun",
+    "tests.test_protocol::test_protocol_response_waiter_unset",
+    "tests.test_protocol::test_protocol_timeout_on_starttls"
+  ],
+  "test_files": [
+    "tests/test_protocol.py"
+  ],
+  "python": "3.10",
+  "n_before_pass": 34,
+  "n_after_pass": 35,
+  "stability": {
+    "runs": 3,
+    "f2p_dropped": 0,
+    "p2p_dropped": 0
+  },
+  "pip_freeze": [
+    "aiosmtpd==1.4.6",
+    "atpublic==8.0.1",
+    "attrs==26.1.0",
+    "backports.asyncio.runner==1.2.0",
+    "certifi==2026.10.23",
+    "cffi==2.1.1",
+    "charset-normalizer==3.5.2",
+    "coverage==7.16.2",
+    "cryptography==50.0.2",
+    "exceptiongroup==1.3.1",
+    "execnet==2.1.2",
+    "freezegun==1.5.5",
+    "hypothesis==6.168.5",
+    "idna==3.20",
+    "iniconfig==2.3.1",
+    "mock==5.2.0",
+    "nose==1.3.7",
+    "packaging==26.3",
+    "pip==23.0.1",
+    "pluggy==1.7.0",
+    "poethepoet==0.49.0",
+    "pycparser==3.11",
+    "Pygments==2.21.0",
+    "pytest==9.2.0",
+    "pytest-asyncio==1.5.0",
+    "pytest-cov==7.1.0",
+    "pytest-mock==3.17.0",
+    "pytest-xdist==3.8.0",
+    "python-dateutil==3.0.0",
+    "PyYAML==6.0.3",
+    "requests==2.34.2",
+    "requests-mock==1.12.1",
+    "responses==0.26.3",
+    "setuptools==79.0.1",
+    "six==1.17.0",
+    "sortedcontainers==2.4.0",
+    "tomli==2.5.0",
+    "trustme==1.2.1",
+    "typing_extensions==4.16.0",
+    "tzdata==2026.6",
+    "urllib3==2.8.0",
+    "wheel==0.46.3"
+  ],
+  "reference": {
+    "schema": 1,
+    "advisory": {
+      "id": "GHSA-vxj7-4xrp-5vr4",
+      "summary": "aiosmtplib: STARTTLS response injection",
+      "details": "## Impact\n\nWhen a connection is upgraded with STARTTLS, aiosmtplib reads the server's 220 go-ahead reply and immediately performs the TLS handshake without discarding any data still sitting in the receive buffer. Bytes the protocol read off the plaintext socket before the handshake survive across the plaintext→TLS boundary (the asyncio transport is swapped in place, so the protocol object and its buffer are reused), and are then parsed as though they had arrived inside the TLS session.\n\nWho is affected: Any caller that uses STARTTLS by passing `start_tls=True` or `start_tls=None` when the server advertises STARTTLS, and whose traffic can be intercepted by an active network attacker on the plaintext leg of the connection.\n\nA man in the middle can send, in a single segment immediately after the client's STARTTLS command, the 220 reply followed by attacker-chosen response lines (e.g. 220 Go ahead\\r\\n250-mx.evil\\r\\n250 AUTH LOGIN\\r\\n). aiosmtplib\n  consumes only the 220, leaves the injected lines buffered, completes the handshake, and then parses the attacker's pre-staged plaintext as the first post-TLS server response. This also desynchronizes every\n  subsequent command/response pair inside the \"encrypted\" session.\n\nNot affected: Connections using implicit/direct TLS (`use_tls=True`) have no plaintext phase and are not vulnerable. The attack requires an active man in the middle via network compromise; a passive eavesdropper cannot exploit it.\n\n\n# Patches\n\n  A fix is available in aiosmtplib 5.1.2. All earlier versions that support STARTTLS are affected; upgrade to 5.1.2 or\n  later.\n\n  The fix treats any data buffered after the 220 STARTTLS reply and before the handshake as a protocol violation, per RFC 3207 §4.2 (\"the client MUST discard any knowledge obtained from the server … which was not\n  obtained from the TLS negotiation itself\").\n\n# Workarounds\n\n  If you cannot upgrade immediately:\n\n  - Use implicit TLS instead of STARTTLS. Connect with `use_tls=True`. This removes the plaintext phase entirely.\n  - If STARTTLS is unavoidable, restrict connections to servers reached over a trusted network path.",
+      "aliases": [
+        "CVE-2026-55558",
+        "PYSEC-2026-3805"
+      ],
+      "published": "2026-08-27T23:32:22Z",
+      "modified": "2026-09-10T12:25:32.035695728Z",
+      "severity": "MODERATE",
+      "cwe_ids": [
+        "CWE-74"
+      ],
+      "affected": [
+        {
+          "package": "aiosmtplib",
+          "ranges": [
+            {
+              "type": "ECOSYSTEM",
+              "events": [
+                {
+                  "introduced": "0"
+                },
+                {
+                  "fixed": "5.1.2"
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "references": [
+        {
+          "type": "WEB",
+          "url": "https://github.com/cole/aiosmtplib/security/advisories/GHSA-vxj7-4xrp-5vr4"
+        },
+        {
+          "type": "ADVISORY",
+          "url": "https://nvd.nist.gov/vuln/detail/CVE-2026-55558"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/cole/aiosmtplib/commit/9fab7ba1361dbf7622ede1315a24be805cff09c9"
+        },
+        {
+          "type": "PACKAGE",
+          "url": "https://github.com/cole/aiosmtplib"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/cole/aiosmtplib/releases/tag/v5.1.2"
+        }
+      ],
+      "source": "https://api.osv.dev/v1/vulns/GHSA-vxj7-4xrp-5vr4",
+      "related_advisories": [],
+      "status": "ok"
+    },
+    "fix_commit": {
+      "status": "ok",
+      "sha": "9fab7ba1361dbf7622ede1315a24be805cff09c9",
+      "authored_at": "2026-06-13T09:44:26-07:00",
+      "committed_at": "2026-06-20T07:55:24-07:00",
+      "message": "fix(security): STARTTLS injection",
+      "url": "https://github.com/cole/aiosmtplib/commit/9fab7ba1361dbf7622ede1315a24be805cff09c9"
+    },
+    "pull_requests": [],
+    "pull_requests_status": "ok",
+    "enriched_at": "2026-11-13T23:39:06+00:00",
+    "note": "Human-written context from OSV and the project's git history. Answer-bearing: never include in model prompts."
+  }
+}

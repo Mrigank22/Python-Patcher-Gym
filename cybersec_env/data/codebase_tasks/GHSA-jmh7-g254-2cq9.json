@@ -1,0 +1,276 @@
+{
+  "id": "GHSA-jmh7-g254-2cq9",
+  "aliases": [
+    "CVE-2026-28416",
+    "PYSEC-2026-66"
+  ],
+  "cwes": [
+    "CWE-918"
+  ],
+  "severity": "HIGH",
+  "package": "gradio",
+  "repo": {
+    "owner": "gradio-app",
+    "name": "gradio",
+    "url": "https://github.com/gradio-app/gradio"
+  },
+  "base_commit": "dfee0da06d0aa94b3c2684131e7898d5d5c1911e",
+  "fix_commit": "fc7c01ea1e581ef70be98fddf003b0c91315c7cc",
+  "python_requires": ">=3.10",
+  "changed_source_files": [
+    "client/python/gradio_client/documentation.py",
+    "gradio/blocks.py",
+    "gradio/components/annotated_image.py",
+    "gradio/routes.py"
+  ],
+  "changed_test_files": [
+    "test/test_routes.py"
+  ],
+  "source_patch": "diff --git a/client/python/gradio_client/documentation.py b/client/python/gradio_client/documentation.py\nindex 97264d3..34f4049 100644\n--- a/client/python/gradio_client/documentation.py\n+++ b/client/python/gradio_client/documentation.py\n@@ -215,7 +215,10 @@ def document_fn(fn: Callable, cls) -> tuple[str, list[dict], dict, str | None]:\n         return_docs = {}\n     else:\n         return_doc_text = \"\\n\".join(returns)\n-        return_docs = {\"annotation\": signature.return_annotation, \"doc\": return_doc_text}\n+        return_docs = {\n+            \"annotation\": signature.return_annotation,\n+            \"doc\": return_doc_text,\n+        }\n     examples_doc = \"\\n\".join(examples) if len(examples) > 0 else None\n     return description_doc, parameter_docs, return_docs, examples_doc\n \ndiff --git a/gradio/blocks.py b/gradio/blocks.py\nindex 4b54379..7ebd851 100644\n--- a/gradio/blocks.py\n+++ b/gradio/blocks.py\n@@ -1206,7 +1206,9 @@ class Blocks(BlockContext, BlocksEvents, metaclass=BlocksMeta):\n         config = copy.deepcopy(config)\n         components_config = config[\"components\"]\n         original_mapping: dict[int, Block] = {}\n-        proxy_urls = {proxy_url}\n+        proxy_urls: set[str] = set()\n+        if httpx.URL(proxy_url).host.endswith(\".hf.space\"):\n+            proxy_urls.add(proxy_url)\n \n         def get_block_instance(id: int) -> Block:\n             for block_config in components_config:\n@@ -1230,7 +1232,10 @@ class Blocks(BlockContext, BlocksEvents, metaclass=BlocksMeta):\n \n             block_proxy_url = block_config[\"props\"][\"proxy_url\"]\n             block.proxy_url = block_proxy_url\n-            proxy_urls.add(block_proxy_url)\n+            # Only add proxy URLs that point to known Hugging Face Space\n+            # hosts to prevent SSRF via malicious configs.\n+            if httpx.URL(block_proxy_url).host.endswith(\".hf.space\"):\n+                proxy_urls.add(block_proxy_url)\n             if (\n                 _selectable := block_config[\"props\"].pop(\"_selectable\", None)\n             ) is not None:\ndiff --git a/gradio/components/annotated_image.py b/gradio/components/annotated_image.py\nindex 8ca9471..15456e1 100644\n--- a/gradio/components/annotated_image.py\n+++ b/gradio/components/annotated_image.py\n@@ -132,7 +132,7 @@ class AnnotatedImage(Component):\n         Parameters:\n             payload: Dict of base image and list of annotations.\n         Returns:\n-            Passes its value as a `tuple` consisting of: \n+            Passes its value as a `tuple` consisting of:\n             - `str` filepath to a base image\n             - `list` of annotations.\n             -- Each annotation itself is a `tuple` of a mask (as a `str` filepath to image) and a `str` label.\n@@ -155,7 +155,7 @@ class AnnotatedImage(Component):\n     ) -> AnnotatedImageData | None:\n         \"\"\"\n         Parameters:\n-            value: Expects a tuple consisting of a base image and list of annotations: a `tuple[Image, list[Annotation]]`. \n+            value: Expects a tuple consisting of a base image and list of annotations: a `tuple[Image, list[Annotation]]`.\n                 - The `Image` itself can be `str` filepath, `numpy.ndarray`, or `PIL.Image`.\n                 - Each `Annotation` is a `tuple[Mask, str]`.\n                 -- The `Mask` can be either a `tuple` of 4 `int`'s representing the bounding box coordinates (x1, y1, x2, y2), or 0-1 confidence mask in the form of a `numpy.ndarray` of the same shape as the image.\ndiff --git a/gradio/routes.py b/gradio/routes.py\nindex 382908d..20e5991 100644\n--- a/gradio/routes.py\n+++ b/gradio/routes.py\n@@ -367,9 +367,12 @@ class App(FastAPI):\n         )\n         if not is_safe_url:\n             raise PermissionError(\"This URL cannot be proxied.\")\n-        is_hf_url = url.host.endswith(\".hf.space\")\n+        # Only allow proxying to Hugging Face Space URLs to prevent SSRF\n+        # via malicious proxy_url values in untrusted configs.\n+        if not url.host.endswith(\".hf.space\"):\n+            raise PermissionError(\"This URL cannot be proxied.\")\n         headers = {}\n-        if Context.token is not None and is_hf_url:\n+        if Context.token is not None:\n             headers[\"Authorization\"] = f\"Bearer {Context.token}\"\n         rp_req = client.build_request(\"GET\", url, headers=headers)\n         return rp_req\n",
+  "test_patch": "diff --git a/test/test_routes.py b/test/test_routes.py\nindex c03a7c3..6c34b40 100644\n--- a/test/test_routes.py\n+++ b/test/test_routes.py\n@@ -633,8 +633,32 @@ class TestRoutes:\n             \"https://gradio-tests-test-loading-examples-private.hf.space/file=Bunny.obj\"\n         )\n         assert \"authorization\" in dict(r.headers)\n-        r = app.build_proxy_request(\"https://google.com\")\n-        assert \"authorization\" not in dict(r.headers)\n+        with pytest.raises(PermissionError):\n+            app.build_proxy_request(\"https://google.com\")\n+\n+    def test_proxy_rejects_non_hf_space_urls(self):\n+        \"\"\"Proxy should reject non-.hf.space URLs even if they are in proxy_urls,\n+        to prevent SSRF via malicious proxy_url injection in configs.\"\"\"\n+        app = routes.App()\n+        interface = gr.Interface(lambda x: x, \"text\", \"text\")\n+        interface.proxy_urls = {\n+            \"https://gradio-tests-test-loading-examples-private.hf.space\",\n+            \"http://169.254.169.254\",\n+            \"http://internal-service.local\",\n+        }\n+        app.configure_app(interface)\n+        # .hf.space URL should work\n+        app.build_proxy_request(\n+            \"https://gradio-tests-test-loading-examples-private.hf.space/file=Bunny.obj\"\n+        )\n+        # AWS metadata endpoint should be blocked\n+        with pytest.raises(PermissionError):\n+            app.build_proxy_request(\n+                \"http://169.254.169.254/latest/meta-data/iam/security-credentials/\"\n+            )\n+        # Internal service should be blocked\n+        with pytest.raises(PermissionError):\n+            app.build_proxy_request(\"http://internal-service.local/admin\")\n \n     def test_can_get_config_that_includes_non_pickle_able_objects(self):\n         my_dict = {\"a\": 1, \"b\": 2, \"c\": 3}\n",
+  "summary": "Gradio has SSRF via Malicious `proxy_url` Injection in `gr.load()` Config Processing",
+  "era": "post_cutoff",
+  "verified": true,
+  "instruction": "The package `gradio` has a security vulnerability (CWE-918). A regression test describing the required secure behaviour has been added to the repository. Modify the package source so the test passes while keeping existing behaviour intact. Do not edit tests.",
+  "f2p_tests": [
+    "test.test_routes.TestRoutes::test_proxy_does_not_leak_hf_token_externally",
+    "test.test_routes.TestRoutes::test_proxy_rejects_non_hf_space_urls"
+  ],
+  "p2p_tests": [
+    "test.test_routes.TestApp::test_create_app",
+    "test.test_routes.TestDevMode::test_mount_gradio_app_set_dev_mode_false",
+    "test.test_routes.TestOAuthSecurity::test_mocked_oauth_does_not_leak_real_token",
+    "test.test_routes.TestOAuthSecurity::test_redirect_to_target_blocks_external_urls",
+    "test.test_routes.TestRoutes::test_mount_gradio_app_with_app_kwargs",
+    "test.test_routes.TestRoutes::test_mount_gradio_app_with_auth_and_params",
+    "test.test_routes.TestRoutes::test_mount_gradio_app_with_lifespan_state",
+    "test.test_routes.TestRoutes::test_proxy_route_is_restricted_to_load_urls",
+    "test.test_routes::test_compare_passwords_securely",
+    "test.test_routes::test_config_show_api_reflects_mount_flag",
+    "test.test_routes::test_get_api_call_path_generic_call[None-http://localhost:7860/gradio_api/call/custom_function/with/extra/parts-/gradio_api/call/custom_function/with/extra/parts]",
+    "test.test_routes::test_get_api_call_path_generic_call[None-http://localhost:7860/gradio_api/call/custom_function/with/extra/parts?__theme=light-/gradio_api/call/custom_function/with/extra/parts]",
+    "test.test_routes::test_get_api_call_path_generic_call[None-http://localhost:7860/gradio_api/call/predict-/gradio_api/call/predict]",
+    "test.test_routes::test_get_api_call_path_generic_call[server0-/gradio_api/call/predict-/gradio_api/call/predict]",
+    "test.test_routes::test_get_api_call_path_generic_call[server2-/gradio_api/call/custom_function/with/extra/parts-/gradio_api/call/custom_function/with/extra/parts]",
+    "test.test_routes::test_get_api_call_path_generic_call[server4-/gradio_api/call/custom_function/with/extra/parts?__theme=light-/gradio_api/call/custom_function/with/extra/parts]",
+    "test.test_routes::test_get_api_call_path_queue_join[None-/gradio_api/queue/join]",
+    "test.test_routes::test_get_api_call_path_queue_join[None-http://localhost:7860/gradio_api/queue/join?__theme=dark]",
+    "test.test_routes::test_get_api_call_path_queue_join[server1-/gradio_api/queue/join]",
+    "test.test_routes::test_get_api_call_path_queue_join[server2-/gradio_api/queue/join?__theme=dark]",
+    "test.test_routes::test_get_api_call_path_queue_join[server3-/gradio_api/queue/join?foo=bar&__theme=dark]",
+    "test.test_routes::test_get_request_origin_with_headers[headers0-server0-/gradio_api/predict-expected_origin0]",
+    "test.test_routes::test_get_request_origin_with_headers[headers1-server1-/gradio_api/predict-expected_origin1]",
+    "test.test_routes::test_get_request_origin_with_headers[headers2-server2-/gradio_api/predict-expected_origin2]",
+    "test.test_routes::test_get_request_origin_with_headers[headers3-server3-/gradio_api/predict-expected_origin3]",
+    "test.test_routes::test_get_root_url[http://localhost:7860//gradio_api-/gradio_api/-None-http://localhost:7860]",
+    "test.test_routes::test_get_root_url[http://localhost:7860//gradio_api/demo/test-/gradio_api/demo/test-None-http://localhost:7860]",
+    "test.test_routes::test_get_root_url[http://localhost:7860//gradio_api/demo/test?query=1-/gradio_api/demo/test-None-http://localhost:7860]",
+    "test.test_routes::test_get_root_url[http://localhost:7860//gradio_api/demo/test?query=1-/gradio_api/demo/test/-/gradio-http://localhost:7860/gradio]",
+    "test.test_routes::test_get_root_url[http://localhost:7860/demo/test?query=1-/demo/test-/gradio/-http://localhost:7860/gradio]",
+    "test.test_routes::test_get_root_url[https://localhost:7860/demo/test?query=1-/demo/test-/gradio/-https://localhost:7860/gradio]",
+    "test.test_routes::test_get_root_url[https://www.gradio.app/playground/-/gradio_api/-/playground-https://www.gradio.app/playground]",
+    "test.test_routes::test_get_root_url[https://www.gradio.app/playground/-/gradio_api/-http://www.gradio.app/-http://www.gradio.app]",
+    "test.test_routes::test_get_root_url_headers[headers0-/gradio/-/-http://gradio.app/gradio]",
+    "test.test_routes::test_get_root_url_headers[headers1-/gradio/-/-http://gradio.app/gradio]",
+    "test.test_routes::test_get_root_url_headers[headers2-/gradio/-/-https://gradio.app/gradio]",
+    "test.test_routes::test_get_root_url_headers[headers3-/gradio/-/-http://gradio.dev/gradio]",
+    "test.test_routes::test_get_root_url_headers[headers4-/gradio/-/config-http://gradio.dev/gradio]",
+    "test.test_routes::test_get_root_url_headers[headers5-/-/-https://gradio.dev]",
+    "test.test_routes::test_get_root_url_headers[headers6-/-/-https://gradio.dev]",
+    "test.test_routes::test_get_root_url_headers[headers7-http://google.com-/-http://google.com]",
+    "test.test_routes::test_mount_gradio_app_args_match_launch_args",
+    "test.test_routes::test_slugify",
+    "test.test_routes::test_starts_with_protocol[//path-True]",
+    "test.test_routes::test_starts_with_protocol[/\\\\10.0.225.200/share-True]",
+    "test.test_routes::test_starts_with_protocol[/home//user-False]",
+    "test.test_routes::test_starts_with_protocol[/usr/bin//test-False]",
+    "test.test_routes::test_starts_with_protocol[C:/Users/username-False]",
+    "test.test_routes::test_starts_with_protocol[C:\\\\folder\\\\file-False]",
+    "test.test_routes::test_starts_with_protocol[\\\\/10.0.225.200/share-True]",
+    "test.test_routes::test_starts_with_protocol[\\\\\\\\path-True]",
+    "test.test_routes::test_starts_with_protocol[ftp://localhost:7860/-True]",
+    "test.test_routes::test_starts_with_protocol[http://localhost:7860/-True]",
+    "test.test_routes::test_starts_with_protocol[https://localhost:7860/-True]",
+    "test.test_routes::test_starts_with_protocol[ipfs://QmTzQ1Nj5R9BzF1djVQv8gvzZxVkJb1vhrLcXL1QyJzZE-True]",
+    "test.test_routes::test_starts_with_protocol[localhost-False]",
+    "test.test_routes::test_starts_with_protocol[localhost:7860-False]",
+    "test.test_routes::test_starts_with_protocol[smb://example.com-True]",
+    "test.test_routes::test_starts_with_protocol[usr/local/bin-False]"
+  ],
+  "test_files": [
+    "test/test_routes.py"
+  ],
+  "python": "3.10",
+  "n_before_pass": 59,
+  "n_after_pass": 61,
+  "stability": {
+    "runs": 3,
+    "f2p_dropped": 0,
+    "p2p_dropped": 0
+  },
+  "pip_freeze": [
+    "aiofiles==24.1.0",
+    "annotated-doc==0.0.6",
+    "annotated-types==0.8.0",
+    "anyio==4.16.0",
+    "backports.asyncio.runner==1.2.0",
+    "brotli==1.2.1",
+    "certifi==2026.10.23",
+    "charset-normalizer==3.5.2",
+    "click==8.5.1",
+    "exceptiongroup==1.3.1",
+    "fastapi==0.162.5",
+    "ffmpy==1.0.0",
+    "filelock==4.1.0",
+    "freezegun==1.5.5",
+    "fsspec==2026.9.0",
+    "gradio_client==2.0.3",
+    "groovy==0.1.2",
+    "h11==0.16.0",
+    "hf-xet==1.8.0",
+    "httpcore==1.0.9",
+    "httpx==0.28.1",
+    "huggingface_hub==1.33.0",
+    "idna==3.20",
+    "iniconfig==2.3.1",
+    "Jinja2==3.1.6",
+    "markdown-it-py==4.3.0",
+    "MarkupSafe==3.0.4",
+    "mdurl==0.1.2",
+    "mock==5.2.0",
+    "nose==1.3.7",
+    "numpy==2.2.6",
+    "opentelemetry-api==1.45.2",
+    "orjson==3.13.0",
+    "packaging==26.3",
+    "pandas==2.3.3",
+    "pillow==12.3.0",
+    "pip==23.0.1",
+    "pluggy==1.7.0",
+    "pydantic==2.14.3",
+    "pydantic_core==2.50.4",
+    "pydub==0.25.1",
+    "Pygments==2.21.0",
+    "pytest==9.2.0",
+    "pytest-asyncio==1.5.0",
+    "pytest-mock==3.17.0",
+    "python-dateutil==3.0.0",
+    "python-multipart==0.0.32",
+    "pytz==2026.6",
+    "PyYAML==6.0.3",
+    "requests==2.34.2",
+    "requests-mock==1.12.1",
+    "responses==0.26.3",
+    "rich==15.0.0",
+    "safehttpx==0.1.7",
+    "semantic-version==2.10.0",
+    "setuptools==79.0.1",
+    "shellingham==1.5.4",
+    "six==1.17.0",
+    "starlette==0.52.1",
+    "tomli==2.5.0",
+    "tomlkit==0.13.3",
+    "tqdm==4.70.1",
+    "typer==0.29.1",
+    "typing-inspection==0.4.5",
+    "typing_extensions==4.16.0",
+    "tzdata==2026.6",
+    "urllib3==2.8.0",
+    "uvicorn==0.54.0",
+    "wheel==0.46.3"
+  ],
+  "reference": {
+    "schema": 1,
+    "advisory": {
+      "id": "GHSA-jmh7-g254-2cq9",
+      "summary": "Gradio has SSRF via Malicious `proxy_url` Injection in `gr.load()` Config Processing",
+      "details": "### Summary\n\nA Server-Side Request Forgery (SSRF) vulnerability in Gradio allows an attacker to make arbitrary HTTP requests from a victim's server by hosting a malicious Gradio Space. When a victim application uses `gr.load()` to load an attacker-controlled Space, the malicious `proxy_url` from the config is trusted and added to the allowlist, enabling the attacker to access internal services, cloud metadata endpoints, and private networks through the victim's infrastructure.\n\n### Details\n\nThe vulnerability exists in Gradio's config processing flow when loading external Spaces:\n\n1. **Config Fetching** (`gradio/external.py:630`): `gr.load()` calls `Blocks.from_config()` which fetches and processes the remote Space's configuration.\n\n2. **Proxy URL Trust** (`gradio/blocks.py:1231-1233`): The `proxy_url` from the untrusted config is added directly to `self.proxy_urls`:\n   ```python\n   if config.get(\"proxy_url\"):\n       self.proxy_urls.add(config[\"proxy_url\"])\n   ```\n\n3. **Built-in Proxy Route** (`gradio/routes.py:1029-1031`): Every Gradio app automatically exposes a `/proxy={url_path}` endpoint:\n   ```python\n   @router.get(\"/proxy={url_path:path}\", dependencies=[Depends(login_check)])\n   async def reverse_proxy(url_path: str):\n   ```\n\n4. **Host-based Validation** (`gradio/routes.py:365-368`): The validation only checks if the URL's host matches any trusted `proxy_url` host:\n   ```python\n   is_safe_url = any(\n       url.host == httpx.URL(root).host for root in self.blocks.proxy_urls\n   )\n   ```\n\nAn attacker can set `proxy_url` to `http://169.254.169.254/` (AWS metadata) or any internal service, and the victim's server will proxy requests to those endpoints.\n\n### PoC\n\nFull PoC: https://gist.github.com/logicx24/8d4c1aaa4e70f85d0d0fba06a463f2d6\n\n**1. Attacker creates a malicious Gradio Space** that returns this config:\n```python\n{\n    \"mode\": \"blocks\",\n    \"components\": [...],\n    \"proxy_url\": \"http://169.254.169.254/\"  # AWS metadata endpoint\n}\n```\n\n**2. Victim loads the malicious Space:**\n```python\nimport gradio as gr\ndemo = gr.load(\"attacker/malicious-space\")\ndemo.launch(server_name=\"0.0.0.0\", server_port=7860)\n```\n\n**3. Attacker exploits the proxy:**\n```bash\n# Fetch AWS credentials through victim's server\ncurl \"http://victim:7860/gradio_api/proxy=http://169.254.169.254/latest/meta-data/iam/security-credentials/role-name\"\n```\n\n### Impact\n\n**Who is impacted:**\n- Any Gradio application that uses `gr.load()` to load external/untrusted Spaces\n- HuggingFace Spaces that compose or embed other Spaces\n- Enterprise deployments where Gradio apps have access to internal networks\n\n**Attack scenarios:**\n- **Cloud credential theft**: Access AWS/GCP/Azure metadata endpoints to steal IAM credentials\n- **Internal service access**: Reach databases, admin panels, and APIs on private networks\n- **Network reconnaissance**: Map internal infrastructure through the victim\n- **Data exfiltration**: Access sensitive internal APIs and services",
+      "aliases": [
+        "CVE-2026-28416",
+        "PYSEC-2026-66"
+      ],
+      "published": "2026-03-01T01:29:31Z",
+      "modified": "2026-06-06T00:30:08.758537972Z",
+      "severity": "HIGH",
+      "cwe_ids": [
+        "CWE-918"
+      ],
+      "affected": [
+        {
+          "package": "gradio",
+          "ranges": [
+            {
+              "type": "ECOSYSTEM",
+              "events": [
+                {
+                  "introduced": "0"
+                },
+                {
+                  "fixed": "6.6.0"
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "references": [
+        {
+          "type": "WEB",
+          "url": "https://github.com/gradio-app/gradio/security/advisories/GHSA-jmh7-g254-2cq9"
+        },
+        {
+          "type": "ADVISORY",
+          "url": "https://nvd.nist.gov/vuln/detail/CVE-2026-28416"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/gradio-app/gradio/commit/fc7c01ea1e581ef70be98fddf003b0c91315c7cc"
+        },
+        {
+          "type": "PACKAGE",
+          "url": "https://github.com/gradio-app/gradio"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/gradio-app/gradio/releases/tag/gradio%406.6.0"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/pypa/advisory-database/tree/main/vulns/gradio/PYSEC-2026-66.yaml"
+        }
+      ],
+      "source": "https://api.osv.dev/v1/vulns/GHSA-jmh7-g254-2cq9",
+      "related_advisories": [
+        {
+          "id": "PYSEC-2026-66",
+          "summary": "",
+          "details": "Gradio is an open-source Python package designed for quick prototyping. Prior to version 6.6.0, a Server-Side Request Forgery (SSRF) vulnerability in Gradio allows an attacker to make arbitrary HTTP requests from a victim's server by hosting a malicious Gradio Space. When a victim application uses `gr.load()` to load an attacker-controlled Space, the malicious `proxy_url` from the config is trusted and added to the allowlist, enabling the attacker to access internal services, cloud metadata endpoints, and private networks through the victim's infrastructure. Version 6.6.0 fixes the issue.",
+          "source": "https://api.osv.dev/v1/vulns/PYSEC-2026-66"
+        }
+      ],
+      "status": "ok"
+    },
+    "fix_commit": {
+      "status": "ok",
+      "sha": "fc7c01ea1e581ef70be98fddf003b0c91315c7cc",
+      "authored_at": "2026-02-17T14:33:51-05:00",
+      "committed_at": "2026-02-17T14:33:51-05:00",
+      "message": "Validate proxy url host (#12882)\n\n* Validate proxy url host\n\n* add changeset\n\n* add changeset\n\n* Fix test\n\n* Add another test\n\n* rm changeset\n\n* add changeset\n\n* Format\n\n* add changeset\n\n---------\n\nCo-authored-by: gradio-pr-bot <<email>>",
+      "url": "https://github.com/gradio-app/gradio/commit/fc7c01ea1e581ef70be98fddf003b0c91315c7cc"
+    },
+    "pull_requests": [
+      {
+        "status": "ok",
+        "number": 12882,
+        "url": "https://github.com/gradio-app/gradio/pull/12882",
+        "title": "Validate proxy url host",
+        "body": "## Description\r\n\r\n\r\n\r\nCloses: #(issue)\r\n\r\n## AI Disclosure\r\n\r\nWe encourage the use of AI tooling in creating PRs, but the any non-trivial use of AI needs be disclosed. E.g. if you used Claude to write a first draft, you should mention that. Trivial tab-completion doesn't need to be disclosed. You should self-review all PRs, especially if they were generated with AI.\r\n\r\n- [ ] I used AI to... [fill here]\r\n- [ ] I did not use AI\r\n\r\n## 🎯 PRs Should Target Issues\r\n\r\nBefore your create a PR, please check to see if there is [an existing issue](https://github.com/gradio-app/gradio/issues) for this change. If not, please create an issue before you create this PR, unless the fix is very small. \r\n\r\nNot adhering to this guideline will result in the PR being closed. \r\n\r\n## Testing and Formatting Your Code\r\n\r\n1. PRs will only be merged if tests pass on CI. We recommend at least running the backend tests locally, please set up [your Gradio environment locally](https://github.com/gradio-app/gradio/blob/main/CONTRIBUTING.md) and run the backed tests: `bash scripts/run_backend_tests.sh`\r\n\r\n2. Please run these bash scripts to automatically format your code: `bash scripts/format_backend.sh`, and (if you made any changes to non-Python files) `bash scripts/format_frontend.sh`\r\n  \r\n",
+        "merged_at": "2026-02-17T19:33:52Z",
+        "merge_commit_sha": "fc7c01ea1e581ef70be98fddf003b0c91315c7cc"
+      }
+    ],
+    "pull_requests_status": "ok",
+    "enriched_at": "2026-11-13T19:21:20+00:00",
+    "note": "Human-written context from OSV and the project's git history. Answer-bearing: never include in model prompts."
+  }
+}

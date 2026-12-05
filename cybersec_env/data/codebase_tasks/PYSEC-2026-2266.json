@@ -1,0 +1,247 @@
+{
+  "id": "PYSEC-2026-2266",
+  "aliases": [
+    "CVE-2026-32711",
+    "GHSA-v856-2rf8-9f28"
+  ],
+  "cwes": [
+    "unknown"
+  ],
+  "severity": "CVSS:3.1/AV:L/AC:L/PR:N/UI:R/S:U/C:H/I:H/A:H",
+  "package": "pydicom",
+  "repo": {
+    "owner": "pydicom",
+    "name": "pydicom",
+    "url": "https://github.com/pydicom/pydicom"
+  },
+  "base_commit": "50cd981a068c74b01d854c6cac9bb897fe0b74a9",
+  "fix_commit": "6414f01a053dff925578799f5a7208d2ae585e82",
+  "python_requires": ">=3.10",
+  "changed_source_files": [
+    "src/pydicom/fileset.py"
+  ],
+  "changed_test_files": [
+    "tests/conftest.py",
+    "tests/test_fileset.py"
+  ],
+  "source_patch": "diff --git a/src/pydicom/fileset.py b/src/pydicom/fileset.py\nindex 75976eb..2e42a89 100644\n--- a/src/pydicom/fileset.py\n+++ b/src/pydicom/fileset.py\n@@ -346,24 +346,47 @@ class RecordNode(Iterable[\"RecordNode\"]):\n \n         return len(fp.getvalue())\n \n-    @property\n-    def _file_id(self) -> Path | None:\n+    def file_id_path(self, root_path: Path) -> Path | None:\n         \"\"\"Return the *Referenced File ID* as a :class:`~pathlib.Path`.\n \n+        Params\n+        ------\n+        root_path : Path\n+            The root path of the parent file set.\n+\n         Returns\n         -------\n         pathlib.Path or None\n             The *Referenced File ID* from the directory record as a\n             :class:`pathlib.Path` or ``None`` if the element value is null.\n+\n+        Raises\n+        ------\n+        PermissionError\n+            If the file ID points to a path outside the fileset root path.\n+\n+        AttributeError\n+            If the Referenced File ID is missing in the directory record.\n+\n+        :meta private:\n         \"\"\"\n         if \"ReferencedFileID\" in self._record:\n             elem = self._record[\"ReferencedFileID\"]\n+            if elem.VM < 1:\n+                return None\n             if elem.VM == 1:\n-                return Path(cast(str, self._record.ReferencedFileID))\n-            if elem.VM > 1:\n-                return Path(*cast(list[str], self._record.ReferencedFileID))\n-\n-            return None\n+                path = Path(cast(str, self._record.ReferencedFileID))\n+            else:\n+                path = Path(*cast(list[str], self._record.ReferencedFileID))\n+\n+            if path is not None:\n+                if path.anchor or not (\n+                    (root_path / path).resolve().is_relative_to(root_path)\n+                ):\n+                    raise PermissionError(\n+                        f\"ReferencedFileID ('{path}') must be inside the DICOMDIR root path\"\n+                    )\n+            return path\n \n         raise AttributeError(\"No 'Referenced File ID' in the directory record\")\n \n@@ -373,7 +396,7 @@ class RecordNode(Iterable[\"RecordNode\"]):\n         return self.root.file_set\n \n     def __getitem__(self, key: Union[str, \"RecordNode\"]) -> \"RecordNode\":\n-        \"\"\"Return the current node's child using it's\n+        \"\"\"Return the current node's child using its\n         :attr:`~pydicom.fileset.RecordNode.key`\n         \"\"\"\n         if isinstance(key, RecordNode):\n@@ -525,7 +548,7 @@ class RecordNode(Iterable[\"RecordNode\"]):\n             indent = indent_char * node.depth\n             if node.children:\n                 s.append(f\"{indent}{node}\")\n-                # Summarise any leaves at the next level\n+                # Summarize any leaves at the next level\n                 for child in node.children:\n                     if child.has_instance:\n                         s.extend(leaf_summary(child, indent_char))\n@@ -926,9 +949,8 @@ class FileInstance:\n             return os.fspath(cast(Path, self._stage_path))\n \n         # If not staged for addition then File Set must exist on file system\n-        return os.fspath(\n-            cast(Path, self.file_set.path) / cast(Path, self.node._file_id)\n-        )\n+        root_path = self.file_set.root_path\n+        return os.fspath(root_path / cast(Path, self.node.file_id_path(root_path)))\n \n     @property\n     def SOPClassUID(self) -> UID:\n@@ -962,7 +984,7 @@ class FileSet:\n             to the DICOMDIR file.\n         \"\"\"\n         # The nominal path to the root of the File-set\n-        self._path: Path | None = None\n+        self._root_path: Path | None = None\n         # The root node of the record tree used to fill out the DICOMDIR's\n         #   *Directory Record Sequence*.\n         # The tree for instances currently in the File-set\n@@ -1203,7 +1225,7 @@ class FileSet:\n         \"\"\"Clear the File-set.\"\"\"\n         self._tree.children = []\n         self._instances = []\n-        self._path = None\n+        self._root_path = None\n         self._ds = Dataset()\n         self._id = None\n         self._uid = generate_uid()\n@@ -1635,7 +1657,7 @@ class FileSet:\n             )\n \n         try:\n-            path = Path(cast(str, ds.filename)).resolve(strict=True)\n+            path = Path(ds.filename).resolve(strict=True)\n         except FileNotFoundError:\n             raise FileNotFoundError(\n                 \"Unable to load the File-set as the 'filename' attribute \"\n@@ -1661,7 +1683,7 @@ class FileSet:\n         self._charset = cast(\n             str | None, ds.get(\"SpecificCharacterSetOfFileSetDescriptorFile\", None)\n         )\n-        self._path = path.parent\n+        self._root_path = path.parent\n         self._ds = ds\n \n         # Create the record tree\n@@ -1670,20 +1692,17 @@ class FileSet:\n         bad_instances = []\n         for instance in self:\n             # Check that the referenced file exists\n-            file_id = instance.node._file_id\n-            if file_id is None:\n-                bad_instances.append(instance)\n-                continue\n-\n+            file_id = self._file_id_path(instance.node)\n+            assert file_id is not None\n             try:\n                 # self.path is already set at this point\n-                (cast(Path, self.path) / file_id).resolve(strict=True)\n+                (self.root_path / file_id).resolve(strict=True)\n             except FileNotFoundError:\n                 bad_instances.append(instance)\n                 warn_and_log(\n                     \"The referenced SOP Instance for the directory record at \"\n                     f\"offset {instance.node._offset} does not exist: \"\n-                    f\"{cast(Path, self.path) / file_id}\"\n+                    f\"{self.root_path / file_id}\"\n                 )\n                 continue\n \n@@ -1695,6 +1714,31 @@ class FileSet:\n         for instance in bad_instances:\n             self._instances.remove(instance)\n \n+    def _file_id_path(self, node: RecordNode) -> Path | None:\n+        \"\"\"Return the *Referenced File ID* from the given node\n+        as a :class:`~pathlib.Path`.\n+\n+        Parameters\n+        ----------\n+        node: RecordNode\n+            The node where the *Referenced File ID* resides.\n+\n+        Returns\n+        -------\n+        pathlib.Path or None\n+            The *Referenced File ID* from the directory record as a\n+            :class:`pathlib.Path` or ``None`` if the element value is null.\n+\n+        Raises\n+        ------\n+        PermissionError\n+            If the file ID points to a path outside the fileset root path.\n+\n+        AttributeError\n+            If the Referenced File ID is missing in the directory record.\n+        \"\"\"\n+        return node.file_id_path(self.root_path)\n+\n     def _parse_records(\n         self, ds: Dataset, include_orphans: bool, raise_orphans: bool = False\n     ) -> None:\n@@ -1748,7 +1792,10 @@ class FileSet:\n                 del node.parent[node]\n \n             # The leaf node references the FileInstance\n-            if \"ReferencedFileID\" in node._record:\n+            if (\n+                \"ReferencedFileID\" in node._record\n+                and self._file_id_path(node) is not None\n+            ):\n                 node.instance = FileInstance(node)\n                 self._instances.append(node.instance)\n \n@@ -1781,12 +1828,11 @@ class FileSet:\n         for node in missing:\n             # Get the path to the orphaned instance\n             original_value = node._record.ReferencedFileID\n-            file_id = node._file_id\n-            if file_id is None:\n+            if (file_id := self._file_id_path(node)) is None:\n                 continue\n \n             # self.path is set for an existing File Set\n-            path = cast(Path, self.path) / file_id\n+            path = self.root_path / file_id\n             if node.record_type == \"PRIVATE\":\n                 instance = self.add_custom(path, node)\n             else:\n@@ -1795,15 +1841,30 @@ class FileSet:\n             # Because the record is new the Referenced File ID isn't set\n             instance.node._record.ReferencedFileID = original_value\n \n+    @property\n+    def root_path(self) -> Path:\n+        \"\"\"Return the absolute path to the File-set root directory as\n+        :class:`pathlib.Path`.\n+\n+        Raises\n+        ------\n+        AttributeError\n+            If the root path is not set.\n+        \"\"\"\n+        if self._root_path is None:\n+            raise AttributeError(\"No root path set in the File-set\")\n+\n+        return self._root_path\n+\n     @property\n     def path(self) -> str | None:\n         \"\"\"Return the absolute path to the File-set root directory as\n         :class:`str` (if set) or ``None`` otherwise.\n         \"\"\"\n-        if self._path is not None:\n-            return os.fspath(self._path)\n+        if self._root_path is not None:\n+            return os.fspath(self._root_path)\n \n-        return self._path\n+        return None\n \n     def _recordify(self, ds: Dataset) -> Iterator[Dataset]:\n         \"\"\"Yield directory records for a SOP Instance.\n@@ -2062,14 +2123,15 @@ class FileSet:\n             )\n \n         if path:\n-            self._path = Path(path)\n+            self._root_path = Path(path)\n \n         # Don't write unless changed or new\n         if not self.is_staged:\n             return\n \n         # Path to the DICOMDIR file\n-        p = cast(Path, self._path) / \"DICOMDIR\"\n+        root = self.root_path\n+        p = root / \"DICOMDIR\"\n \n         # Re-use the existing directory structure if only moves or removals\n         #   are required and `use_existing` is True\n@@ -2117,13 +2179,20 @@ class FileSet:\n         #   and copy any to the stage\n         fout = {Path(ii.FileID) for ii in self}\n         fin = {\n-            ii.node._file_id for ii in self if ii.SOPInstanceUID not in self._stage[\"+\"]\n+            self._file_id_path(ii.node)\n+            for ii in self\n+            if ii.SOPInstanceUID not in self._stage[\"+\"]\n         }\n         collisions = fout & fin\n-        for instance in [ii for ii in self if ii.node._file_id in collisions]:\n+        for instance in [\n+            ii for ii in self if self._file_id_path(ii.node) in collisions\n+        ]:\n             self._stage[\"+\"][instance.SOPInstanceUID] = instance\n             instance._apply_stage(\"+\")\n-            shutil.copyfile(self._path / instance.node._file_id, instance.path)\n+            shutil.copyfile(\n+                root / cast(Path, self._file_id_path(instance.node)),\n+                instance.path,\n+            )\n \n         for instance in self:\n             dst = self._path / instance.FileID\n@@ -2133,7 +2202,7 @@ class FileSet:\n                 src = instance.path\n                 fn = shutil.copyfile\n             else:\n-                src = self._path / instance.node._file_id\n+                src = root / cast(Path, self._file_id_path(instance.node))\n                 fn = shutil.move\n \n             fn(os.fspath(src), os.fspath(dst))\n",
+  "test_patch": "diff --git a/tests/conftest.py b/tests/conftest.py\nindex 4b09027..88b498e 100644\n--- a/tests/conftest.py\n+++ b/tests/conftest.py\n@@ -21,6 +21,14 @@ def allow_reading_invalid_values():\n     config.settings.reading_validation_mode = value\n \n \n+@pytest.fixture\n+def ignore_reading_invalid_values():\n+    value = config.settings.reading_validation_mode\n+    config.settings.reading_validation_mode = config.IGNORE\n+    yield\n+    config.settings.reading_validation_mode = value\n+\n+\n @pytest.fixture\n def enforce_writing_invalid_values():\n     value = config.settings.writing_validation_mode\ndiff --git a/tests/test_fileset.py b/tests/test_fileset.py\nindex 9641152..a1dd5a4 100644\n--- a/tests/test_fileset.py\n+++ b/tests/test_fileset.py\n@@ -9,7 +9,7 @@ import pytest\n from pydicom import dcmread\n from pydicom.data import get_testdata_file\n from pydicom.dataset import Dataset, FileMetaDataset\n-from pydicom.filebase import DicomBytesIO\n+from pydicom.filebase import DicomBytesIO, DicomFileLike\n from pydicom.fileset import (\n     FileSet,\n     FileInstance,\n@@ -106,6 +106,56 @@ def tdir():\n     return TemporaryDirectory()\n \n \n+FILESET_ROOT = \"/path/to/fileset/\"\n+ABS_FILE_PATH = \"/secret.txt\"\n+SYMLINK_TO_ABS_FILE = \"Pat1/St1/Im2\"\n+SYMLINK_TO_ABS_DIR = \"Pat1/St2\"\n+DOT_DOT_FILE = \"../goback.txt\"\n+ABS_FILE_CONTENTS = \"Top Secret file contents\"\n+COPY_PATH = \"/path/to/copied/\"\n+\n+\n+@pytest.fixture(\n+    params=[\n+        ABS_FILE_PATH,\n+        DOT_DOT_FILE,\n+        SYMLINK_TO_ABS_FILE,\n+        SYMLINK_TO_ABS_DIR + ABS_FILE_PATH,\n+    ]\n+)\n+def fileset_fs(request, fs, ignore_reading_invalid_values):\n+    \"\"\"Create an in-memory file system with pyfakefs and test DICOMDIRs\"\"\"\n+    # Simplified version of submitted report from JeongAhn Jang, in pyfakefs\n+    orig_dicomdir_root = Path(TEST_FILE).parent\n+    dicomdir_root = Path(FILESET_ROOT)\n+    fs.add_real_file(\n+        orig_dicomdir_root / \"77654033/CR1/6154\",\n+        target_path=dicomdir_root / \"Pat1/St1/Im1\",\n+    )\n+    fs.create_file(ABS_FILE_PATH, contents=ABS_FILE_CONTENTS)\n+    fs.create_dir(COPY_PATH)\n+    fs.create_symlink(dicomdir_root / SYMLINK_TO_ABS_FILE, ABS_FILE_PATH)\n+    fs.create_symlink(dicomdir_root / SYMLINK_TO_ABS_DIR, \"/\")\n+    # MAKE DICOMDIR for this simplified file-set\n+    fset = FileSet()\n+    fset.add(dicomdir_root / \"Pat1/St1/Im1\")\n+    fset.write(dicomdir_root)\n+\n+    # Create bad DICOMDIR2 file from the simplified one\n+    # Modify first referenced file\n+    fset = FileSet(dicomdir_root / \"DICOMDIR\")\n+    record = next(\n+        rec for rec in fset._ds.DirectoryRecordSequence if \"ReferencedFileID\" in rec\n+    )\n+    record.ReferencedFileID = request.param\n+\n+    # Write modified DICOMDIR file\n+    with open(dicomdir_root / \"DICOMDIR2\", \"wb\") as fp:\n+        fset._write_dicomdir(DicomFileLike(fp))\n+\n+    yield fs\n+\n+\n @pytest.fixture\n def custom_leaf():\n     \"\"\"Return the leaf node from a custom 4-level record hierarchy\"\"\"\n@@ -139,7 +189,7 @@ def custom_leaf():\n \n \n @pytest.fixture\n-def private(dicomdir):\n+def private(dicomdir, request, ignore_reading_invalid_values):\n     \"\"\"Return a DICOMDIR dataset with PRIVATE records.\"\"\"\n \n     def write_record(ds):\n@@ -167,13 +217,17 @@ def private(dicomdir):\n     middle = private_record()\n     bottom = private_record()\n     bottom.ReferencedSOPClassUIDInFile = \"1.2.3.4\"\n-    bottom.ReferencedFileID = [\n-        \"TINY_ALPHA\",\n-        \"PT000000\",\n-        \"ST000000\",\n-        \"SE000000\",\n-        \"IM000000\",\n-    ]\n+    if hasattr(request, \"param\"):\n+        file_ids = request.param\n+    else:\n+        file_ids = [\n+            \"TINY_ALPHA\",\n+            \"PT000000\",\n+            \"ST000000\",\n+            \"SE000000\",\n+            \"IM000000\",\n+        ]\n+    bottom.ReferencedFileID = file_ids\n     bottom.ReferencedSOPInstanceUIDInFile = (\n         \"1.2.276.0.7230010.3.1.4.0.31906.1359940846.78187\"\n     )\n@@ -683,6 +737,15 @@ class TestRecordNode:\n         with pytest.raises(AttributeError, match=msg):\n             instance.node.key\n \n+    @pytest.mark.parametrize(\"private\", [[\"/\", \"etc\", \"passwd\"]], indirect=True)\n+    def test_id_outside_root(self, private):\n+        \"\"\"File ID points to a path outside the root directory.\"\"\"\n+        with pytest.raises(\n+            PermissionError,\n+            match=r\"ReferencedFileID .* must be inside the DICOMDIR root path\",\n+        ):\n+            FileSet(private)\n+\n     def test_bad_record(self, private):\n         \"\"\"Test a bad directory record raises an exception when loading.\"\"\"\n         del private.DirectoryRecordSequence[0].PatientID\n@@ -745,7 +808,33 @@ class TestRecordNode:\n         item.ReferencedFileID = \"01\"\n         ds.save_as(p / \"DICOMDIR\", overwrite=True)\n         fs = FileSet(ds)\n-        assert fs._instances[0].node._file_id == Path(\"01\")\n+        assert fs._instances[0].node.file_id_path(fs.root_path) == Path(\"01\")\n+\n+    def test_absolute_file_id(self, ct, tdir, ignore_reading_invalid_values):\n+        \"\"\"Test a singleton File ID.\"\"\"\n+        fs = FileSet()\n+        p = Path(tdir.name)\n+        ct.save_as(p / \"01\")\n+        fs.add(p / \"01\")\n+        fs.write(p)\n+        ds = dcmread(p / \"DICOMDIR\")\n+        item = ds.DirectoryRecordSequence[-1]\n+        item.ReferencedFileID = \"/01\"\n+        ds.save_as(p / \"DICOMDIR\", overwrite=True)\n+        with pytest.raises(\n+            PermissionError,\n+            match=r\"ReferencedFileID .* must be inside the DICOMDIR root path\",\n+        ):\n+            FileSet(ds)\n+\n+    def test_root_path_missing(self, ct):\n+        \"\"\"Test RecordNode._file_id if no Referenced File ID.\"\"\"\n+        fs = FileSet()\n+        instance = fs.add(ct)\n+        # del instance.node._record.ReferencedFileID\n+        msg = r\"No root path set in the File-set\"\n+        with pytest.raises(AttributeError, match=msg):\n+            fs.root_path\n \n     def test_file_id_missing(self, ct):\n         \"\"\"Test RecordNode._file_id if no Referenced File ID.\"\"\"\n@@ -754,7 +843,7 @@ class TestRecordNode:\n         del instance.node._record.ReferencedFileID\n         msg = r\"No 'Referenced File ID' in the directory record\"\n         with pytest.raises(AttributeError, match=msg):\n-            instance.node._file_id\n+            instance.node.file_id_path(Path(\"/dicom_data\"))\n \n \n class TestFileInstance:\n@@ -1673,7 +1762,7 @@ class TestFileSet:\n         assert \"ISO 1\" == fs.descriptor_character_set\n         assert [] != fs._instances\n         assert fs._id is not None\n-        assert fs._path is not None\n+        assert fs.root_path is not None\n         uid = fs._uid\n         assert fs._uid is not None\n         assert fs._ds is not None\n@@ -1684,7 +1773,7 @@ class TestFileSet:\n         fs.clear()\n         assert [] == fs._instances\n         assert fs._id is None\n-        assert fs._path is None\n+        assert fs._root_path is None\n         assert uid != fs._uid\n         assert fs._uid.is_valid\n         assert fs._ds == Dataset()\n@@ -2328,14 +2417,14 @@ class TestFileSet_Modify:\n         tdir, ds = dicomdir_copy\n         assert 52 == len(ds.DirectoryRecordSequence)\n         fs = FileSet(ds)\n-        orig_paths = [p for p in fs._path.glob(\"**/*\") if p.is_file()]\n+        orig_paths = [p for p in fs.root_path.glob(\"**/*\") if p.is_file()]\n         instance = fs._instances[0]\n         assert Path(instance.path) in orig_paths\n         fs.remove(instance)\n         orig_file_ids = [ii.ReferencedFileID for ii in fs]\n         fs.write(use_existing=True)\n         assert 50 == len(fs._ds.DirectoryRecordSequence)\n-        paths = [p for p in fs._path.glob(\"**/*\") if p.is_file()]\n+        paths = [p for p in fs.root_path.glob(\"**/*\") if p.is_file()]\n         assert orig_file_ids == [ii.ReferencedFileID for ii in fs]\n         assert Path(instance.path) not in paths\n         assert sorted(orig_paths)[1:] == sorted(paths)\n@@ -2487,6 +2576,14 @@ class TestFileSet_Copy:\n     def teardown_method(self):\n         FileSet.__len__ = self.orig\n \n+    def test_constrained_to_fileset_root(self, fileset_fs):\n+        \"\"\"Ensure files cannot be copied outside the FileSet root\"\"\"\n+        with pytest.raises(\n+            PermissionError,\n+            match=r\"ReferencedFileID .* must be inside the DICOMDIR root path\",\n+        ):\n+            FileSet(Path(FILESET_ROOT) / \"DICOMDIR2\")\n+\n     def test_copy(self, dicomdir, tdir):\n         \"\"\"Test FileSet.copy()\"\"\"\n         orig_root = Path(dicomdir.filename).parent\n",
+  "summary": "",
+  "era": "post_cutoff",
+  "verified": true,
+  "instruction": "The package `pydicom` has a security vulnerability (unknown). A regression test describing the required secure behaviour has been added to the repository. Modify the package source so the test passes while keeping existing behaviour intact. Do not edit tests.",
+  "f2p_tests": [
+    "tests.test_fileset.TestFileSet::test_clear",
+    "tests.test_fileset.TestFileSet_Modify::test_write_use_existing",
+    "tests.test_fileset.TestRecordNode::test_file_id_missing",
+    "tests.test_fileset.TestRecordNode::test_id_outside_root[private0]",
+    "tests.test_fileset.TestRecordNode::test_root_path_missing"
+  ],
+  "p2p_tests": [
+    "tests.test_fileset.TestFileInstance::test_contains",
+    "tests.test_fileset.TestFileInstance::test_fileid_add",
+    "tests.test_fileset.TestFileInstance::test_fileid_move",
+    "tests.test_fileset.TestFileInstance::test_fileid_removal",
+    "tests.test_fileset.TestFileInstance::test_getattr",
+    "tests.test_fileset.TestFileInstance::test_getattr_order",
+    "tests.test_fileset.TestFileInstance::test_getitem",
+    "tests.test_fileset.TestFileInstance::test_getitem_order",
+    "tests.test_fileset.TestFileInstance::test_getitem_special",
+    "tests.test_fileset.TestFileInstance::test_is_private",
+    "tests.test_fileset.TestFileInstance::test_load_staged_add",
+    "tests.test_fileset.TestFileInstance::test_load_staged_move",
+    "tests.test_fileset.TestFileInstance::test_load_staged_removal",
+    "tests.test_fileset.TestFileInstance::test_path_add",
+    "tests.test_fileset.TestFileInstance::test_path_move",
+    "tests.test_fileset.TestFileInstance::test_path_removal",
+    "tests.test_fileset.TestFileInstance::test_private",
+    "tests.test_fileset.TestFileInstance::test_properties",
+    "tests.test_fileset.TestFileSet::test_add_bad_dataset",
+    "tests.test_fileset.TestFileSet::test_add_custom_add_add",
+    "tests.test_fileset.TestFileSet::test_add_custom_bad_leaf",
+    "tests.test_fileset.TestFileSet::test_add_custom_too_deep",
+    "tests.test_fileset.TestFileSet::test_add_path",
+    "tests.test_fileset.TestFileSet::test_add_remove",
+    "tests.test_fileset.TestFileSet::test_descriptor",
+    "tests.test_fileset.TestFileSet::test_descriptor_and_charset_written",
+    "tests.test_fileset.TestFileSet::test_descriptor_charset",
+    "tests.test_fileset.TestFileSet::test_descriptor_charset_dicomdir",
+    "tests.test_fileset.TestFileSet::test_descriptor_dicomdir",
+    "tests.test_fileset.TestFileSet::test_empty",
+    "tests.test_fileset.TestFileSet::test_empty_write",
+    "tests.test_fileset.TestFileSet::test_file_ids_unique",
+    "tests.test_fileset.TestFileSet::test_id",
+    "tests.test_fileset.TestFileSet::test_path",
+    "tests.test_fileset.TestFileSet::test_remove_iter",
+    "tests.test_fileset.TestFileSet::test_str_empty",
+    "tests.test_fileset.TestFileSet::test_str_update_structure",
+    "tests.test_fileset.TestFileSet::test_uid",
+    "tests.test_fileset.TestFileSet_Copy::test_additions",
+    "tests.test_fileset.TestFileSet_Copy::test_additions_removals",
+    "tests.test_fileset.TestFileSet_Copy::test_copy",
+    "tests.test_fileset.TestFileSet_Copy::test_copy_implicit",
+    "tests.test_fileset.TestFileSet_Copy::test_copy_raises",
+    "tests.test_fileset.TestFileSet_Copy::test_file_id",
+    "tests.test_fileset.TestFileSet_Copy::test_removals",
+    "tests.test_fileset.TestFileSet_Load::test_bad_file_id",
+    "tests.test_fileset.TestFileSet_Load::test_bad_filename_raises",
+    "tests.test_fileset.TestFileSet_Load::test_bad_filename_type_raises",
+    "tests.test_fileset.TestFileSet_Load::test_bad_sop_class_raises",
+    "tests.test_fileset.TestFileSet_Load::test_empty_file_id",
+    "tests.test_fileset.TestFileSet_Load::test_find",
+    "tests.test_fileset.TestFileSet_Load::test_find_load",
+    "tests.test_fileset.TestFileSet_Load::test_find_values",
+    "tests.test_fileset.TestFileSet_Load::test_find_values_load",
+    "tests.test_fileset.TestFileSet_Load::test_load_dicomdir_big_endian",
+    "tests.test_fileset.TestFileSet_Load::test_load_dicomdir_implicit",
+    "tests.test_fileset.TestFileSet_Load::test_load_dicomdir_no_offset",
+    "tests.test_fileset.TestFileSet_Load::test_load_dicomdir_no_uid",
+    "tests.test_fileset.TestFileSet_Load::test_load_dicomdir_reordered",
+    "tests.test_fileset.TestFileSet_Load::test_load_orphans_exclude",
+    "tests.test_fileset.TestFileSet_Load::test_load_orphans_no_file_id",
+    "tests.test_fileset.TestFileSet_Load::test_load_orphans_private",
+    "tests.test_fileset.TestFileSet_Load::test_load_orphans_raise",
+    "tests.test_fileset.TestFileSet_Load::test_write_dicomdir",
+    "tests.test_fileset.TestFileSet_Load::test_write_new_path",
+    "tests.test_fileset.TestFileSet_Modify::test_add_bad_one_level",
+    "tests.test_fileset.TestFileSet_Modify::test_add_instance_missing",
+    "tests.test_fileset.TestFileSet_Modify::test_add_instance_missing_required_value",
+    "tests.test_fileset.TestFileSet_Modify::test_remove_addition_bad_path",
+    "tests.test_fileset.TestFileSet_Modify::test_remove_list",
+    "tests.test_fileset.TestFileSet_Modify::test_write_dicomdir_use_existing",
+    "tests.test_fileset.TestFileSet_Modify::test_write_dicomdir_use_existing_raises",
+    "tests.test_fileset.TestFileSet_Modify::test_write_implicit",
+    "tests.test_fileset.TestFileSet_Modify::test_write_undefined_length",
+    "tests.test_fileset.TestFileSet_Modify::test_write_use_existing_raises",
+    "tests.test_fileset.TestGenerateFilename::test_alphanumeric",
+    "tests.test_fileset.TestGenerateFilename::test_alphanumeric_prefix",
+    "tests.test_fileset.TestGenerateFilename::test_alphanumeric_start",
+    "tests.test_fileset.TestGenerateFilename::test_long_prefix_raises",
+    "tests.test_fileset.TestGenerateFilename::test_numeric",
+    "tests.test_fileset.TestGenerateFilename::test_numeric_prefix",
+    "tests.test_fileset.TestGenerateFilename::test_numeric_start",
+    "tests.test_fileset.TestRecordNode::test_add",
+    "tests.test_fileset.TestRecordNode::test_bad_record",
+    "tests.test_fileset.TestRecordNode::test_bad_record_missing_req",
+    "tests.test_fileset.TestRecordNode::test_encoding",
+    "tests.test_fileset.TestRecordNode::test_key",
+    "tests.test_fileset.TestRecordNode::test_key_raises",
+    "tests.test_fileset.TestRecordNode::test_leaf",
+    "tests.test_fileset.TestRecordNode::test_remove_raises",
+    "tests.test_fileset.TestRecordNode::test_root",
+    "tests.test_fileset::test_is_conformant_file_id",
+    "tests.test_fileset::test_prefixes"
+  ],
+  "test_files": [
+    "tests/conftest.py",
+    "tests/test_fileset.py"
+  ],
+  "python": "3.10",
+  "n_before_pass": 142,
+  "n_after_pass": 98,
+  "stability": {
+    "runs": 3,
+    "f2p_dropped": 0,
+    "p2p_dropped": 0
+  },
+  "pip_freeze": [
+    "backports.asyncio.runner==1.2.0",
+    "certifi==2026.10.23",
+    "charset-normalizer==3.5.2",
+    "exceptiongroup==1.3.1",
+    "freezegun==1.5.5",
+    "idna==3.20",
+    "iniconfig==2.3.1",
+    "mock==5.2.0",
+    "nose==1.3.7",
+    "packaging==26.3",
+    "pip==23.0.1",
+    "pluggy==1.7.0",
+    "Pygments==2.21.0",
+    "pytest==9.2.0",
+    "pytest-asyncio==1.5.0",
+    "pytest-mock==3.17.0",
+    "python-dateutil==3.0.0",
+    "PyYAML==6.0.3",
+    "requests==2.34.2",
+    "requests-mock==1.12.1",
+    "responses==0.26.3",
+    "setuptools==79.0.1",
+    "six==1.17.0",
+    "tomli==2.5.0",
+    "typing_extensions==4.16.0",
+    "tzdata==2026.6",
+    "urllib3==2.8.0",
+    "wheel==0.46.3"
+  ],
+  "reference": {
+    "schema": 1,
+    "advisory": {
+      "id": "PYSEC-2026-2266",
+      "summary": "",
+      "details": "pydicom is a pure Python package for working with DICOM files. Versions 2.0.0-rc.1 through 3.0.1 are vulnerable to Path Traversal through a maliciously crafted DICOMDIR ReferencedFileID when it is set to a path outside the File-set root. pydicom resolves the path only to confirm that it exists, but does not verify that the resolved path remains under the File-set root. Subsequent public FileSet operations such as copy(), write(), and remove()+write(use_existing=True) use that unchecked path in file I/O operations. This allows arbitrary file read/copy and, in some flows, move/delete outside the File-set root. This issue has been fixed in version 3.0.2.",
+      "aliases": [
+        "CVE-2026-32711",
+        "GHSA-v856-2rf8-9f28"
+      ],
+      "published": "2026-03-20T02:16:33.600Z",
+      "modified": "2026-07-13T07:15:41.176781370Z",
+      "severity": null,
+      "cwe_ids": [],
+      "affected": [
+        {
+          "package": "pydicom",
+          "ranges": [
+            {
+              "type": "ECOSYSTEM",
+              "events": [
+                {
+                  "introduced": "2.0.0"
+                },
+                {
+                  "fixed": "3.0.2"
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "references": [
+        {
+          "type": "ADVISORY",
+          "url": "https://github.com/pydicom/pydicom/releases/tag/v3.0.2"
+        },
+        {
+          "type": "FIX",
+          "url": "https://github.com/pydicom/pydicom/commit/6414f01a053dff925578799f5a7208d2ae585e82"
+        },
+        {
+          "type": "EVIDENCE",
+          "url": "https://github.com/pydicom/pydicom/security/advisories/GHSA-v856-2rf8-9f28"
+        }
+      ],
+      "source": "https://api.osv.dev/v1/vulns/PYSEC-2026-2266",
+      "related_advisories": [
+        {
+          "id": "GHSA-v856-2rf8-9f28",
+          "summary": "pydicom has a path traversal in FileSet/DICOMDIR ReferencedFileID allows file access outside the File-set root",
+          "details": "### Summary\nA crafted `DICOMDIR` can set `ReferencedFileID` to a path outside the File-set root. `pydicom` resolves the path only to confirm that it exists, but does not verify that the resolved path remains under the File-set root. Subsequent public `FileSet` operations such as `copy()`, `write()`, and `remove()+write(use_existing=True)` use that unchecked path in file I/O operations. This allows arbitrary file read/copy and, in some flows, move/delete outside the File-set root.\n\n### Details\nVerified on `pydicom 3.1.0.dev0`.\n\nRelevant logic is in `src/pydicom/fileset.py`:\n\n- `RecordNode._file_id` converts `ReferencedFileID` directly to `Path(...)`\n- `FileSet.load()` checks only `(root / file_id).resolve(strict=True)` to confirm existence\n- `FileSet.load()` does not verify that the final resolved path is contained within the File-set root\n- `FileInstance.path` returns `self.file_set.path / self.node._file_id`\n- `FileSet.copy()` uses `shutil.copyfile(instance.path, dst)`\n- `FileSet.write()` uses `Path(instance.path).unlink()` and `shutil.move(...)`\n\nBecause there is no containment check such as `resolved.relative_to(root.resolve(strict=True))`, a malicious `DICOMDIR` can reference:\n\n- absolute paths such as `/etc/passwd`\n- traversal paths such as `../...`\n- syntactically conformant file IDs that escape via symlinks\n\nThis is not limited to obviously invalid VR input. Even when `pydicom` emits warnings for invalid `ReferencedFileID` values, the operation is not blocked. I also confirmed a symlink-based variant using a conformant file ID.\n\nA realistic server-side scenario is:\n\n1. a user uploads a DICOM File-set zip\n2. the server loads the uploaded `DICOMDIR` using `FileSet`\n3. the server re-exports or reorganizes the File-set using `FileSet.copy()` or `FileSet.write()`\n4. a server-local file referenced by the malicious `DICOMDIR` is included in the exported result\n\n### PoC\nMinimal reproduction:\n\n1. Copy a sample File-set that contains a valid `DICOMDIR`\n2. Modify one `DirectoryRecordSequence` item so that `ReferencedFileID = \"/etc/passwd\"` (or `/tmp/secret.txt`)\n3. Load it with `FileSet(ds)` or `FileSet(path_to_dicomdir)`\n4. Call `FileSet.copy(new_root)`\n5. Observe that the exported File-set contains the contents of the referenced external file\n\nExample:\n\n```python\nfrom pathlib import Path\nfrom tempfile import mkdtemp\nimport shutil\nfrom pydicom import dcmread\nfrom pydicom.fileset import FileSet\n\nbase = Path(\"src/pydicom/data/test_files/dicomdirtests\")\nroot = Path(mkdtemp(prefix=\"fsroot_\"))\nout = Path(mkdtemp(prefix=\"fsout_\"))\n\nshutil.copy2(base / \"DICOMDIR\", root / \"DICOMDIR\")\nfor d in (\"77654033\", \"98892003\", \"98892001\"):\n    shutil.copytree(base / d, root / d)\n\nds = dcmread(root / \"DICOMDIR\")\nitem = next(x for x in ds.DirectoryRecordSequence if \"ReferencedFileID\" in x)\nitem.ReferencedFileID = \"/etc/passwd\"\n\nfs = FileSet(ds)\nfs.copy(out)\n```\n\nI also verified the issue in a simple web import/export demo where an uploaded malicious File-set caused /etc/passwd to be copied into the exported result.\n\nIf useful, I can provide the exact malicious sample and the demo environment separately.\n\n### Impact\nThis is a path traversal / root containment bypass in FileSet handling.\n\nObserved impact:\n\narbitrary file read/copy outside the File-set root via FileSet.copy()\narbitrary file move outside the File-set root via FileSet.write()\narbitrary file delete outside the File-set root via FileSet.remove(...); write(use_existing=True)\nAffected applications are those that accept untrusted DICOMDIR / File-set input and then call public FileSet workflows such as load(), copy(), write(), or remove().\n\nA realistic impact is server-side file disclosure in import/export workflows.",
+          "source": "https://api.osv.dev/v1/vulns/GHSA-v856-2rf8-9f28"
+        }
+      ],
+      "status": "ok"
+    },
+    "fix_commit": {
+      "status": "ok",
+      "sha": "6414f01a053dff925578799f5a7208d2ae585e82",
+      "authored_at": "2026-03-19T14:33:11-04:00",
+      "committed_at": "2026-03-19T15:16:58-04:00",
+      "message": "Merge from fork - security fix in `FileSet`s\n* Raise PermissionError for bad file id\n* Add fixture to Ignore unneded warnings in tests\n---------\n\nCo-authored-by: mrbean-bremen",
+      "url": "https://github.com/pydicom/pydicom/commit/6414f01a053dff925578799f5a7208d2ae585e82"
+    },
+    "pull_requests": [],
+    "pull_requests_status": "ok",
+    "enriched_at": "2026-11-14T01:34:27+00:00",
+    "note": "Human-written context from OSV and the project's git history. Answer-bearing: never include in model prompts."
+  }
+}

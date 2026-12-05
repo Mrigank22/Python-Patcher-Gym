@@ -1,0 +1,209 @@
+{
+  "id": "GHSA-r6x4-923q-g947",
+  "aliases": [
+    "CVE-2026-102272",
+    "PYSEC-2026-4150"
+  ],
+  "cwes": [
+    "CWE-347"
+  ],
+  "severity": "HIGH",
+  "package": "pyjwt",
+  "repo": {
+    "owner": "jpadilla",
+    "name": "pyjwt",
+    "url": "https://github.com/jpadilla/pyjwt"
+  },
+  "base_commit": "717668ad07d6c1095ba066a24d249cdd80ed9a63",
+  "fix_commit": "180783930de91876bc0d601f826a1f2956057291",
+  "python_requires": ">=3.9",
+  "changed_source_files": [
+    "jwt/algorithms.py"
+  ],
+  "changed_test_files": [
+    "tests/test_algorithms.py"
+  ],
+  "source_patch": "diff --git a/jwt/algorithms.py b/jwt/algorithms.py\nindex e3190a3..ea0c56f 100644\n--- a/jwt/algorithms.py\n+++ b/jwt/algorithms.py\n@@ -343,6 +343,20 @@ class HMACAlgorithm(Algorithm):\n         # bytes (whose contents are not the secret material).\n         try:\n             jwk_obj = json.loads(key_bytes)\n+        except RecursionError:\n+            try:\n+                decoded_key = key_bytes.decode(\n+                    json.detect_encoding(key_bytes), errors=\"surrogatepass\"\n+                )\n+            except UnicodeError:\n+                decoded_key = \"\"\n+            if decoded_key.lstrip().startswith(\"{\"):\n+                raise InvalidKeyError(\n+                    \"The specified key looks like a JWK and should not be \"\n+                    \"used directly as an HMAC secret. Load it via \"\n+                    \"PyJWK / HMACAlgorithm.from_jwk first.\"\n+                ) from None\n+            jwk_obj = None\n         except ValueError:\n             jwk_obj = None\n         if isinstance(jwk_obj, dict) and \"kty\" in jwk_obj:\n",
+  "test_patch": "diff --git a/tests/test_algorithms.py b/tests/test_algorithms.py\nindex 1bef6cf..c854f72 100644\n--- a/tests/test_algorithms.py\n+++ b/tests/test_algorithms.py\n@@ -176,6 +176,47 @@ class TestAlgorithms:\n         key = algo.prepare_key('{\"this\": \"is just a json-shaped secret\"}')\n         assert key == b'{\"this\": \"is just a json-shaped secret\"}'\n \n+    def test_hmac_prepare_key_accepts_deep_non_jwk_bytes(self) -> None:\n+        algo = HMACAlgorithm(HMACAlgorithm.SHA256)\n+        key = b\"[\" * 1100 + b\"0\" + b\"]\" * 1100\n+\n+        assert algo.prepare_key(key) == key\n+\n+    def test_hmac_prepare_key_rejects_deep_jwk_object(self) -> None:\n+        algo = HMACAlgorithm(HMACAlgorithm.SHA256)\n+        key = b'{\"kty\":\"RSA\",\"nested\":' + b\"[\" * 1100 + b\"0\" + b\"]\" * 1100 + b\"}\"\n+\n+        with pytest.raises(InvalidKeyError, match=\"looks like a JWK\"):\n+            algo.prepare_key(key)\n+\n+    @pytest.mark.parametrize(\n+        \"encoding\",\n+        [\n+            \"utf-8\",\n+            \"utf-8-sig\",\n+            \"utf-16\",\n+            \"utf-16-le\",\n+            \"utf-16-be\",\n+            \"utf-32\",\n+            \"utf-32-le\",\n+            \"utf-32-be\",\n+        ],\n+    )\n+    def test_hmac_prepare_key_rejects_deep_jwk_with_surrogate(\n+        self, encoding: str\n+    ) -> None:\n+        algo = HMACAlgorithm(HMACAlgorithm.SHA256)\n+        key = (\n+            '{\"kty\":\"RSA\",\"extra\":\"\\ud800\",\"nested\":'\n+            + \"[\" * 1100\n+            + \"0\"\n+            + \"]\" * 1100\n+            + \"}\"\n+        ).encode(encoding, errors=\"surrogatepass\")\n+\n+        with pytest.raises(InvalidKeyError, match=\"looks like a JWK\"):\n+            algo.prepare_key(key)\n+\n     @crypto_required\n     def test_rsa_should_parse_pem_public_key(self) -> None:\n         algo = RSAAlgorithm(RSAAlgorithm.SHA256)\n",
+  "summary": "PyJWT BOM Bypass",
+  "era": "post_cutoff",
+  "verified": true,
+  "instruction": "The package `pyjwt` has a security vulnerability (CWE-347). A regression test describing the required secure behaviour has been added to the repository. Modify the package source so the test passes while keeping existing behaviour intact. Do not edit tests.",
+  "f2p_tests": [
+    "tests.test_algorithms.TestAlgorithms::test_hmac_prepare_key_accepts_deep_non_jwk_bytes",
+    "tests.test_algorithms.TestAlgorithms::test_hmac_prepare_key_rejects_deep_jwk_object",
+    "tests.test_algorithms.TestAlgorithms::test_hmac_prepare_key_rejects_deep_jwk_with_surrogate[utf-16-be]",
+    "tests.test_algorithms.TestAlgorithms::test_hmac_prepare_key_rejects_deep_jwk_with_surrogate[utf-16-le]",
+    "tests.test_algorithms.TestAlgorithms::test_hmac_prepare_key_rejects_deep_jwk_with_surrogate[utf-16]",
+    "tests.test_algorithms.TestAlgorithms::test_hmac_prepare_key_rejects_deep_jwk_with_surrogate[utf-32-be]",
+    "tests.test_algorithms.TestAlgorithms::test_hmac_prepare_key_rejects_deep_jwk_with_surrogate[utf-32-le]",
+    "tests.test_algorithms.TestAlgorithms::test_hmac_prepare_key_rejects_deep_jwk_with_surrogate[utf-32]",
+    "tests.test_algorithms.TestAlgorithms::test_hmac_prepare_key_rejects_deep_jwk_with_surrogate[utf-8-sig]",
+    "tests.test_algorithms.TestAlgorithms::test_hmac_prepare_key_rejects_deep_jwk_with_surrogate[utf-8]"
+  ],
+  "p2p_tests": [
+    "tests.test_algorithms.TestAlgorithms::test_check_crypto_key_type_should_fail_when_not_using_crypto",
+    "tests.test_algorithms.TestAlgorithms::test_hmac_from_jwk_should_raise_exception_if_empty_json",
+    "tests.test_algorithms.TestAlgorithms::test_hmac_from_jwk_should_raise_exception_if_not_hmac_key",
+    "tests.test_algorithms.TestAlgorithms::test_hmac_jwk_should_parse_and_verify",
+    "tests.test_algorithms.TestAlgorithms::test_hmac_prepare_key_accepts_json_without_kty",
+    "tests.test_algorithms.TestAlgorithms::test_hmac_prepare_key_rejects_bom_prefixed_jwk_json[utf-16-be]",
+    "tests.test_algorithms.TestAlgorithms::test_hmac_prepare_key_rejects_bom_prefixed_jwk_json[utf-16-le]",
+    "tests.test_algorithms.TestAlgorithms::test_hmac_prepare_key_rejects_bom_prefixed_jwk_json[utf-16]",
+    "tests.test_algorithms.TestAlgorithms::test_hmac_prepare_key_rejects_bom_prefixed_jwk_json[utf-32-be]",
+    "tests.test_algorithms.TestAlgorithms::test_hmac_prepare_key_rejects_bom_prefixed_jwk_json[utf-32-le]",
+    "tests.test_algorithms.TestAlgorithms::test_hmac_prepare_key_rejects_bom_prefixed_jwk_json[utf-32]",
+    "tests.test_algorithms.TestAlgorithms::test_hmac_prepare_key_rejects_bom_prefixed_jwk_json[utf-8-sig]",
+    "tests.test_algorithms.TestAlgorithms::test_hmac_prepare_key_rejects_bom_prefixed_jwk_json[utf-8]",
+    "tests.test_algorithms.TestAlgorithms::test_hmac_prepare_key_rejects_empty_key[0]",
+    "tests.test_algorithms.TestAlgorithms::test_hmac_prepare_key_rejects_empty_key[1]",
+    "tests.test_algorithms.TestAlgorithms::test_hmac_prepare_key_rejects_jwk_json[jwk_ec_pub_P-256.json]",
+    "tests.test_algorithms.TestAlgorithms::test_hmac_prepare_key_rejects_jwk_json[jwk_hmac.json]",
+    "tests.test_algorithms.TestAlgorithms::test_hmac_prepare_key_rejects_jwk_json[jwk_okp_pub_Ed25519.json]",
+    "tests.test_algorithms.TestAlgorithms::test_hmac_prepare_key_rejects_jwk_json[jwk_rsa_pub.json]",
+    "tests.test_algorithms.TestAlgorithms::test_hmac_should_accept_unicode_key",
+    "tests.test_algorithms.TestAlgorithms::test_hmac_should_reject_nonstring_key",
+    "tests.test_algorithms.TestAlgorithms::test_hmac_should_throw_exception[testkey2_rsa.pub.pem0]",
+    "tests.test_algorithms.TestAlgorithms::test_hmac_should_throw_exception[testkey2_rsa.pub.pem1]",
+    "tests.test_algorithms.TestAlgorithms::test_hmac_should_throw_exception[testkey_pkcs1.pub.pem]",
+    "tests.test_algorithms.TestAlgorithms::test_hmac_should_throw_exception[testkey_rsa.cer]",
+    "tests.test_algorithms.TestAlgorithms::test_hmac_should_throw_exception[testkey_rsa.pub]",
+    "tests.test_algorithms.TestAlgorithms::test_hmac_to_jwk_returns_correct_values[False]",
+    "tests.test_algorithms.TestAlgorithms::test_hmac_to_jwk_returns_correct_values[True]",
+    "tests.test_algorithms.TestAlgorithms::test_none_algorithm_should_throw_exception_if_key_is_not_none",
+    "tests.test_algorithms.TestAlgorithms::test_none_algorithm_should_throw_exception_on_from_jwk",
+    "tests.test_algorithms.TestAlgorithms::test_none_algorithm_should_throw_exception_on_to_jwk",
+    "tests.test_algorithms.TestAlgorithmsRFC7520::test_hmac_verify_should_return_true_for_test_vector",
+    "tests.test_algorithms.TestKeyLengthValidation::test_global_register_algorithm_works_with_encode",
+    "tests.test_algorithms.TestKeyLengthValidation::test_hmac_above_minimum_no_warning",
+    "tests.test_algorithms.TestKeyLengthValidation::test_hmac_empty_key_rejected_outright",
+    "tests.test_algorithms.TestKeyLengthValidation::test_hmac_exact_minimum_hs384",
+    "tests.test_algorithms.TestKeyLengthValidation::test_hmac_exact_minimum_hs512",
+    "tests.test_algorithms.TestKeyLengthValidation::test_hmac_exact_minimum_no_warning",
+    "tests.test_algorithms.TestKeyLengthValidation::test_hmac_short_key_warns_by_default_hs256",
+    "tests.test_algorithms.TestKeyLengthValidation::test_hmac_short_key_warns_by_default_hs384",
+    "tests.test_algorithms.TestKeyLengthValidation::test_hmac_short_key_warns_by_default_hs512",
+    "tests.test_algorithms.TestKeyLengthValidation::test_pyjws_encode_enforces_short_hmac_key",
+    "tests.test_algorithms.TestKeyLengthValidation::test_pyjws_encode_no_warning_adequate_key",
+    "tests.test_algorithms.TestKeyLengthValidation::test_pyjws_encode_warns_short_hmac_key",
+    "tests.test_algorithms.TestKeyLengthValidation::test_pyjwt_decode_enforces_short_hmac_key",
+    "tests.test_algorithms.TestKeyLengthValidation::test_pyjwt_decode_honors_per_call_enforce_minimum_key_length",
+    "tests.test_algorithms.TestKeyLengthValidation::test_pyjwt_encode_enforces_short_hmac_key",
+    "tests.test_algorithms.TestKeyLengthValidation::test_pyjwt_encode_no_warning_adequate_key",
+    "tests.test_algorithms.TestKeyLengthValidation::test_pyjwt_encode_warns_short_hmac_key"
+  ],
+  "test_files": [
+    "tests/test_algorithms.py"
+  ],
+  "python": "3.9",
+  "n_before_pass": 49,
+  "n_after_pass": 59,
+  "stability": {
+    "runs": 3,
+    "f2p_dropped": 0,
+    "p2p_dropped": 0
+  },
+  "pip_freeze": [
+    "backports.asyncio.runner==1.2.0",
+    "certifi==2026.10.23",
+    "charset-normalizer==3.5.2",
+    "exceptiongroup==1.3.1",
+    "freezegun==1.5.5",
+    "idna==3.20",
+    "iniconfig==2.1.0",
+    "mock==5.2.0",
+    "nose==1.3.7",
+    "packaging==26.3",
+    "pip==23.0.1",
+    "pluggy==1.6.0",
+    "Pygments==2.21.0",
+    "pytest==8.4.2",
+    "pytest-asyncio==1.2.0",
+    "pytest-mock==3.15.1",
+    "python-dateutil==3.0.0",
+    "PyYAML==6.0.3",
+    "requests==2.32.5",
+    "requests-mock==1.12.1",
+    "responses==0.26.3",
+    "setuptools==79.0.1",
+    "six==1.17.0",
+    "tomli==2.5.0",
+    "typing_extensions==4.16.0",
+    "tzdata==2026.6",
+    "urllib3==2.6.3",
+    "wheel==0.45.1"
+  ],
+  "reference": {
+    "schema": 1,
+    "advisory": {
+      "id": "GHSA-r6x4-923q-g947",
+      "summary": "PyJWT BOM Bypass",
+      "details": "## Affected Package\n\n- **Package**: PyJWT (`pyjwt` on PyPI)\n- **Repository**: https://www.google.com/url?q=https://github.com/jpadilla/pyjwt&source=gmail&ust=1781794518474000&sa=E\n- **Affected version**: 2.13.0\n- **Vulnerability class**: Algorithm confusion / patch bypass\n\n---\n\n## Root Cause\n\nPyJWT 2.13.0 introduced a guard in `HMACAlgorithm.prepare_key()` (file `jwt/algorithms.py`, approximately line 344) to prevent RSA public key material from being used as an HMAC secret — the root cause of CVE-2026-48526.\n\nThe guard uses `bytes.lstrip()` before calling `startswith(b\"{\")`:\n\n```python\nstripped = key_bytes.lstrip() # strips ASCII whitespace only\nif stripped.startswith(b\"{\"): # JWK detection\n ...\n raise InvalidKeyError(\"The specified key is an asymmetric key...\")\n```\n\n`bytes.lstrip()` with no argument removes only bytes in the ASCII whitespace set (`\\x20 \\t \\n \\r \\x0b \\x0c`). A UTF-8 BOM prefix (`\\xef\\xbb\\xbf`) is not stripped, so `stripped.startswith(b\"{\")` returns `False` for any BOM-prefixed JWK JSON. The JWK detection block is never entered, and the RSA public key bytes are silently accepted as the HMAC-SHA256 secret.\n\n---\n\n## PoC Sketch (pseudocode — not a weaponized payload)\n\n```python\n# 1. Attacker obtains RSA public key JWK (e.g., from /jwks.json endpoint)\n# and prepends a UTF-8 BOM byte sequence before the JSON opening brace.\n# 2. Attacker signs a JWT using HS256, with the BOM-prefixed JWK as the secret.\n# 3. Attacker submits the forged token to a verifier that:\n# - accepts algorithms=[\"HS256\", \"RS256\"]\n# - holds the same RSA public key as raw bytes (BOM-prefixed key file)\n# 4. PyJWT 2.13.0 accepts the token because the BOM causes the JWK\n# detection check to be skipped — the RSA JWK bytes become a valid HMAC key.\n# Result: arbitrary claims (role, sub, etc.) accepted by the verifier.\n```\n\n---\n\n## Impact\n\nAn unauthenticated network attacker who knows the target application's RSA public key — which is public by design and obtainable from a JWKS endpoint or certificate — can forge JWT tokens containing arbitrary claims and have them accepted by a PyJWT 2.13.0 verifier configured with a mixed algorithm set (`algorithms=[\"HS256\", \"RS256\"]` or equivalent). The resulting impact\nis complete authentication and authorization bypass (`C:H/I:H`). Attack Complexity is High (`AC:H`) because the attacker must obtain the RSA public key and the verifier must use a mixed-algorithm configuration; no authentication is required (`PR:N`). This is a patch bypass: users who upgraded to 2.13.0 specifically to remediate CVE-2026-48526 remain vulnerable.\n\n---\n\n## Suggested Fix\n\n**Option A (minimal)**: Replace `lstrip()` with an explicit strip of known\nBOM prefixes before the JSON detection check:\n\n```python\n# Strip common BOM prefixes in addition to ASCII whitespace\nBOM_PREFIXES = (b\"\\xef\\xbb\\xbf\", b\"\\xff\\xfe\", b\"\\xfe\\xff\")\nstripped = key_bytes\nfor bom in BOM_PREFIXES:\n if stripped.startswith(bom):\n stripped = stripped[len(bom):]\n break\nstripped = stripped.lstrip()\n```\n\n**Option B (more robust)**: Use `json.loads()` as the detection mechanism\ninstead of a byte-prefix check, so encoding variants and whitespace are\nhandled by the JSON parser:\n\n```python\ntry:\n test_obj = json.loads(key_bytes.strip())\n if isinstance(test_obj, dict) and \"kty\" in test_obj:\n raise InvalidKeyError(\"The specified key is an asymmetric key...\")\nexcept (ValueError, UnicodeDecodeError):\n pass\n```\n\nOption B is preferred because it is resilient to any future encoding variant.\n\n---\n\n## Maintainer update — 2026-09-09\n\nWe reproduced the reported algorithm-confusion path on PyJWT 2.13.0. When an application passes a raw public RSA JWK as the key and allows both an asymmetric and HMAC algorithm, a forged HS256 token signed with the known public JWK bytes is accepted when the JWK is represented in encodings accepted by Python's JSON decoder. The normal raw-JWK, asymmetric-only, and algorithm-bound `PyJWK` controls reject the token. This is an application configuration precondition, but the bypass is in PyJWT's own raw-JWK validation guard and is in scope under the PyJWT security policy.\n\nThe fix is committed as `180783930de91876bc0d601f826a1f2956057291`. `HMACAlgorithm.prepare_key()` now checks parsed JSON objects for `kty` across accepted UTF-8/16/32 representations, preserves non-JWK HMAC key bytes, and conservatively rejects deeply nested JSON objects even when parsing reaches the recursion guard. Regression coverage includes BOM and BOM-less encodings, deep non-JWK keys, deep JWK objects, and unpaired-surrogate cases.\n\nThe full suite passes with 391 tests and 4 intentional cryptography-environment skips. A fresh Astra/max independent review accepted commit `180783930de91876bc0d601f826a1f2956057291`. It independently confirmed encoding/BOM handling, recursion and surrogate behavior, preservation of non-object key compatibility, and the reported test results.\n\nThe fix has not been released. The advisory remains High with its existing CVSS 3.1 score of 7.4, and the patched version remains unset pending release planning.\n\n## Classification update — 2026-09-10\n\nWe completed the advisory classification review. The proposed CVSS 3.1 vector is `CVSS:3.1/AV:N/AC:H/PR:N/UI:N/S:U/C:H/I:H/A:N` and the proposed CWE classification is CWE-347. These classifications reflect the documented impact and do not alter the affected range, fix status, or lifecycle state.\n\n## Maintainer update — 2026-09-11\n\nThe verified fix for this advisory is included in PyJWT 2.14.0, released on 2026-09-11 and available on PyPI. PyJWT 2.14.0 is the first release containing the fix. This advisory is now published with 2.14.0 recorded as the patched version.",
+      "aliases": [
+        "CVE-2026-102272",
+        "PYSEC-2026-4150"
+      ],
+      "published": "2026-09-29T23:14:00Z",
+      "modified": "2026-10-01T17:56:05.452379838Z",
+      "severity": "HIGH",
+      "cwe_ids": [
+        "CWE-347"
+      ],
+      "affected": [
+        {
+          "package": "pyjwt",
+          "ranges": [
+            {
+              "type": "ECOSYSTEM",
+              "events": [
+                {
+                  "introduced": "2.13.0"
+                },
+                {
+                  "fixed": "2.14.0"
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "references": [
+        {
+          "type": "WEB",
+          "url": "https://github.com/jpadilla/pyjwt/security/advisories/GHSA-r6x4-923q-g947"
+        },
+        {
+          "type": "ADVISORY",
+          "url": "https://nvd.nist.gov/vuln/detail/CVE-2026-102272"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/jpadilla/pyjwt/commit/180783930de91876bc0d601f826a1f2956057291"
+        },
+        {
+          "type": "PACKAGE",
+          "url": "https://github.com/jpadilla/pyjwt"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/jpadilla/pyjwt/releases/tag/2.14.0"
+        }
+      ],
+      "source": "https://api.osv.dev/v1/vulns/GHSA-r6x4-923q-g947",
+      "related_advisories": [],
+      "status": "ok"
+    },
+    "fix_commit": {
+      "status": "ok",
+      "sha": "180783930de91876bc0d601f826a1f2956057291",
+      "authored_at": "2026-09-09T15:45:44-04:00",
+      "committed_at": "2026-09-09T15:45:44-04:00",
+      "message": "Reject encoded JWKs as HMAC keys",
+      "url": "https://github.com/jpadilla/pyjwt/commit/180783930de91876bc0d601f826a1f2956057291"
+    },
+    "pull_requests": [],
+    "pull_requests_status": "ok",
+    "enriched_at": "2026-11-14T00:10:57+00:00",
+    "note": "Human-written context from OSV and the project's git history. Answer-bearing: never include in model prompts."
+  }
+}

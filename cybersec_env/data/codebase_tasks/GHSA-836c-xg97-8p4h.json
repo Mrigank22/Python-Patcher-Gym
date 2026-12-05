@@ -1,0 +1,285 @@
+{
+  "id": "GHSA-836c-xg97-8p4h",
+  "aliases": [
+    "CVE-2020-27197",
+    "PYSEC-2020-59"
+  ],
+  "cwes": [
+    "CWE-918"
+  ],
+  "severity": "CRITICAL",
+  "package": "libtaxii",
+  "repo": {
+    "owner": "TAXIIProject",
+    "name": "libtaxii",
+    "url": "https://github.com/TAXIIProject/libtaxii"
+  },
+  "base_commit": "c8e9c9bb67b32b3b7d05fa07b98df9b721246b04",
+  "fix_commit": "23c6f7b69d99e965c8d53dc4710ae64da3fb4842",
+  "python_requires": "",
+  "changed_source_files": [
+    "libtaxii/common.py",
+    "libtaxii/messages_10.py",
+    "libtaxii/messages_11.py",
+    "libtaxii/validation.py"
+  ],
+  "changed_test_files": [
+    "libtaxii/test/messages_11_test.py"
+  ],
+  "source_patch": "diff --git a/libtaxii/common.py b/libtaxii/common.py\nindex 96fca12..9ceb33b 100644\n--- a/libtaxii/common.py\n+++ b/libtaxii/common.py\n@@ -10,6 +10,7 @@ from uuid import uuid4\n import dateutil.parser\n from lxml import etree\n import six\n+from six.moves.urllib.parse import urlparse\n \n try:\n     import simplejson as json\n@@ -21,20 +22,34 @@ from libtaxii.constants import *\n _XML_PARSER = None\n \n \n-def parse(s):\n+def parse(s, allow_file=True, allow_url=False):\n     \"\"\"\n     Uses the default parser to parse a string or file-like object\n \n-    :param s: The XML String or File-like object to parse\n+    :param s: The XML String or File-like object to parse.\n+    :param allow_file: Allow `s` to be a file path.\n+    :param allow_url: Allow `s` to be a URL.\n     :return: an etree._Element\n     \"\"\"\n+    # Do a simple validation that the given string (or URL)\n+    # has no protocol specified. Anything without parseable protocol\n+    # will be interpreted by lxml as string instead or path of external URL.\n+    if not allow_url and isinstance(s, six.string_types):\n+        parsed = urlparse(s)\n+        if parsed.scheme:\n+            raise ValueError('external URLs are not allowed')\n \n+    parser = get_xml_parser()\n+\n+    # parse from string if no external paths allowed\n+    if not allow_file and not allow_url:\n+        return etree.fromstring(s, parser)\n+\n+    # try to parse from file or string if files are allowed\n     try:\n-        e = etree.parse(s, get_xml_parser()).getroot()\n+        return etree.parse(s, parser).getroot()\n     except IOError:\n-        e = etree.XML(s, get_xml_parser())\n-\n-    return e\n+        return etree.XML(s, parser)\n \n \n def parse_xml_string(xmlstr):\n@@ -56,7 +71,7 @@ def parse_xml_string(xmlstr):\n         else:\n             xmlstr = six.StringIO(xmlstr)\n \n-    return parse(xmlstr)\n+    return parse(xmlstr, allow_file=True)\n \n \n def get_xml_parser():\n@@ -422,7 +437,7 @@ def stringify_content(content):\n \n     if hasattr(content, 'read'):  # The content is file-like\n         try:  # Try to parse as XML\n-            xml = parse(content)\n+            xml = parse(content, allow_file=True)\n             return xml, True\n         except etree.XMLSyntaxError:  # Content is not well-formed XML; just treat as a string\n             return content.read(), False\ndiff --git a/libtaxii/messages_10.py b/libtaxii/messages_10.py\nindex 259ede3..c6636f6 100644\n--- a/libtaxii/messages_10.py\n+++ b/libtaxii/messages_10.py\n@@ -45,7 +45,7 @@ def validate_xml(xml_string):\n     etree_xml = parse_xml_string(xml_string)\n     package_dir, package_filename = os.path.split(__file__)\n     schema_file = os.path.join(package_dir, \"xsd\", \"TAXII_XMLMessageBinding_Schema.xsd\")\n-    taxii_schema_doc = parse(schema_file)\n+    taxii_schema_doc = parse(schema_file, allow_file=True)\n     xml_schema = etree.XMLSchema(taxii_schema_doc)\n     valid = xml_schema.validate(etree_xml)\n     if not valid:\n@@ -479,7 +479,7 @@ class TAXIIMessage(TAXIIBase10):\n         extended_headers = {}\n         for k, v in six.iteritems(d['extended_headers']):\n             try:\n-                v = parse(v)\n+                v = parse(v, allow_file=False)\n             except etree.XMLSyntaxError:\n                 pass\n             extended_headers[k] = v\n@@ -646,7 +646,7 @@ class ContentBlock(TAXIIBase10):\n         is_xml = d.get('content_is_xml', False)\n         if is_xml:\n             #FIXME: to parse or not to parse the content - this should be configurable\n-            kwargs['content'] = parse(d['content'])\n+            kwargs['content'] = parse(d['content'], allow_file=False)\n         else:\n             kwargs['content'] = d['content']\n \ndiff --git a/libtaxii/messages_11.py b/libtaxii/messages_11.py\nindex fa42444..0e12b3c 100644\n--- a/libtaxii/messages_11.py\n+++ b/libtaxii/messages_11.py\n@@ -46,7 +46,7 @@ def validate_xml(xml_string):\n     etree_xml = parse_xml_string(xml_string)\n     package_dir, package_filename = os.path.split(__file__)\n     schema_file = os.path.join(package_dir, \"xsd\", \"TAXII_XMLMessageBinding_Schema_11.xsd\")\n-    taxii_schema_doc = parse(schema_file)\n+    taxii_schema_doc = parse(schema_file, allow_file=True)\n     xml_schema = etree.XMLSchema(taxii_schema_doc)\n     valid = xml_schema.validate(etree_xml)\n     # TODO: Additionally, validate the Query stuff\n@@ -818,7 +818,7 @@ class ContentBlock(TAXIIBase11):\n         kwargs['message'] = d.get('message')\n         is_xml = d.get('content_is_xml', False)\n         if is_xml:\n-            kwargs['content'] = parse(d['content'])\n+            kwargs['content'] = parse(d['content'], allow_file=False)\n         else:\n             kwargs['content'] = d['content']\n \n@@ -1109,7 +1109,7 @@ class TAXIIMessage(TAXIIBase11):\n         extended_headers = {}\n         for k, v in six.iteritems(d['extended_headers']):\n             try:\n-                v = parse(v)\n+                v = parse(v, allow_file=False)\n             except etree.XMLSyntaxError:\n                 pass\n             extended_headers[k] = v\ndiff --git a/libtaxii/validation.py b/libtaxii/validation.py\nindex 243c1c6..8440751 100644\n--- a/libtaxii/validation.py\n+++ b/libtaxii/validation.py\n@@ -145,7 +145,7 @@ class SchemaValidator(object):\n                                 will be used when validate_file/string/etree\n                                 is used.\n         \"\"\"\n-        schema_doc = parse(schema_file)\n+        schema_doc = parse(schema_file, allow_file=True)\n         self.xml_schema = etree.XMLSchema(schema_doc)\n \n     def validate_file(self, file_location):\n@@ -155,7 +155,7 @@ class SchemaValidator(object):\n         \"\"\"\n \n         with open(file_location, 'r') as f:\n-            etree_xml = parse(f)\n+            etree_xml = parse(f, allow_file=True)\n \n         return self.validate_etree(etree_xml)\n \n@@ -164,7 +164,7 @@ class SchemaValidator(object):\n         A wrapper for validate_etree. Parses xml_string,\n         turns it into an etree, then calls validate_etree( ... )\n         \"\"\"\n-        etree_xml = parse(xml_string)\n+        etree_xml = parse(xml_string, allow_file=False)\n         return self.validate_etree(etree_xml)\n \n     def validate_etree(self, etree_xml):\n",
+  "test_patch": "diff --git a/libtaxii/test/messages_11_test.py b/libtaxii/test/messages_11_test.py\nindex d3670e2..96e33a1 100644\n--- a/libtaxii/test/messages_11_test.py\n+++ b/libtaxii/test/messages_11_test.py\n@@ -1270,6 +1270,42 @@ class TestXmlAttacks(unittest.TestCase):\n         except etree.XMLSyntaxError:\n             raise ValueError(\"An XML Syntax Error was raised, meaning a real attack would have succeeded!\")\n \n+    def test_ssrf(self):\n+        \"\"\"\n+        Tests that external URLs are forbidden by default.\n+        https://github.com/TAXIIProject/libtaxii/issues/246\n+        \"\"\"\n+        try:\n+            parse(\"http://localhost/\")\n+        except ValueError:\n+            pass\n+        else:\n+            raise AssertionError(\"oh no!\")\n+\n+        try:\n+            parse(\"ftp://localhost/\")\n+        except ValueError:\n+            pass\n+        else:\n+            raise AssertionError(\"oh no!\")\n+\n+    def test_local_filesystem_access(self):\n+        \"\"\"No access to files allowed with allow_file=False\n+        \"\"\"\n+        try:\n+            parse(\"file:///etc/hosts/\", allow_file=False, allow_url=True)\n+        except etree.XMLSyntaxError:\n+            pass\n+        else:\n+            raise AssertionError(\"oh no!\")\n+\n+        try:\n+            parse(\"/etc/hosts/\", allow_file=False)\n+        except etree.XMLSyntaxError:\n+            pass\n+        else:\n+            raise AssertionError(\"oh no!\")\n+\n     def test_dtd_retrieval(self):\n         pass\n \n",
+  "summary": "libtaxii Server-Side Request Forgery vulnerability",
+  "era": "legacy",
+  "verified": true,
+  "instruction": "The package `libtaxii` has a security vulnerability (CWE-918). A regression test describing the required secure behaviour has been added to the repository. Modify the package source so the test passes while keeping existing behaviour intact. Do not edit tests.",
+  "f2p_tests": [
+    "libtaxii.test.messages_11_test.TestXmlAttacks::test_local_filesystem_access",
+    "libtaxii.test.messages_11_test.TestXmlAttacks::test_ssrf"
+  ],
+  "p2p_tests": [
+    "libtaxii.test.messages_11_test.CollectionInformationRequestTests::test_collection_information_request_01",
+    "libtaxii.test.messages_11_test.CollectionInformationResponseTests::test_collection_information_response_01",
+    "libtaxii.test.messages_11_test.CollectionInformationResponseTests::test_collection_information_response_02",
+    "libtaxii.test.messages_11_test.CollectionInformationResponseTests::test_collection_information_response_03",
+    "libtaxii.test.messages_11_test.CollectionInformationResponseTests::test_collection_information_response_04",
+    "libtaxii.test.messages_11_test.CollectionInformationResponseTests::test_collection_information_response_05",
+    "libtaxii.test.messages_11_test.CollectionInformationResponseTests::test_collection_information_response_deprecated",
+    "libtaxii.test.messages_11_test.ContentBlockTests::test_content_block01",
+    "libtaxii.test.messages_11_test.ContentBlockTests::test_content_block02",
+    "libtaxii.test.messages_11_test.ContentBlockTests::test_content_block03",
+    "libtaxii.test.messages_11_test.ContentBlockTests::test_content_block04",
+    "libtaxii.test.messages_11_test.ContentBlockTests::test_content_block05",
+    "libtaxii.test.messages_11_test.ContentBlockTests::test_content_block06",
+    "libtaxii.test.messages_11_test.ContentBlockTests::test_content_block07",
+    "libtaxii.test.messages_11_test.DiscoveryRequestTests::test_discovery_request",
+    "libtaxii.test.messages_11_test.DiscoveryResponseTests::test_discovery_response_01",
+    "libtaxii.test.messages_11_test.DiscoveryResponseTests::test_discovery_response_02",
+    "libtaxii.test.messages_11_test.DiscoveryResponseTests::test_discovery_response_03",
+    "libtaxii.test.messages_11_test.DiscoveryResponseTests::test_discovery_response_04",
+    "libtaxii.test.messages_11_test.DiscoveryResponseTests::test_discovery_response_05",
+    "libtaxii.test.messages_11_test.DiscoveryResponseTests::test_discovery_response_deprecated",
+    "libtaxii.test.messages_11_test.EncodingsTest::test_01",
+    "libtaxii.test.messages_11_test.EncodingsTest::test_02",
+    "libtaxii.test.messages_11_test.GenericParametersTests::test_typo_165",
+    "libtaxii.test.messages_11_test.InboxMessageTests::test_inbox1",
+    "libtaxii.test.messages_11_test.InboxMessageTests::test_inbox2",
+    "libtaxii.test.messages_11_test.InboxMessageTests::test_inbox3",
+    "libtaxii.test.messages_11_test.InboxMessageTests::test_inbox_deprecated",
+    "libtaxii.test.messages_11_test.ManageCollectionSubscriptionRequestTests::test_subs_req1",
+    "libtaxii.test.messages_11_test.ManageCollectionSubscriptionRequestTests::test_subs_req2",
+    "libtaxii.test.messages_11_test.ManageCollectionSubscriptionRequestTests::test_subs_req3",
+    "libtaxii.test.messages_11_test.ManageCollectionSubscriptionRequestTests::test_subs_req4",
+    "libtaxii.test.messages_11_test.ManageCollectionSubscriptionRequestTests::test_subs_req5",
+    "libtaxii.test.messages_11_test.ManageCollectionSubscriptionRequestTests::test_subs_req6",
+    "libtaxii.test.messages_11_test.ManageCollectionSubscriptionRequestTests::test_subs_req7",
+    "libtaxii.test.messages_11_test.ManageCollectionSubscriptionRequestTests::test_subs_req8",
+    "libtaxii.test.messages_11_test.ManageCollectionSubscriptionRequestTests::test_subs_req9",
+    "libtaxii.test.messages_11_test.ManageCollectionSubscriptionResponseTests::test_subs_resp1",
+    "libtaxii.test.messages_11_test.ManageCollectionSubscriptionResponseTests::test_subs_resp2",
+    "libtaxii.test.messages_11_test.ManageCollectionSubscriptionResponseTests::test_subs_resp3",
+    "libtaxii.test.messages_11_test.ManageCollectionSubscriptionResponseTests::test_subs_resp4",
+    "libtaxii.test.messages_11_test.ManageCollectionSubscriptionResponseTests::test_subs_resp_deprecated",
+    "libtaxii.test.messages_11_test.PollFulfillmentTests::test_poll_fulfillment1",
+    "libtaxii.test.messages_11_test.PollRequestTests::test_poll_req1",
+    "libtaxii.test.messages_11_test.PollRequestTests::test_poll_req2",
+    "libtaxii.test.messages_11_test.PollRequestTests::test_poll_req3",
+    "libtaxii.test.messages_11_test.PollRequestTests::test_poll_req4",
+    "libtaxii.test.messages_11_test.PollRequestTests::test_poll_req5",
+    "libtaxii.test.messages_11_test.PollRequestTests::test_poll_req_deprecated",
+    "libtaxii.test.messages_11_test.PollResponseTests::test_poll_resp1",
+    "libtaxii.test.messages_11_test.PollResponseTests::test_poll_resp2",
+    "libtaxii.test.messages_11_test.PollResponseTests::test_poll_resp3",
+    "libtaxii.test.messages_11_test.PollResponseTests::test_poll_resp4",
+    "libtaxii.test.messages_11_test.PollResponseTests::test_poll_resp5",
+    "libtaxii.test.messages_11_test.StatusMessageTests::test_status_message_01",
+    "libtaxii.test.messages_11_test.StatusMessageTests::test_status_message_02",
+    "libtaxii.test.messages_11_test.StatusMessageTests::test_status_message_03",
+    "libtaxii.test.messages_11_test.StatusMessageTests::test_status_message_04",
+    "libtaxii.test.messages_11_test.StatusMessageTests::test_status_message_05",
+    "libtaxii.test.messages_11_test.StatusMessageTests::test_status_message_06",
+    "libtaxii.test.messages_11_test.StatusMessageTests::test_status_message_07",
+    "libtaxii.test.messages_11_test.StatusMessageTests::test_status_message_08",
+    "libtaxii.test.messages_11_test.StatusMessageTests::test_status_message_09",
+    "libtaxii.test.messages_11_test.StatusMessageTests::test_status_message_10",
+    "libtaxii.test.messages_11_test.StatusMessageTests::test_status_message_11",
+    "libtaxii.test.messages_11_test.StatusMessageTests::test_status_message_12",
+    "libtaxii.test.messages_11_test.StatusMessageTests::test_xml_ext_header",
+    "libtaxii.test.messages_11_test.StatusMessageTests::test_xml_ext_header2",
+    "libtaxii.test.messages_11_test.StatusMessageTests::test_xml_ext_header3",
+    "libtaxii.test.messages_11_test.SubscriptionInformationTests::test_110_2",
+    "libtaxii.test.messages_11_test.SubscriptionInformationTests::test_exclusive_begin_timestamp_label_must_be_datetime",
+    "libtaxii.test.messages_11_test.TestXmlAttacks::test_billion_laughs",
+    "libtaxii.test.messages_11_test.TestXmlAttacks::test_dtd_retrieval",
+    "libtaxii.test.messages_11_test.TestXmlAttacks::test_guadratic_blowup",
+    "libtaxii.test.messages_11_test.TestXmlAttacks::test_gzip_bomb",
+    "libtaxii.test.messages_11_test.TestXmlAttacks::test_xinclude",
+    "libtaxii.test.messages_11_test.TestXmlAttacks::test_xpath",
+    "libtaxii.test.messages_11_test.TestXmlAttacks::test_xslt",
+    "libtaxii.test.messages_11_test.VersionsTest::test_01"
+  ],
+  "test_files": [
+    "libtaxii/test/messages_11_test.py"
+  ],
+  "python": "3.11",
+  "n_before_pass": 79,
+  "n_after_pass": 81,
+  "stability": {
+    "runs": 3,
+    "f2p_dropped": 0,
+    "p2p_dropped": 0
+  },
+  "pip_freeze": [
+    "alabaster==0.7.16",
+    "babel==2.18.0",
+    "bumpversion==0.5.3",
+    "certifi==2026.10.23",
+    "charset-normalizer==3.5.2",
+    "distlib==0.4.4",
+    "docutils==0.23",
+    "filelock==4.2.4",
+    "freezegun==1.5.5",
+    "idna==3.20",
+    "imagesize==2.0.1",
+    "iniconfig==2.3.1",
+    "Jinja2==3.1.6",
+    "lxml==6.1.3",
+    "MarkupSafe==3.0.4",
+    "mock==5.2.0",
+    "nose==1.3.7",
+    "packaging==26.3",
+    "pip==24.0",
+    "platformdirs==4.13.5",
+    "pluggy==1.7.0",
+    "py==1.11.0",
+    "Pygments==2.21.0",
+    "pytest==9.1.1",
+    "pytest-asyncio==1.4.0",
+    "pytest-mock==3.17.0",
+    "python-dateutil==3.0.0",
+    "python-discovery==1.6.4",
+    "PyYAML==6.0.3",
+    "requests==2.34.2",
+    "requests-mock==1.12.1",
+    "responses==0.26.3",
+    "setuptools==79.0.1",
+    "six==1.17.0",
+    "snowballstemmer==3.1.1",
+    "Sphinx==1.6.1",
+    "sphinx-rtd-theme==0.2.4",
+    "sphinxcontrib-serializinghtml==2.0.0",
+    "sphinxcontrib-websupport==1.2.4",
+    "tox==2.7.0",
+    "typing==3.7.4.3",
+    "typing_extensions==4.16.0",
+    "tzdata==2026.5",
+    "urllib3==2.8.0",
+    "virtualenv==21.14.13",
+    "wheel==0.46.3"
+  ],
+  "reference": {
+    "schema": 1,
+    "advisory": {
+      "id": "GHSA-836c-xg97-8p4h",
+      "summary": "libtaxii Server-Side Request Forgery vulnerability",
+      "details": "\"TAXII libtaxii through 1.1.117, as used in EclecticIQ OpenTAXII through 0.2.0 and other products, allows SSRF via an initial http:// substring to the parse method, even when the no_network setting is used for the XML parser. NOTE: the vendor points out that the parse method \"wraps the lxml library\" and that this may be an issue to \"raise ... to the lxml group.\"\"",
+      "aliases": [
+        "CVE-2020-27197",
+        "PYSEC-2020-59"
+      ],
+      "published": "2021-04-30T17:34:48Z",
+      "modified": "2025-02-18T05:28:32.695791Z",
+      "severity": "CRITICAL",
+      "cwe_ids": [
+        "CWE-918"
+      ],
+      "affected": [
+        {
+          "package": "libtaxii",
+          "ranges": [
+            {
+              "type": "ECOSYSTEM",
+              "events": [
+                {
+                  "introduced": "0"
+                },
+                {
+                  "fixed": "1.1.118"
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "references": [
+        {
+          "type": "ADVISORY",
+          "url": "https://nvd.nist.gov/vuln/detail/CVE-2020-27197"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/TAXIIProject/libtaxii/issues/246"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/eclecticiq/OpenTAXII/issues/176"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/TAXIIProject/libtaxii/pull/247"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/TAXIIProject/libtaxii/commit/23c6f7b69d99e965c8d53dc4710ae64da3fb4842"
+        },
+        {
+          "type": "PACKAGE",
+          "url": "https://github.com/TAXIIProject/libtaxii"
+        },
+        {
+          "type": "ADVISORY",
+          "url": "https://github.com/advisories/GHSA-836c-xg97-8p4h"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/pypa/advisory-database/tree/main/vulns/libtaxii/PYSEC-2020-59.yaml"
+        },
+        {
+          "type": "WEB",
+          "url": "http://packetstormsecurity.com/files/159662/Libtaxii-1.1.117-OpenTaxi-0.2.0-Server-Side-Request-Forgery.html"
+        }
+      ],
+      "source": "https://api.osv.dev/v1/vulns/GHSA-836c-xg97-8p4h",
+      "related_advisories": [
+        {
+          "id": "PYSEC-2020-59",
+          "summary": "",
+          "details": "** DISPUTED ** TAXII libtaxii through 1.1.117, as used in EclecticIQ OpenTAXII through 0.2.0 and other products, allows SSRF via an initial http:// substring to the parse method, even when the no_network setting is used for the XML parser. NOTE: the vendor points out that the parse method \"wraps the lxml library\" and that this may be an issue to \"raise ... to the lxml group.\"",
+          "source": "https://api.osv.dev/v1/vulns/PYSEC-2020-59"
+        }
+      ],
+      "status": "ok"
+    },
+    "fix_commit": {
+      "status": "ok",
+      "sha": "23c6f7b69d99e965c8d53dc4710ae64da3fb4842",
+      "authored_at": "2020-10-19T08:43:00-04:00",
+      "committed_at": "2020-10-19T08:43:00-04:00",
+      "message": "Merge pull request #247 from orsinium-forks/fix-ssrf\n\n[CVE-2020-27197] Avoid SSRF on parsing XML",
+      "url": "https://github.com/TAXIIProject/libtaxii/commit/23c6f7b69d99e965c8d53dc4710ae64da3fb4842"
+    },
+    "pull_requests": [
+      {
+        "status": "ok",
+        "number": 247,
+        "url": "https://github.com/TAXIIProject/libtaxii/pull/247",
+        "title": "[CVE-2020-27197] Avoid SSRF on parsing XML",
+        "body": "## What\r\n\r\n1. Avoid local file inclusion where it is possible when parsing XML.\r\n1. Avoid SSRF when parsing XML.\r\n\r\n## How\r\n\r\n1. Add `alllow_url=False` option for `parse`. If it is False, the function checks that the passed string has no URL scheme specified.\r\n1. Add `allow_path=True` option for `parse`. If it is False, use `etree.fromstring` instead of `etree.parse`.\r\n1. Explicitly specify the `allow_path` value for every call of `parse`.\r\n\r\n## Tests\r\n\r\nTests are included.\r\n\r\n## Links\r\n\r\nCloses #246",
+        "merged_at": "2020-10-19T12:43:00Z",
+        "merge_commit_sha": "23c6f7b69d99e965c8d53dc4710ae64da3fb4842"
+      }
+    ],
+    "pull_requests_status": "ok",
+    "enriched_at": "2026-10-25T12:51:35+00:00",
+    "note": "Human-written context from OSV and the project's git history. Answer-bearing: never include in model prompts."
+  }
+}

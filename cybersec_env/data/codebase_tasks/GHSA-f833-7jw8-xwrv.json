@@ -1,0 +1,227 @@
+{
+  "id": "GHSA-f833-7jw8-xwrv",
+  "aliases": [
+    "CVE-2026-62384",
+    "PYSEC-2026-3789"
+  ],
+  "cwes": [
+    "CWE-22",
+    "CWE-59"
+  ],
+  "severity": "HIGH",
+  "package": "nltk",
+  "repo": {
+    "owner": "nltk",
+    "name": "nltk",
+    "url": "https://github.com/nltk/nltk"
+  },
+  "base_commit": "dcf080a9ed9e8fead524a593eddf60e8fc282c9b",
+  "fix_commit": "736d3212a47de2005b85b785dde6720556d3925d",
+  "python_requires": ">=3.10",
+  "changed_source_files": [
+    "nltk/corpus/reader/framenet.py"
+  ],
+  "changed_test_files": [
+    "nltk/test/unit/test_framenet_security.py"
+  ],
+  "source_patch": "diff --git a/nltk/corpus/reader/framenet.py b/nltk/corpus/reader/framenet.py\nindex 35e0b6c..158a321 100644\n--- a/nltk/corpus/reader/framenet.py\n+++ b/nltk/corpus/reader/framenet.py\n@@ -779,6 +779,26 @@ def _reject_unsafe_path_component(value, kind):\n         raise FramenetError(f\"Invalid {kind}: {value!r}\")\n \n \n+def _validate_in_root(locpath, root, context):\n+    \"\"\"Reject a resolved path that escapes the corpus root through a symlink.\n+\n+    ``_reject_unsafe_path_component`` only rejects unsafe characters in the\n+    caller-/corpus-supplied name itself; it never resolves symlinks. A\n+    symlink planted inside the corpus subdirectory (``frame/``, ``lu/`` or\n+    ``fulltext/``) can still point outside the corpus root even when the name\n+    referencing it contains no separator or ``..`` at all.\n+\n+    This calls ``nltk.pathsec.validate_path`` with the corpus root as\n+    ``required_root``, the same symlink-resolving containment guard used by\n+    ``CorpusReader.open()`` and ``NKJPCorpusReader.add_root()``: both\n+    ``locpath`` and ``root`` are resolved with ``Path.resolve()`` before the\n+    containment check, so a symlink cannot escape undetected.\n+    \"\"\"\n+    from nltk.pathsec import validate_path\n+\n+    validate_path(locpath, context=context, required_root=root)\n+\n+\n class AttrDict(dict):\n     \"\"\"A class that wraps a dict and allows accessing the keys of the\n     dict as if they were attributes. Taken from here:\n@@ -1385,15 +1405,21 @@ warnings(True) to display corpus consistency warnings when loading data\n         except KeyError as e:  # probably means that fn_docid was not in the index\n             raise FramenetError(f\"Unknown document id: {fn_docid}\") from e\n \n-        # Security (CWE-22): defend against a malicious corpus index whose\n-        # filename field contains path-traversal sequences.  Reject the unsafe\n-        # name and resolve the path through self.abspath() so the file is read\n-        # via the PathPointer / nltk.pathsec sandbox instead of the builtin\n-        # open() that a bare string path would use in XMLCorpusView.\n+        # Security (CWE-22 / CWE-59): defend against a malicious corpus index\n+        # whose filename field contains path-traversal sequences or a symlink\n+        # planted inside the fulltext directory.  Reject the unsafe name, then\n+        # resolve through self.abspath() and validate_path() with the corpus\n+        # root as required_root -- the same symlink-resolving containment\n+        # guard CorpusReader.open() and NKJPCorpusReader use -- so the file is\n+        # read via the PathPointer / nltk.pathsec sandbox instead of the\n+        # builtin open() that a bare string path would use in XMLCorpusView,\n+        # and a symlink cannot escape the corpus root even though its own name\n+        # contains no separators or \"..\".\n         _reject_unsafe_path_component(xmlfname, \"document filename\")\n \n         # construct the path name for the xml file containing the document info\n         locpath = self.abspath(os.path.join(self._fulltext_dir, xmlfname))\n+        _validate_in_root(locpath, self.root, \"FramenetCorpusReader\")\n \n         # Grab the top-level xml element containing the fulltext annotation\n         with XMLCorpusView(locpath, \"fullTextAnnotation\") as view:\n@@ -1482,16 +1508,22 @@ warnings(True) to display corpus consistency warnings when loading data\n         elif not self._frame_idx:\n             self._buildframeindex()\n \n-        # Security (CWE-22): the frame name is interpolated into the XML file\n-        # path.  Reject crafted names, then resolve through self.abspath() so the\n-        # file is read via the PathPointer / nltk.pathsec sandbox rather than the\n-        # builtin open() that a bare string path would use in XMLCorpusView.\n+        # Security (CWE-22 / CWE-59): the frame name is interpolated into the\n+        # XML file path.  Reject crafted names, then resolve through\n+        # self.abspath() and validate_path() with the corpus root as\n+        # required_root -- the same symlink-resolving containment guard\n+        # CorpusReader.open() and NKJPCorpusReader use -- so the file is read\n+        # via the PathPointer / nltk.pathsec sandbox rather than the builtin\n+        # open() that a bare string path would use in XMLCorpusView, and a\n+        # symlink planted inside the frame directory cannot escape the corpus\n+        # root even though its own name contains no separators or \"..\".\n         _reject_unsafe_path_component(fn_fname, \"frame name\")\n \n         # construct the path name for the xml file containing the Frame info\n         # Grab the xml for the frame\n         try:\n             locpath = self.abspath(os.path.join(self._frame_dir, fn_fname + \".xml\"))\n+            _validate_in_root(locpath, self.root, \"FramenetCorpusReader\")\n             with XMLCorpusView(locpath, \"frame\") as view:\n                 elt = view[0]\n         except OSError as e:\n@@ -1835,11 +1867,16 @@ warnings(True) to display corpus consistency warnings when loading data\n         \"\"\"\n         fn_luid = lu.ID\n \n-        # Security (CWE-22): the LU id comes from corpus data (a <lexUnit ID=\"...\">\n-        # attribute) and is interpolated into the XML file path.  A non-numeric\n-        # id can carry path-traversal sequences; reject it, then resolve through\n-        # self.abspath() so the file is read via the PathPointer / nltk.pathsec\n-        # sandbox rather than the builtin open() used for a bare string path.\n+        # Security (CWE-22 / CWE-59): the LU id comes from corpus data (a\n+        # <lexUnit ID=\"...\"> attribute) and is interpolated into the XML file\n+        # path.  A non-numeric id can carry path-traversal sequences; reject\n+        # it, then resolve through self.abspath() and validate_path() with the\n+        # corpus root as required_root -- the same symlink-resolving\n+        # containment guard CorpusReader.open() and NKJPCorpusReader use --\n+        # so the file is read via the PathPointer / nltk.pathsec sandbox\n+        # rather than the builtin open() used for a bare string path, and a\n+        # symlink planted inside the LU directory cannot escape the corpus\n+        # root even though its own name contains no separators or \"..\".\n         _reject_unsafe_path_component(fn_luid, \"LU id\")\n \n         fname = f\"lu{fn_luid}.xml\"\n@@ -1848,6 +1885,7 @@ warnings(True) to display corpus consistency warnings when loading data\n \n         try:\n             locpath = self.abspath(os.path.join(self._lu_dir, fname))\n+            _validate_in_root(locpath, self.root, \"FramenetCorpusReader\")\n             with XMLCorpusView(locpath, \"lexUnit\") as view:\n                 elt = view[0]\n         except OSError as e:\n",
+  "test_patch": "diff --git a/nltk/test/unit/test_framenet_security.py b/nltk/test/unit/test_framenet_security.py\nindex 0a7c1c4..1f1187b 100644\n--- a/nltk/test/unit/test_framenet_security.py\n+++ b/nltk/test/unit/test_framenet_security.py\n@@ -1,4 +1,4 @@\n-\"\"\"Regression tests for path traversal in FramenetCorpusReader (CWE-22).\n+\"\"\"Regression tests for path traversal in FramenetCorpusReader (CWE-22 / CWE-59).\n \n ``doc()``, ``frame_by_name()`` and ``_lu_file()`` interpolate a caller- or\n corpus-supplied name into an XML file path that is then read via\n@@ -9,6 +9,13 @@ legitimate name must still resolve and read correctly through ``self.abspath()``\n \n Paths are built with ``os.path.join`` / ``os.pardir`` so the tests behave the\n same on POSIX and Windows.\n+\n+A separate class of tests below covers a symlink planted inside the corpus\n+subdirectory itself (``frame/``, ``lu/`` or ``fulltext/``). Its own name\n+contains no separator or ``..``, so it passes ``_reject_unsafe_path_component``\n+cleanly; only resolving the path with ``Path.resolve()`` and checking it\n+against the corpus root (what ``_validate_in_root`` / ``validate_path`` do)\n+catches this.\n \"\"\"\n \n import builtins\n@@ -158,3 +165,78 @@ def test_reject_unsafe_path_component_blocks(bad):\n @pytest.mark.parametrize(\"ok\", [\"TestFrame\", \"Apply_heat\", \"lu123\", \"a.b-c\"])\n def test_reject_unsafe_path_component_allows_normal(ok):\n     _reject_unsafe_path_component(ok, \"frame name\")  # must not raise\n+\n+\n+# --- symlink escape: name has no separator or \"..\" but still leaves the root --\n+\n+\n+def _symlink_or_skip(target, link):\n+    try:\n+        os.symlink(target, link)\n+    except (OSError, NotImplementedError):\n+        pytest.skip(\"symlinks not supported in this environment\")\n+\n+\n+def test_framenet_frame_rejects_symlink_escape(tmp_path, monkeypatch):\n+    \"\"\"A symlink inside frame/ passes the name guard but must still be blocked.\"\"\"\n+    root = _make_corpus(tmp_path)\n+    outside = tmp_path / \"outside\"\n+    outside.mkdir()\n+    secret = outside / \"pwn.xml\"\n+    secret.write_text(_FRAME_XML.format(name=\"pwned\"))\n+\n+    link = root / \"frame\" / \"evil_link.xml\"\n+    _symlink_or_skip(secret, link)\n+\n+    fn = FramenetCorpusReader(str(root), [])\n+    opened = _record_opens(monkeypatch)\n+    with pytest.raises(ValueError, match=\"escapes root\"):\n+        fn.frame(\"evil_link\")\n+    assert not any(\n+        \"outside\" in p for p in opened\n+    ), \"symlink escape reached the filesystem\"\n+\n+\n+def test_framenet_lu_file_rejects_symlink_escape(tmp_path, monkeypatch):\n+    \"\"\"A symlink inside lu/ passes the id guard but must still be blocked.\"\"\"\n+    root = _make_corpus(tmp_path)\n+    outside = tmp_path / \"outside\"\n+    outside.mkdir()\n+    secret = outside / \"pwn.xml\"\n+    secret.write_text(\n+        '<?xml version=\"1.0\"?><lexUnit ID=\"1\" name=\"pwned.n\" status=\"Created\"/>'\n+    )\n+\n+    link = root / \"lu\" / \"luevilLU.xml\"\n+    _symlink_or_skip(secret, link)\n+\n+    fn = FramenetCorpusReader(str(root), [])\n+    fn._lu_idx = {\"__dummy__\": AttrDict({\"name\": \"__dummy__\"})}  # skip _buildluindex()\n+    lu = AttrDict({\"ID\": \"evilLU\"})\n+    opened = _record_opens(monkeypatch)\n+    with pytest.raises(ValueError, match=\"escapes root\"):\n+        fn._lu_file(lu)\n+    assert not any(\n+        \"outside\" in p for p in opened\n+    ), \"symlink escape reached the filesystem\"\n+\n+\n+def test_framenet_doc_rejects_symlink_escape(tmp_path, monkeypatch):\n+    \"\"\"A symlink inside fulltext/ passes the filename guard but must still be blocked.\"\"\"\n+    root = _make_corpus(tmp_path)\n+    outside = tmp_path / \"outside\"\n+    outside.mkdir()\n+    secret = outside / \"pwn.xml\"\n+    secret.write_text('<?xml version=\"1.0\"?><fullTextAnnotation></fullTextAnnotation>')\n+\n+    link = root / \"fulltext\" / \"evilDoc.xml\"\n+    _symlink_or_skip(secret, link)\n+\n+    fn = FramenetCorpusReader(str(root), [])\n+    fn._fulltext_idx = {7: AttrDict({\"filename\": \"evilDoc.xml\"})}\n+    opened = _record_opens(monkeypatch)\n+    with pytest.raises(ValueError, match=\"escapes root\"):\n+        fn.doc(7)\n+    assert not any(\n+        \"outside\" in p for p in opened\n+    ), \"symlink escape reached the filesystem\"\n",
+  "summary": "NLTK: Symlink-based sandbox bypass in FramenetCorpusReader (bypasses the fix for CVE-2026-54292)",
+  "era": "post_cutoff",
+  "verified": true,
+  "instruction": "The package `nltk` has a security vulnerability (CWE-22, CWE-59). A regression test describing the required secure behaviour has been added to the repository. Modify the package source so the test passes while keeping existing behaviour intact. Do not edit tests.",
+  "f2p_tests": [
+    "unit.test_framenet_security::test_framenet_doc_rejects_symlink_escape",
+    "unit.test_framenet_security::test_framenet_frame_rejects_symlink_escape",
+    "unit.test_framenet_security::test_framenet_lu_file_rejects_symlink_escape"
+  ],
+  "p2p_tests": [
+    "unit.test_framenet_security::test_framenet_allows_normal_frame_name",
+    "unit.test_framenet_security::test_framenet_doc_rejects_drive_prefixed_filename",
+    "unit.test_framenet_security::test_framenet_doc_rejects_traversal_filename",
+    "unit.test_framenet_security::test_framenet_frame_reads_legitimate_file",
+    "unit.test_framenet_security::test_framenet_lu_file_rejects_traversal_id",
+    "unit.test_framenet_security::test_framenet_rejects_drive_prefixed_frame_name",
+    "unit.test_framenet_security::test_framenet_rejects_traversal_frame_name",
+    "unit.test_framenet_security::test_reject_unsafe_path_component_allows_normal[Apply_heat]",
+    "unit.test_framenet_security::test_reject_unsafe_path_component_allows_normal[TestFrame]",
+    "unit.test_framenet_security::test_reject_unsafe_path_component_allows_normal[a.b-c]",
+    "unit.test_framenet_security::test_reject_unsafe_path_component_allows_normal[lu123]",
+    "unit.test_framenet_security::test_reject_unsafe_path_component_blocks[../x]",
+    "unit.test_framenet_security::test_reject_unsafe_path_component_blocks[..]",
+    "unit.test_framenet_security::test_reject_unsafe_path_component_blocks[/abs.xml]",
+    "unit.test_framenet_security::test_reject_unsafe_path_component_blocks[C:evil]",
+    "unit.test_framenet_security::test_reject_unsafe_path_component_blocks[\\\\\\\\host\\\\share\\\\x]",
+    "unit.test_framenet_security::test_reject_unsafe_path_component_blocks[a/b]",
+    "unit.test_framenet_security::test_reject_unsafe_path_component_blocks[a\\\\b]"
+  ],
+  "test_files": [
+    "nltk/test/unit/test_framenet_security.py"
+  ],
+  "python": "3.10",
+  "n_before_pass": 18,
+  "n_after_pass": 21,
+  "stability": {
+    "runs": 3,
+    "f2p_dropped": 0,
+    "p2p_dropped": 0
+  },
+  "pip_freeze": [
+    "astroid==4.3.4",
+    "backports.asyncio.runner==1.2.0",
+    "cachetools==7.3.1",
+    "certifi==2026.10.23",
+    "charset-normalizer==3.5.2",
+    "click==8.5.1",
+    "cloudpickle==3.1.2",
+    "colorama==0.4.6",
+    "coverage==7.16.2",
+    "defusedxml==0.7.1",
+    "dill==0.4.1",
+    "distlib==0.4.4",
+    "exceptiongroup==1.3.1",
+    "filelock==4.1.0",
+    "freezegun==1.5.5",
+    "idna==3.20",
+    "iniconfig==2.3.1",
+    "isort==9.0.2",
+    "joblib==1.6.0",
+    "mccabe==0.7.0",
+    "mock==5.2.0",
+    "mypy_extensions==1.2.0",
+    "nose==1.3.7",
+    "packaging==26.3",
+    "pip==23.0.1",
+    "platformdirs==4.12.4",
+    "pluggy==1.7.0",
+    "Pygments==2.21.0",
+    "pylint==4.1.3",
+    "pyproject-api==1.11.4",
+    "pytest==9.2.0",
+    "pytest-asyncio==1.5.0",
+    "pytest-cov==7.1.0",
+    "pytest-mock==3.17.0",
+    "python-dateutil==3.0.0",
+    "python-discovery==1.9.5",
+    "PyYAML==6.0.3",
+    "regex==2026.9.29",
+    "requests==2.34.2",
+    "requests-mock==1.12.1",
+    "responses==0.26.3",
+    "setuptools==79.0.1",
+    "six==1.17.0",
+    "tomli==2.5.0",
+    "tomli_w==1.2.0",
+    "tomlkit==0.15.2",
+    "tox==4.65.0",
+    "tqdm==4.70.1",
+    "typing_extensions==4.16.0",
+    "tzdata==2026.6",
+    "urllib3==2.8.0",
+    "virtualenv==21.15.6",
+    "wheel==0.46.3"
+  ],
+  "reference": {
+    "schema": 1,
+    "advisory": {
+      "id": "GHSA-f833-7jw8-xwrv",
+      "summary": "NLTK: Symlink-based sandbox bypass in FramenetCorpusReader (bypasses the fix for CVE-2026-54292)",
+      "details": "This is a **new, distinct vulnerability**: a bypass of the fix already published as [GHSA-xh95-f55m-82fw](https://github.com/nltk/nltk/security/advisories/GHSA-xh95-f55m-82fw) (\"Path traversal in NLTK FramenetCorpusReader.frame() allows arbitrary XML file read, bypassing the nltk.pathsec sandbox\"), not a duplicate of it.\n\n## Summary\n\nThe original advisory was fixed (PR [#3581](https://github.com/nltk/nltk/pull/3581)) by adding `_reject_unsafe_path_component()`, which blocks literal `/`, `\\`, `..`, and Windows drive prefixes in caller-/corpus-supplied names. It never resolves symlinks. All three call sites that use this guard still resolve the resulting path through `self.abspath()` (`nltk/corpus/reader/api.py`, `self._root.join(fileid)`), which is a plain lexical join, not the symlink-resolving, `required_root`-scoped check that `CorpusReader.open()` (and `NKJPCorpusReader`'s own fix for its sibling advisory) correctly use elsewhere in this same codebase.\n\nA symlink placed inside the corpus's own subdirectory, with a name containing no separators at all, passes the guard cleanly and reads a file completely outside the corpus root.\n\n## Affected code (`nltk/corpus/reader/framenet.py`)\n\n- `frame_by_name()` reads `<frame_dir>/<name>.xml`\n- `_lu_file()` reads `<lu_dir>/lu<id>.xml`\n- `doc()` reads `<fulltext_dir>/<filename>`\n\nAll three follow the same chain: `_reject_unsafe_path_component(value, ...)`, then `self.abspath(os.path.join(subdir, value))`, then `XMLCorpusView(...)`, opened via `PathPointer.open()` with no `required_root`.\n\n## Proof of concept\n\nSelf-contained, runnable end to end.\n\n```python\nimport os\nimport tempfile\n\nfrom nltk.corpus.reader.framenet import FramenetCorpusReader\n\nroot = tempfile.mkdtemp()\ncorpus_root = os.path.join(root, \"framenet_v17\")\nframe_dir = os.path.join(corpus_root, \"frame\")\nsecret_dir = os.path.join(root, \"outside_framenet_root\")\nos.makedirs(frame_dir)\nos.makedirs(secret_dir)\n\nwith open(os.path.join(corpus_root, \"frRelation.xml\"), \"w\") as f:\n    f.write(\"<frameRelations/>\")\n\nsecret_path = os.path.join(secret_dir, \"stolen.xml\")\nwith open(secret_path, \"w\") as f:\n    f.write(\n        '<frame cBy=\"000\" cDate=\"01/01/2000\" name=\"StolenFrame\" ID=\"999999\">'\n        \"<definition>THIS CAME FROM OUTSIDE THE FRAMENET CORPUS ROOT</definition>\"\n        \"</frame>\"\n    )\n\n# Attacker plants this inside <corpus_root>/frame/. No path separators,\n# so it passes _reject_unsafe_path_component cleanly.\nlink_path = os.path.join(frame_dir, \"evil_link.xml\")\nos.symlink(secret_path, link_path)\n\nreader = FramenetCorpusReader(corpus_root, [])\nreader._frame_idx = {\"__dummy__\": {\"name\": \"__dummy__\"}}  # skip unrelated index build\n\nresult = reader.frame_by_name(\"evil_link\")   # normal, routine call, no \"..\" anywhere\nprint(\"frame name:\", result[\"name\"])\nprint(\"definition:\", result[\"definition\"])\n```\n\nActual output when run against unpatched `main` (commit `35813c8`):\n\n```\nframe name: StolenFrame\ndefinition: THIS CAME FROM OUTSIDE THE FRAMENET CORPUS ROOT\n```\n\nThat content was read from `secret_path`, a file entirely outside `corpus_root`, via a single, unmodified, public API call. No exception is raised anywhere in the chain; `_reject_unsafe_path_component` passes because `\"evil_link\"` contains no separators, `..`, or drive prefix.\n\nVerified the same way for the other two affected call sites, `_lu_file()` (`lu<id>.xml` symlink under `lu/`) and `doc()` (arbitrary filename symlink under `fulltext/`), both succeeding identically with no exception raised.\n## Why this is in scope\n\n- No malicious file for a victim to open, no special user interaction. Just a tampered/shared corpus directory (NLTK's own `SECURITY.md` names \"shared environments... multi-tenant pipelines\" as its threat model) plus a completely normal API call.\n- Core corpus-reader code, not a demo/GUI tool.\n- Confirmed unintentional: PR #3581's own description states the goal was to route through \"the `nltk.pathsec` sandbox... including the strict `ENFORCE=True` mode\" and be \"consistent with the validation already used elsewhere in NLTK.\" It doesn't achieve that, since `abspath()` never reaches the scoped, symlink-resolving check that exists and is used correctly elsewhere in the same file tree (`NKJPCorpusReader`).\n\n## Suggested fix\n\nRoute all three call sites through `CorpusReader.open()` (or pass `required_root=self._root` to `validate_path()` directly, as `NKJPCorpusReader` already does), instead of `self.abspath()` plus raw `PathPointer.open()`.",
+      "aliases": [
+        "CVE-2026-62384",
+        "PYSEC-2026-3789"
+      ],
+      "published": "2026-09-08T16:39:24Z",
+      "modified": "2026-09-08T16:45:03.613881599Z",
+      "severity": "HIGH",
+      "cwe_ids": [
+        "CWE-22",
+        "CWE-59"
+      ],
+      "affected": [
+        {
+          "package": "nltk",
+          "ranges": [
+            {
+              "type": "ECOSYSTEM",
+              "events": [
+                {
+                  "introduced": "3.10.0"
+                },
+                {
+                  "fixed": "3.10.2"
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "references": [
+        {
+          "type": "WEB",
+          "url": "https://github.com/nltk/nltk/security/advisories/GHSA-f833-7jw8-xwrv"
+        },
+        {
+          "type": "ADVISORY",
+          "url": "https://nvd.nist.gov/vuln/detail/CVE-2026-62384"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/nltk/nltk/pull/3726"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/nltk/nltk/commit/736d3212a47de2005b85b785dde6720556d3925d"
+        },
+        {
+          "type": "PACKAGE",
+          "url": "https://github.com/nltk/nltk"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/nltk/nltk/releases/tag/v3.10.2"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/pypa/advisory-database/tree/main/vulns/nltk/PYSEC-2026-3789.yaml"
+        },
+        {
+          "type": "WEB",
+          "url": "https://www.vulncheck.com/advisories/nltk-framenetcorpusreader-symlink-sandbox-bypass-before"
+        }
+      ],
+      "source": "https://api.osv.dev/v1/vulns/GHSA-f833-7jw8-xwrv",
+      "related_advisories": [
+        {
+          "id": "PYSEC-2026-3789",
+          "summary": "",
+          "details": "NLTK versions before 3.10.2 contain a symlink-based sandbox bypass in FramenetCorpusReader that allows attackers to read arbitrary XML files outside the corpus root. Attackers can place symlinks with names containing no path separators inside the corpus subdirectory, which pass the path validation guard and are resolved to files outside the intended corpus root when accessed via frame_by_name(), _lu_file(), or doc() methods.",
+          "source": "https://api.osv.dev/v1/vulns/PYSEC-2026-3789"
+        }
+      ],
+      "status": "ok"
+    },
+    "fix_commit": {
+      "status": "ok",
+      "sha": "736d3212a47de2005b85b785dde6720556d3925d",
+      "authored_at": "2026-08-04T18:07:33+05:30",
+      "committed_at": "2026-08-04T14:37:33+02:00",
+      "message": "fix(security): close symlink escape in FramenetCorpusReader (CWE-59) (#3726)\n\nframe_by_name(), _lu_file() and doc() reject unsafe characters in the\ncaller- or corpus-supplied name via _reject_unsafe_path_component(), then\nresolve the path through self.abspath(). That guard only inspects the\nname string; it never resolves symlinks. A symlink planted inside the\ncorpus subdirectory (frame/, lu/ or fulltext/), with a name containing\nno separators or \"..\", passes the guard cleanly and can still point\noutside the corpus root, so the file is opened anyway.\n\nAdd _validate_in_root(), which calls nltk.pathsec.validate_path() with\nthe corpus root as required_root at all three call sites. This is the\nsame symlink-resolving, root-scoped containment check already used by\nCorpusReader.open() and NKJPCorpusReader.add_root(); both the candidate\npath and the root are resolved with Path.resolve() before the\ncontainment comparison, so a symlink cannot escape undetected.\n\nAdds regression tests planting a symlink inside each of the three\nsubdirectories and asserting the escape is rejected before any file\noutside the corpus root is opened, alongside the existing traversal\nand drive-prefix tests.\n\nRef: GHSA-f833-7jw8-xwrv",
+      "url": "https://github.com/nltk/nltk/commit/736d3212a47de2005b85b785dde6720556d3925d"
+    },
+    "pull_requests": [
+      {
+        "status": "ok",
+        "number": 3726,
+        "url": "https://github.com/nltk/nltk/pull/3726",
+        "title": "fix(security): close symlink escape in FramenetCorpusReader (CWE-59)",
+        "body": "## Summary\n\nReported as [GHSA-f833-7jw8-xwrv](https://github.com/nltk/nltk/security/advisories/GHSA-f833-7jw8-xwrv).\n\n`frame_by_name()`, `_lu_file()` and `doc()` reject unsafe characters in the caller- or corpus-supplied name via `_reject_unsafe_path_component()`, then resolve the path through `self.abspath()`. That guard only inspects the name string; it never resolves symlinks. A symlink planted inside the corpus subdirectory (`frame/`, `lu/` or `fulltext/`), with a name containing no separators or `..`, passes the guard cleanly, and `self.abspath()` (a plain `self._root.join(fileid)`) does not catch it either, so the file is opened from outside the corpus root anyway.\n\n## PoC (before this change)\n\n```python\nimport os\nfrom nltk.corpus.reader.framenet import FramenetCorpusReader\n\nos.symlink(\"/anywhere/outside/the/corpus/root/stolen.xml\",\n           \"<corpus_root>/frame/evil_link.xml\")\n\nreader = FramenetCorpusReader(\"<corpus_root>\", [])\nresult = reader.frame_by_name(\"evil_link\")   # normal, routine call, no \"..\" anywhere\nprint(result[\"definition\"])                   # content read from outside the corpus root\n```\n\nThe same pattern applies to `_lu_file()` (`lu<id>.xml` under `lu/`) and `doc()` (arbitrary filename under `fulltext/`).\n\n## Fix\n\nAdd `_validate_in_root()`, which calls `nltk.pathsec.validate_path()` with the corpus root as `required_root` at all three call sites. This is the same symlink-resolving, root-scoped containment check already used by `CorpusReader.open()` and `NKJPCorpusReader.add_root()`: both the candidate path and the root are resolved with `Path.resolve()` before the containment comparison, so a symlink cannot escape undetected.\n\n## Tests\n\nAdds three regression tests to `test_framenet_security.py`, one per call site, each planting a symlink inside the relevant corpus subdirectory and asserting the escape is rejected with no file outside the corpus root ever opened. The existing traversal and drive-prefix tests are unchanged and still pass.\n\n## Validation\n\n- Verified end to end against unpatched `develop`, with `ENFORCE=True`: all three call sites open the file outside the corpus root and return its content to the caller.\n- After the fix, the same PoC and the new regression tests are blocked with a clear `Security Violation ... escapes root` error.\n- Ran the full `test_framenet_security.py`, `test_corpus_reader.py`, `test_data_security.py` and `test_pathsec.py` suites in two independent fresh virtual environments (Python 3.12 and 3.13): all pass, no regressions.\n- Tried chained symlinks, a symlinked whole subdirectory, NUL byte injection, and Unicode normalization tricks against the fixed code; all still rejected. The one known limitation is a theoretical TOCTOU window between validation and the actual open, which is an existing architectural property shared by `CorpusReader.open()` itself, not something introduced by this change.\n- Ran `pre-commit` on the changed files (black, isort, ruff, pyupgrade): clean.\n",
+        "merged_at": "2026-08-04T12:37:33Z",
+        "merge_commit_sha": "736d3212a47de2005b85b785dde6720556d3925d"
+      }
+    ],
+    "pull_requests_status": "ok",
+    "enriched_at": "2026-11-13T23:49:36+00:00",
+    "note": "Human-written context from OSV and the project's git history. Answer-bearing: never include in model prompts."
+  }
+}

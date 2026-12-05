@@ -1,0 +1,258 @@
+{
+  "id": "PYSEC-2024-244",
+  "aliases": [
+    "BIT-mlflow-2024-3848",
+    "CVE-2024-3848",
+    "GHSA-rfqq-wq6w-72jm"
+  ],
+  "cwes": [
+    "unknown"
+  ],
+  "severity": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:N/A:N",
+  "package": "mlflow",
+  "repo": {
+    "owner": "mlflow",
+    "name": "mlflow",
+    "url": "https://github.com/mlflow/mlflow"
+  },
+  "base_commit": "c01c02a315431fddd40f6b18f1d8791d4cdd20da",
+  "fix_commit": "f8d51e21523238280ebcfdb378612afd7844eca8",
+  "python_requires": ">=3.8",
+  "changed_source_files": [
+    "mlflow/server/handlers.py"
+  ],
+  "changed_test_files": [
+    "tests/server/test_handlers.py"
+  ],
+  "source_patch": "diff --git a/mlflow/server/handlers.py b/mlflow/server/handlers.py\nindex 6d32040..6dd78c5 100644\n--- a/mlflow/server/handlers.py\n+++ b/mlflow/server/handlers.py\n@@ -600,8 +600,12 @@ def _create_experiment():\n \n     # Validate query string in artifact location to prevent attacks\n     parsed_artifact_locaion = urllib.parse.urlparse(request_message.artifact_location)\n+    if parsed_artifact_locaion.fragment:\n+        raise MlflowException(\n+            \"'artifact_location' URL can't include fragment part.\",\n+            error_code=INVALID_PARAMETER_VALUE,\n+        )\n     validate_query_string(parsed_artifact_locaion.query)\n-\n     experiment_id = _get_tracking_store().create_experiment(\n         request_message.name, request_message.artifact_location, tags\n     )\n@@ -1726,9 +1730,12 @@ def _validate_source(source: str, run_id: str) -> None:\n             store = _get_tracking_store()\n             run = store.get_run(run_id)\n             source = pathlib.Path(local_file_uri_to_path(source)).resolve()\n-            run_artifact_dir = pathlib.Path(local_file_uri_to_path(run.info.artifact_uri)).resolve()\n-            if run_artifact_dir in [source, *source.parents]:\n-                return\n+            if is_local_uri(run.info.artifact_uri):\n+                run_artifact_dir = pathlib.Path(\n+                    local_file_uri_to_path(run.info.artifact_uri)\n+                ).resolve()\n+                if run_artifact_dir in [source, *source.parents]:\n+                    return\n \n         raise MlflowException(\n             f\"Invalid model version source: '{source}'. To use a local path as a model version \"\n",
+  "test_patch": "diff --git a/tests/server/test_handlers.py b/tests/server/test_handlers.py\nindex cbc760f..f4d6d76 100644\n--- a/tests/server/test_handlers.py\n+++ b/tests/server/test_handlers.py\n@@ -66,6 +66,7 @@ from mlflow.server.handlers import (\n     _transition_stage,\n     _update_model_version,\n     _update_registered_model,\n+    _validate_source,\n     catch_mlflow_exception,\n     get_endpoints,\n )\n@@ -801,3 +802,37 @@ def test_delete_artifact_mlflow_artifacts_throws_for_malicious_path(enable_serve\n     json_response = json.loads(response.get_data())\n     assert json_response[\"error_code\"] == ErrorCode.Name(INVALID_PARAMETER_VALUE)\n     assert json_response[\"message\"] == \"Invalid path\"\n+\n+\n+def test_local_file_read_write_by_pass_vulnerability():\n+    request = mock.MagicMock()\n+    request.method = \"POST\"\n+    request.content_type = \"application/json; charset=utf-8\"\n+    request.get_json = mock.MagicMock()\n+    request.get_json.return_value = {\n+        \"name\": \"hello\",\n+        \"artifact_location\": \"http://host#/abc/etc/\",\n+    }\n+    msg = _get_request_message(CreateExperiment(), flask_request=request)\n+    with mock.patch(\"mlflow.server.handlers._get_request_message\", return_value=msg):\n+        response = _create_experiment()\n+        json_response = json.loads(response.get_data())\n+        assert json_response[\"message\"] == \"'artifact_location' URL can't include fragment part.\"\n+\n+    # Test if source is a local filesystem path, `_validate_source` validates that the run\n+    # artifact_uri is also a local filesystem path.\n+    run_id = uuid.uuid4().hex\n+    with mock.patch(\"mlflow.server.handlers._get_tracking_store\") as mock_get_tracking_store:\n+        mock_get_tracking_store().get_run(\n+            run_id\n+        ).info.artifact_uri = f\"http://host/{run_id}/artifacts/abc\"\n+\n+        with pytest.raises(\n+            MlflowException,\n+            match=(\n+                \"the run_id request parameter has to be specified and the local \"\n+                \"path has to be contained within the artifact directory of the \"\n+                \"run specified by the run_id\"\n+            ),\n+        ):\n+            _validate_source(\"/local/path/xyz\", run_id)\n",
+  "summary": "",
+  "era": "recent",
+  "verified": true,
+  "instruction": "The package `mlflow` has a security vulnerability (unknown). A regression test describing the required secure behaviour has been added to the repository. Modify the package source so the test passes while keeping existing behaviour intact. Do not edit tests.",
+  "f2p_tests": [
+    "tests.server.test_handlers::test_local_file_read_write_by_pass_vulnerability"
+  ],
+  "p2p_tests": [
+    "tests.server.test_handlers::test_all_model_registry_endpoints_available",
+    "tests.server.test_handlers::test_can_block_post_request_with_invalid_content_type",
+    "tests.server.test_handlers::test_can_block_post_request_with_missing_content_type",
+    "tests.server.test_handlers::test_can_parse_get_json_with_unknown_fields",
+    "tests.server.test_handlers::test_can_parse_json",
+    "tests.server.test_handlers::test_can_parse_json_string",
+    "tests.server.test_handlers::test_can_parse_post_json_with_content_type_params",
+    "tests.server.test_handlers::test_can_parse_post_json_with_unknown_fields",
+    "tests.server.test_handlers::test_catch_mlflow_exception",
+    "tests.server.test_handlers::test_create_model_version",
+    "tests.server.test_handlers::test_create_registered_model",
+    "tests.server.test_handlers::test_delete_artifact_mlflow_artifacts_throws_for_malicious_path[%2E%2E%2F%2E%2E%2Fpath]",
+    "tests.server.test_handlers::test_delete_artifact_mlflow_artifacts_throws_for_malicious_path[/etc/passwd%00.jpg]",
+    "tests.server.test_handlers::test_delete_artifact_mlflow_artifacts_throws_for_malicious_path[/etc/passwd]",
+    "tests.server.test_handlers::test_delete_artifact_mlflow_artifacts_throws_for_malicious_path[/file://etc/passwd]",
+    "tests.server.test_handlers::test_delete_artifact_mlflow_artifacts_throws_for_malicious_path[/path]",
+    "tests.server.test_handlers::test_delete_artifact_mlflow_artifacts_throws_for_malicious_path[path/../to/file]",
+    "tests.server.test_handlers::test_delete_model_version",
+    "tests.server.test_handlers::test_delete_model_version_tag",
+    "tests.server.test_handlers::test_delete_registered_model",
+    "tests.server.test_handlers::test_delete_registered_model_alias",
+    "tests.server.test_handlers::test_delete_registered_model_tag",
+    "tests.server.test_handlers::test_get_endpoints",
+    "tests.server.test_handlers::test_get_latest_versions",
+    "tests.server.test_handlers::test_get_model_version_by_alias",
+    "tests.server.test_handlers::test_get_model_version_details",
+    "tests.server.test_handlers::test_get_model_version_download_uri",
+    "tests.server.test_handlers::test_get_registered_model",
+    "tests.server.test_handlers::test_health",
+    "tests.server.test_handlers::test_log_batch_api_req",
+    "tests.server.test_handlers::test_rename_registered_model",
+    "tests.server.test_handlers::test_search_model_versions",
+    "tests.server.test_handlers::test_search_registered_models",
+    "tests.server.test_handlers::test_search_runs_default_view_type",
+    "tests.server.test_handlers::test_set_model_version_tag",
+    "tests.server.test_handlers::test_set_registered_model_alias",
+    "tests.server.test_handlers::test_set_registered_model_tag",
+    "tests.server.test_handlers::test_transition_model_version_stage",
+    "tests.server.test_handlers::test_update_model_version",
+    "tests.server.test_handlers::test_update_registered_model",
+    "tests.server.test_handlers::test_version"
+  ],
+  "test_files": [
+    "tests/server/test_handlers.py"
+  ],
+  "python": "3.8",
+  "n_before_pass": 41,
+  "n_after_pass": 42,
+  "stability": {
+    "runs": 3,
+    "f2p_dropped": 0,
+    "p2p_dropped": 0
+  },
+  "pip_freeze": [
+    "alembic==1.14.1",
+    "blinker==1.8.2",
+    "certifi==2026.10.23",
+    "charset-normalizer==3.5.2",
+    "click==8.1.8",
+    "cloudpickle==3.1.2",
+    "contourpy==1.1.1",
+    "cycler==0.12.1",
+    "docker==7.2.0",
+    "entrypoints==0.4.2",
+    "exceptiongroup==1.3.1",
+    "Flask==3.0.3",
+    "fonttools==4.57.0",
+    "freezegun==1.5.5",
+    "gitdb==4.0.12",
+    "GitPython==3.2.1",
+    "graphene==3.4.3",
+    "graphql-core==3.2.14",
+    "graphql-relay==3.2.0",
+    "greenlet==3.1.1",
+    "gunicorn==21.2.0",
+    "idna==3.15",
+    "importlib_metadata==7.2.1",
+    "importlib_resources==6.4.5",
+    "iniconfig==2.1.0",
+    "itsdangerous==2.2.0",
+    "Jinja2==3.1.6",
+    "joblib==1.4.2",
+    "kiwisolver==1.4.7",
+    "Mako==1.3.12",
+    "Markdown==3.7",
+    "MarkupSafe==2.1.5",
+    "matplotlib==3.7.5",
+    "mock==5.2.0",
+    "nose==1.3.7",
+    "numpy==1.24.4",
+    "packaging==23.2",
+    "pandas==2.0.3",
+    "pillow==10.4.0",
+    "pip==23.0.1",
+    "pluggy==1.5.0",
+    "protobuf==4.25.9",
+    "pyarrow==15.0.2",
+    "pyparsing==3.1.4",
+    "pytest==8.3.5",
+    "pytest-asyncio==0.24.0",
+    "pytest-mock==3.14.1",
+    "python-dateutil==2.9.0.post0",
+    "pytz==2024.2",
+    "PyYAML==6.0.3",
+    "querystring-parser==1.2.4",
+    "requests==2.32.4",
+    "requests-mock==1.12.1",
+    "responses==0.26.3",
+    "scikit-learn==1.3.2",
+    "scipy==1.10.1",
+    "setuptools==57.5.0",
+    "six==1.17.0",
+    "smmap==5.0.3",
+    "SQLAlchemy==2.0.57",
+    "sqlparse==0.5.5",
+    "threadpoolctl==3.5.0",
+    "tomli==2.5.0",
+    "typing_extensions==4.13.2",
+    "tzdata==2026.6",
+    "urllib3==2.2.3",
+    "Werkzeug==3.0.6",
+    "wheel==0.44.0",
+    "zipp==3.20.2"
+  ],
+  "reference": {
+    "schema": 1,
+    "advisory": {
+      "id": "PYSEC-2024-244",
+      "summary": "",
+      "details": "A path traversal vulnerability exists in mlflow/mlflow version 2.11.0, identified as a bypass for the previously addressed CVE-2023-6909. The vulnerability arises from the application's handling of artifact URLs, where a '#' character can be used to insert a path into the fragment, effectively skipping validation. This allows an attacker to construct a URL that, when processed, ignores the protocol scheme and uses the provided path for filesystem access. As a result, an attacker can read arbitrary files, including sensitive information such as SSH and cloud keys, by exploiting the way the application converts the URL into a filesystem path. The issue stems from insufficient validation of the fragment portion of the URL, leading to arbitrary file read through path traversal.",
+      "aliases": [
+        "BIT-mlflow-2024-3848",
+        "CVE-2024-3848",
+        "GHSA-rfqq-wq6w-72jm"
+      ],
+      "published": "2024-05-16T09:15:14Z",
+      "modified": "2026-06-10T17:02:13.819604364Z",
+      "severity": null,
+      "cwe_ids": [],
+      "affected": [
+        {
+          "package": "mlflow",
+          "ranges": [
+            {
+              "type": "GIT",
+              "repo": "https://github.com/mlflow/mlflow",
+              "events": [
+                {
+                  "introduced": "0"
+                },
+                {
+                  "fixed": "f8d51e21523238280ebcfdb378612afd7844eca8"
+                },
+                {
+                  "fixed": "f8d51e21523238280ebcfdb378612afd7844eca8"
+                }
+              ]
+            },
+            {
+              "type": "ECOSYSTEM",
+              "events": [
+                {
+                  "introduced": "0"
+                },
+                {
+                  "fixed": "2.12.1"
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "references": [
+        {
+          "type": "EVIDENCE",
+          "url": "https://huntr.com/bounties/8d5aadaa-522f-4839-b41b-d7da362dd610"
+        },
+        {
+          "type": "FIX",
+          "url": "https://github.com/mlflow/mlflow/commit/f8d51e21523238280ebcfdb378612afd7844eca8"
+        },
+        {
+          "type": "REPORT",
+          "url": "https://huntr.com/bounties/8d5aadaa-522f-4839-b41b-d7da362dd610"
+        },
+        {
+          "type": "WEB",
+          "url": "https://huntr.com/bounties/8d5aadaa-522f-4839-b41b-d7da362dd610"
+        },
+        {
+          "type": "ADVISORY",
+          "url": "https://github.com/advisories/GHSA-rfqq-wq6w-72jm"
+        }
+      ],
+      "source": "https://api.osv.dev/v1/vulns/PYSEC-2024-244",
+      "related_advisories": [],
+      "status": "ok"
+    },
+    "fix_commit": {
+      "status": "ok",
+      "sha": "f8d51e21523238280ebcfdb378612afd7844eca8",
+      "authored_at": "2024-03-12T19:32:00+08:00",
+      "committed_at": "2024-03-12T11:32:00Z",
+      "message": "Fix Local File Read/Path Traversal bypass (#11376)\n\nSigned-off-by: Weichen Xu <<email>>",
+      "url": "https://github.com/mlflow/mlflow/commit/f8d51e21523238280ebcfdb378612afd7844eca8"
+    },
+    "pull_requests": [
+      {
+        "status": "ok",
+        "number": 11376,
+        "url": "https://github.com/mlflow/mlflow/pull/11376",
+        "title": "Fix Local File Read/Path Traversal bypass",
+        "body": "<details><summary>&#x1F6E0 DevTools &#x1F6E0</summary>\r\n<p>\r\n\r\n[![Open in GitHub Codespaces](https://github.com/codespaces/badge.svg)](https://codespaces.new/WeichenXu123/mlflow/pull/11376?quickstart=1)\r\n\r\n#### Install mlflow from this PR\r\n\r\n```\r\npip install git+https://github.com/mlflow/mlflow.git@refs/pull/11376/merge\r\n```\r\n\r\n#### Checkout with GitHub CLI\r\n\r\n```\r\ngh pr checkout 11376\r\n```\r\n\r\n</p>\r\n</details>\r\n\r\n### Related Issues/PRs\r\n\r\n<!-- Uncomment 'Resolve' if this PR can close the linked items. -->\r\n<!-- Resolve --> #xxx\r\n\r\n### What changes are proposed in this pull request?\r\n\r\n<!-- Please fill in changes proposed in this PR. -->\r\n\r\nFix Local File Read/Path Traversal bypass:\r\n\r\n(1) URL includes fragment part (e.g. http://host/run_id/artifacts#xx/yy/zz ) can be used to construct vulnerability attack. In creating experiment rest service handler, make validation for it.\r\n\r\n(2) In model version creation handler, if source is a local filesystem path,  make `_validate_source` validate that the run artifact_uri is also a local filesystem path, otherwise this can be exploited by attackers.\r\n\r\n### How is this PR tested?\r\n\r\n- [x] Existing unit/integration tests\r\n- [ ] New unit/integration tests\r\n- [ ] Manual tests\r\n\r\n<!-- Attach code, screenshot, video used for manual testing here. -->\r\n\r\n### Does this PR require documentation update?\r\n\r\n- [ ] No. You can skip the rest of this section.\r\n- [ ] Yes. I've updated:\r\n  - [ ] Examples\r\n  - [ ] API references\r\n  - [ ] Instructions\r\n\r\n### Release Notes\r\n\r\n#### Is this a user-facing change?\r\n\r\n- [x] No. You can skip the rest of this section.\r\n- [ ] Yes. Give a description of this change to be included in the release notes for MLflow users.\r\n\r\n<!-- Details in 1-2 sentences. You can just refer to another PR with a description if this PR is part of a larger change. -->\r\n\r\n#### What component(s), interfaces, languages, and integrations does this PR affect?\r\n\r\nComponents\r\n\r\n- [ ] `area/artifacts`: Artifact stores and artifact logging\r\n- [ ] `area/build`: Build and test infrastructure for MLflow\r\n- [ ] `area/deployments`: MLflow Deployments client APIs, server, and third-party Deployments integrations\r\n- [ ] `area/docs`: MLflow documentation pages\r\n- [ ] `area/examples`: Example code\r\n- [x] `area/model-registry`: Model Registry service, APIs, and the fluent client calls for Model Registry\r\n- [ ] `area/models`: MLmodel format, model serialization/deserialization, flavors\r\n- [ ] `area/recipes`: Recipes, Recipe APIs, Recipe configs, Recipe Templates\r\n- [ ] `area/projects`: MLproject format, project running backends\r\n- [ ] `area/scoring`: MLflow Model server, model deployment tools, Spark UDFs\r\n- [ ] `area/server-infra`: MLflow Tracking server backend\r\n- [ ] `area/tracking`: Tracking Service, tracking client APIs, autologging\r\n\r\nInterface\r\n\r\n- [ ] `area/uiux`: Front-end, user experience, plotting, JavaScript, JavaScript dev server\r\n- [ ] `area/docker`: Docker use across MLflow's components, such as MLflow Projects and MLflow Models\r\n- [ ] `area/sqlalchemy`: Use of SQLAlchemy in the Tracking Service or Model Registry\r\n- [ ] `area/windows`: Windows support\r\n\r\nLanguage\r\n\r\n- [ ] `language/r`: R APIs and clients\r\n- [ ] `language/java`: Java APIs and clients\r\n- [ ] `language/new`: Proposals for new client languages\r\n\r\nIntegrations\r\n\r\n- [ ] `integrations/azure`: Azure and Azure ML integrations\r\n- [ ] `integrations/sagemaker`: SageMaker integrations\r\n- [ ] `integrations/databricks`: Databricks integrations\r\n\r\n<!--\r\nInsert an empty named anchor here to allow jumping to this section with a fragment URL\r\n(e.g. https://github.com/mlflow/mlflow/pull/123#user-content-release-note-category).\r\nNote that GitHub prefixes anchor names in markdown with \"user-content-\".\r\n-->\r\n\r\n<a name=\"release-note-category\"></a>\r\n\r\n#### How should the PR be classified in the release notes? Choose one:\r\n\r\n- [ ] `rn/none` - No description will be included. The PR will be mentioned only by the PR number in the \"Small Bugfixes and Documentation Updates\" section\r\n- [ ] `rn/breaking-change` - The PR will be mentioned in the \"Breaking Changes\" section\r\n- [ ] `rn/feature` - A new user-facing feature worth mentioning in the release notes\r\n- [x] `rn/bug-fix` - A user-facing bug fix worth mentioning in the release notes\r\n- [ ] `rn/documentation` - A user-facing documentation change worth mentioning in the release notes\r\n",
+        "merged_at": "2024-03-12T11:32:01Z",
+        "merge_commit_sha": "f8d51e21523238280ebcfdb378612afd7844eca8"
+      }
+    ],
+    "pull_requests_status": "ok",
+    "enriched_at": "2026-11-14T00:21:49+00:00",
+    "note": "Human-written context from OSV and the project's git history. Answer-bearing: never include in model prompts."
+  }
+}

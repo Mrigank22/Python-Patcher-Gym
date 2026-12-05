@@ -1,0 +1,154 @@
+{
+  "id": "GHSA-5fqc-mrg8-w798",
+  "aliases": [],
+  "cwes": [
+    "CWE-22",
+    "CWE-59"
+  ],
+  "severity": "HIGH",
+  "package": "dulwich",
+  "repo": {
+    "owner": "jelmer",
+    "name": "dulwich",
+    "url": "https://github.com/jelmer/dulwich"
+  },
+  "base_commit": "4b6ac339f169ef75994dd3a45b4b386757f9a669",
+  "fix_commit": "9571ac60b851fce228dae7ededb380c6ce9b3fb8",
+  "python_requires": ">=3.10",
+  "changed_source_files": [
+    "dulwich/filter_branch.py",
+    "dulwich/index.py"
+  ],
+  "changed_test_files": [
+    "tests/test_filter_branch.py"
+  ],
+  "source_patch": "diff --git a/dulwich/filter_branch.py b/dulwich/filter_branch.py\nindex 2f8fadb..331273b 100644\n--- a/dulwich/filter_branch.py\n+++ b/dulwich/filter_branch.py\n@@ -33,9 +33,9 @@ import warnings\n from collections.abc import Callable, Sequence\n from typing import TypedDict\n \n-from .index import Index, build_index_from_tree, validate_path_element_ntfs\n-from .object_store import BaseObjectStore\n-from .objects import Commit, ObjectID, Tag, Tree\n+from .index import Index, index_entry_from_tree_entry\n+from .object_store import BaseObjectStore, iter_tree_contents\n+from .objects import S_ISGITLINK, Commit, ObjectID, Tag, Tree\n from .refs import Ref, RefsContainer, local_tag_name\n \n \n@@ -203,24 +203,28 @@ class CommitFilter:\n             self._tree_cache[tree_sha] = tree_sha\n             return tree_sha\n \n-        # Create temporary index file\n         with tempfile.NamedTemporaryFile(delete=False) as tmp_index:\n             tmp_index_path = tmp_index.name\n \n         try:\n-            # Build index from tree\n-            build_index_from_tree(\n-                \".\",\n-                tmp_index_path,\n-                self.object_store,\n-                tree_sha,\n-                validate_path_element=validate_path_element_ntfs,\n-            )\n+            index = Index(tmp_index_path, read=False)\n+            for entry in iter_tree_contents(self.object_store, tree_sha):\n+                assert (\n+                    entry.path is not None\n+                    and entry.mode is not None\n+                    and entry.sha is not None\n+                )\n+                if S_ISGITLINK(entry.mode):\n+                    size = 0\n+                else:\n+                    size = self.object_store[entry.sha].raw_length()\n+                index[entry.path] = index_entry_from_tree_entry(\n+                    entry.mode, entry.sha, size\n+                )\n+            index.write()\n \n-            # Run index filter\n             new_tree_sha = self.index_filter(tree_sha, tmp_index_path)\n             if new_tree_sha is None:\n-                # Read back the modified index and create new tree\n                 index = Index(tmp_index_path)\n                 new_tree_sha = index.commit(self.object_store)\n \ndiff --git a/dulwich/index.py b/dulwich/index.py\nindex 0bafe45..c06dda8 100644\n--- a/dulwich/index.py\n+++ b/dulwich/index.py\n@@ -64,6 +64,7 @@ __all__ = [\n     \"get_path_element_validator\",\n     \"get_unstaged_changes\",\n     \"index_entry_from_stat\",\n+    \"index_entry_from_tree_entry\",\n     \"make_path_normalizer\",\n     \"pathjoin\",\n     \"pathsplit\",\n@@ -1774,6 +1775,40 @@ def index_entry_from_stat(\n     )\n \n \n+def index_entry_from_tree_entry(\n+    mode: int,\n+    hex_sha: bytes,\n+    size: int = 0,\n+) -> IndexEntry:\n+    \"\"\"Create an index entry from a tree entry, with zeroed stat fields.\n+\n+    Use this when populating an index directly from a tree without touching\n+    the filesystem, matching ``git read-tree``. The stat-derived fields\n+    (ctime/mtime/dev/ino/uid/gid) are zeroed; git treats such entries as\n+    stat-unmerged and refreshes them on the next stat.\n+\n+    Args:\n+      mode: File mode from the tree entry\n+      hex_sha: Hex sha of the object\n+      size: Size of the object (0 for gitlinks or when unknown)\n+    \"\"\"\n+    from dulwich.objects import ObjectID\n+\n+    return IndexEntry(\n+        ctime=0,\n+        mtime=0,\n+        dev=0,\n+        ino=0,\n+        mode=mode,\n+        uid=0,\n+        gid=0,\n+        size=size,\n+        sha=ObjectID(hex_sha),\n+        flags=0,\n+        extended_flags=0,\n+    )\n+\n+\n if sys.platform == \"win32\":\n     # On Windows, creating symlinks either requires administrator privileges\n     # or developer mode. Raise a more helpful error when we're unable to\n",
+  "test_patch": "diff --git a/tests/test_filter_branch.py b/tests/test_filter_branch.py\nindex a900be6..7780174 100644\n--- a/tests/test_filter_branch.py\n+++ b/tests/test_filter_branch.py\n@@ -21,11 +21,14 @@\n \n \"\"\"Tests for dulwich.filter_branch.\"\"\"\n \n+import os\n+import stat\n+import tempfile\n import unittest\n \n from dulwich.filter_branch import CommitFilter, filter_refs\n from dulwich.object_store import MemoryObjectStore\n-from dulwich.objects import ZERO_SHA, Commit, Tree\n+from dulwich.objects import ZERO_SHA, Blob, Commit, Tree\n from dulwich.refs import DictRefsContainer\n \n \n@@ -126,6 +129,71 @@ class CommitFilterTests(unittest.TestCase):\n         new_parent = self.store[new_parent_sha]\n         self.assertEqual(new_parent.author, b\"New Author <new@example.com>\")\n \n+    def test_index_filter_does_not_touch_working_dir(self):\n+        \"\"\"Index filter must not materialize files to the working directory.\n+\n+        Regression test for a symlink traversal vulnerability: previously\n+        ``_apply_index_filter`` called ``build_index_from_tree(\".\", ...)``,\n+        which wrote tree entries into the caller's CWD and left them there\n+        across commits. When an ancestor commit contained a symlink named\n+        ``evil`` and a descendant commit contained a regular file at\n+        ``evil/payload``, processing the descendant would write through\n+        the persisted symlink to arbitrary filesystem locations.\n+        \"\"\"\n+        payload = Blob.from_string(b\"attacker content\")\n+        self.store.add_object(payload)\n+\n+        with tempfile.TemporaryDirectory() as target_dir:\n+            symlink_blob = Blob.from_string(target_dir.encode())\n+            self.store.add_object(symlink_blob)\n+\n+            ancestor_tree = Tree()\n+            ancestor_tree.add(b\"evil\", stat.S_IFLNK | 0o777, symlink_blob.id)\n+            self.store.add_object(ancestor_tree)\n+\n+            evil_subtree = Tree()\n+            evil_subtree.add(b\"payload\", stat.S_IFREG | 0o644, payload.id)\n+            self.store.add_object(evil_subtree)\n+            descendant_tree = Tree()\n+            descendant_tree.add(b\"evil\", stat.S_IFDIR, evil_subtree.id)\n+            self.store.add_object(descendant_tree)\n+\n+            ancestor = Commit()\n+            ancestor.tree = ancestor_tree.id\n+            ancestor.author = ancestor.committer = b\"Test <test@example.com>\"\n+            ancestor.author_time = ancestor.commit_time = 1000\n+            ancestor.author_timezone = ancestor.commit_timezone = 0\n+            ancestor.message = b\"ancestor\"\n+            self.store.add_object(ancestor)\n+\n+            descendant = Commit()\n+            descendant.tree = descendant_tree.id\n+            descendant.parents = [ancestor.id]\n+            descendant.author = descendant.committer = b\"Test <test@example.com>\"\n+            descendant.author_time = descendant.commit_time = 2000\n+            descendant.author_timezone = descendant.commit_timezone = 0\n+            descendant.message = b\"descendant\"\n+            self.store.add_object(descendant)\n+\n+            def identity_index_filter(tree_sha, index_path):\n+                return None\n+\n+            with tempfile.TemporaryDirectory() as cwd:\n+                old_cwd = os.getcwd()\n+                os.chdir(cwd)\n+                try:\n+                    filter = CommitFilter(\n+                        self.store, index_filter=identity_index_filter\n+                    )\n+                    filter.process_commit(descendant.id)\n+                    written_target = os.listdir(target_dir)\n+                    written_cwd = os.listdir(cwd)\n+                finally:\n+                    os.chdir(old_cwd)\n+\n+            self.assertEqual([], written_target)\n+            self.assertEqual([], written_cwd)\n+\n \n class FilterRefsTests(unittest.TestCase):\n     \"\"\"Tests for filter_refs function.\"\"\"\n",
+  "summary": "Dulwich: Symlink directory traversal in filter-branch index_filter via cross-commit state persistence",
+  "era": "post_cutoff",
+  "verified": true,
+  "instruction": "The package `dulwich` has a security vulnerability (CWE-22, CWE-59). A regression test describing the required secure behaviour has been added to the repository. Modify the package source so the test passes while keeping existing behaviour intact. Do not edit tests.",
+  "f2p_tests": [
+    "tests.test_filter_branch.CommitFilterTests::test_index_filter_does_not_touch_working_dir"
+  ],
+  "p2p_tests": [
+    "tests.test_filter_branch.CommitFilterTests::test_filter_author",
+    "tests.test_filter_branch.CommitFilterTests::test_filter_fn",
+    "tests.test_filter_branch.CommitFilterTests::test_filter_message",
+    "tests.test_filter_branch.CommitFilterTests::test_no_changes",
+    "tests.test_filter_branch.CommitFilterTests::test_parent_rewriting",
+    "tests.test_filter_branch.FilterRefsTests::test_filter_refs_already_filtered",
+    "tests.test_filter_branch.FilterRefsTests::test_filter_refs_basic",
+    "tests.test_filter_branch.FilterRefsTests::test_filter_refs_force"
+  ],
+  "test_files": [
+    "tests/test_filter_branch.py"
+  ],
+  "python": "3.10",
+  "n_before_pass": 8,
+  "n_after_pass": 9,
+  "stability": {
+    "runs": 3,
+    "f2p_dropped": 0,
+    "p2p_dropped": 0
+  },
+  "pip_freeze": [
+    "backports.asyncio.runner==1.2.0",
+    "certifi==2026.10.23",
+    "charset-normalizer==3.5.2",
+    "exceptiongroup==1.3.1",
+    "freezegun==1.5.5",
+    "idna==3.20",
+    "iniconfig==2.3.1",
+    "mock==5.2.0",
+    "nose==1.3.7",
+    "packaging==26.3",
+    "pip==23.0.1",
+    "pluggy==1.7.0",
+    "Pygments==2.21.0",
+    "pytest==9.2.0",
+    "pytest-asyncio==1.5.0",
+    "pytest-mock==3.17.0",
+    "python-dateutil==3.0.0",
+    "PyYAML==6.0.3",
+    "requests==2.34.2",
+    "requests-mock==1.12.1",
+    "responses==0.26.3",
+    "setuptools==79.0.1",
+    "six==1.17.0",
+    "tomli==2.5.0",
+    "typing_extensions==4.16.0",
+    "tzdata==2026.6",
+    "urllib3==2.8.0",
+    "wheel==0.46.3"
+  ],
+  "reference": {
+    "schema": 1,
+    "advisory": {
+      "id": "GHSA-5fqc-mrg8-w798",
+      "summary": "Dulwich: Symlink directory traversal in filter-branch index_filter via cross-commit state persistence",
+      "details": "## Summary\n\nDulwich's `filter_branch.py` `CommitFilter._apply_index_filter()` is vulnerable to symlink directory traversal. When processing commit history, materialized tree entries (including symlinks) persist in the working directory between commits, allowing a symlink from an ancestor commit to redirect file writes from a descendant commit to arbitrary filesystem locations.\n\n## Root Cause\n\n`_apply_index_filter()` at `dulwich/filter_branch.py:212` calls `build_index_from_tree(\".\", tmp_index_path, ...)` which materializes all tree entries to the current working directory. The `finally` block (line 229-230) only cleans up the temporary index file (`os.unlink(tmp_index_path)`) — NOT the filesystem files written to CWD. When `process_commit()` processes parents recursively first (line 260), files materialized from ancestor commits persist and affect processing of descendant commits.\n\nOn dulwich 1.2.7, `build_file_from_blob()` has no symlink protection, and `validate_path_element` only validates name patterns, not filesystem state.\n\n## Impact\n\nAn attacker can craft a malicious repository where running `filter_branch` with an index filter writes attacker-controlled content to arbitrary filesystem locations via symlink traversal. This achieves RCE if the write targets `.git/hooks/`.\n\n## Attack Scenario\n\n1. Attacker creates a repository where commit history (linearized) has:\n   - Ancestor commit: tree entry `evil` (mode 120000, symlink → `/target_dir`)\n   - Descendant commit: tree entry `evil/payload` (mode 100644, attacker content)\n2. Victim clones repository and runs `filter_branch` with an index filter\n3. `process_commit()` processes ancestor first → materializes `evil` as symlink to `/target_dir` in CWD\n4. CWD is NOT cleaned between commits\n5. Processing descendant: `os.path.exists(\"./evil\")` → True (symlink exists). `build_file_from_blob(blob, mode, \"./evil/payload\")` → `open(\"./evil/payload\", \"wb\")` follows intermediate symlink → writes to `/target_dir/payload`\n\n## Suggested Fix\n\nClean the CWD between commit iterations in `_apply_index_filter()`, or verify that no intermediate path components are symlinks before writing files.\n\nReported by **zx (Jace)**",
+      "aliases": [
+        "CVE-2026-114097"
+      ],
+      "published": "2026-10-02T18:53:05Z",
+      "modified": "2026-10-21T10:57:27.569314986Z",
+      "severity": "HIGH",
+      "cwe_ids": [
+        "CWE-22",
+        "CWE-59"
+      ],
+      "affected": [
+        {
+          "package": "dulwich",
+          "ranges": [
+            {
+              "type": "ECOSYSTEM",
+              "events": [
+                {
+                  "introduced": "0.23.1"
+                },
+                {
+                  "fixed": "1.2.8"
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "references": [
+        {
+          "type": "WEB",
+          "url": "https://github.com/jelmer/dulwich/security/advisories/GHSA-5fqc-mrg8-w798"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/jelmer/dulwich/commit/9571ac60b851fce228dae7ededb380c6ce9b3fb8"
+        },
+        {
+          "type": "PACKAGE",
+          "url": "https://github.com/jelmer/dulwich"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/jelmer/dulwich/releases/tag/dulwich-1.2.8"
+        }
+      ],
+      "source": "https://api.osv.dev/v1/vulns/GHSA-5fqc-mrg8-w798",
+      "related_advisories": [],
+      "status": "ok"
+    },
+    "fix_commit": {
+      "status": "ok",
+      "sha": "9571ac60b851fce228dae7ededb380c6ce9b3fb8",
+      "authored_at": "2026-07-03T10:04:36+01:00",
+      "committed_at": "2026-07-03T10:47:56+01:00",
+      "message": "filter-branch: build index in memory instead of materializing to CWD\n\n_apply_index_filter used build_index_from_tree(\".\", ...), writing tree\nentries into the caller's working directory and leaving them there\nbetween commits. An attacker could exploit this with a repository whose\nancestor commit places a symlink named e.g. ``evil`` and whose\ndescendant commit places a regular file at ``evil/payload``: processing\nthe descendant would follow the persisted symlink and write outside the\nwork tree.\n\nMatch git's actual filter-branch semantics -- --index-filter does not\ncheck out the tree -- by populating the temporary index directly from\nthe tree with zeroed stat fields.\n\nReported by zx (Jace).",
+      "url": "https://github.com/jelmer/dulwich/commit/9571ac60b851fce228dae7ededb380c6ce9b3fb8"
+    },
+    "pull_requests": [],
+    "pull_requests_status": "ok",
+    "enriched_at": "2026-11-14T00:21:16+00:00",
+    "note": "Human-written context from OSV and the project's git history. Answer-bearing: never include in model prompts."
+  }
+}

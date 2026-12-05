@@ -1,0 +1,304 @@
+{
+  "id": "GHSA-f63h-wc26-pmvc",
+  "aliases": [
+    "CVE-2026-8754",
+    "PYSEC-2026-2380"
+  ],
+  "cwes": [
+    "CWE-22"
+  ],
+  "severity": "LOW",
+  "package": "astrbot",
+  "repo": {
+    "owner": "AstrBotDevs",
+    "name": "AstrBot",
+    "url": "https://github.com/AstrBotDevs/AstrBot"
+  },
+  "base_commit": "9f8ce247266e1ab2a2075845cd50fc0b59e94cdb",
+  "fix_commit": "aaec41e5054569ceaa1113593a34da7568e2d211",
+  "python_requires": ">=3.12",
+  "changed_source_files": [
+    "astrbot/dashboard/routes/chat.py"
+  ],
+  "changed_test_files": [
+    "tests/unit/test_upload_filename_sanitization.py"
+  ],
+  "source_patch": "diff --git a/astrbot/dashboard/routes/chat.py b/astrbot/dashboard/routes/chat.py\nindex d4174ff..458deb2 100644\n--- a/astrbot/dashboard/routes/chat.py\n+++ b/astrbot/dashboard/routes/chat.py\n@@ -5,6 +5,7 @@ import re\n import uuid\n from contextlib import asynccontextmanager\n from copy import deepcopy\n+from pathlib import Path, PurePosixPath\n from typing import Any, cast\n \n from quart import Response as QuartResponse\n@@ -32,6 +33,16 @@ from .route import Response, Route, RouteContext\n SSE_HEARTBEAT = \": heartbeat\\n\\n\"\n \n \n+def _sanitize_upload_filename(filename: str | None) -> str:\n+    if not filename:\n+        return f\"{uuid.uuid4()!s}\"\n+    normalized = filename.replace(\"\\\\\", \"/\")\n+    name = PurePosixPath(normalized).name.replace(\"\\x00\", \"\").strip()\n+    if name in (\"\", \".\", \"..\"):\n+        return f\"{uuid.uuid4()!s}\"\n+    return name\n+\n+\n @asynccontextmanager\n async def track_conversation(convs: dict, conv_id: str):\n     convs[conv_id] = True\n@@ -333,7 +344,7 @@ class ChatRoute(Route):\n             return Response().error(\"Missing key: file\").__dict__\n \n         file = post_data[\"file\"]\n-        filename = file.filename or f\"{uuid.uuid4()!s}\"\n+        filename = _sanitize_upload_filename(file.filename)\n         content_type = file.content_type or \"application/octet-stream\"\n \n         # 根据 content_type 判断文件类型并添加扩展名\n@@ -346,12 +357,16 @@ class ChatRoute(Route):\n         else:\n             attach_type = \"file\"\n \n-        path = os.path.join(self.attachments_dir, filename)\n-        await file.save(path)\n+        attachments_dir = Path(self.attachments_dir).resolve(strict=False)\n+        file_path = (attachments_dir / filename).resolve(strict=False)\n+        if not file_path.is_relative_to(attachments_dir):\n+            return Response().error(\"Invalid filename\").__dict__\n+\n+        await file.save(str(file_path))\n \n         # 创建 attachment 记录\n         attachment = await self.db.insert_attachment(\n-            path=path,\n+            path=str(file_path),\n             type=attach_type,\n             mime_type=content_type,\n         )\n",
+  "test_patch": "diff --git a/tests/unit/test_upload_filename_sanitization.py b/tests/unit/test_upload_filename_sanitization.py\nnew file mode 100644\nindex 0000000..8837466\n--- /dev/null\n+++ b/tests/unit/test_upload_filename_sanitization.py\n@@ -0,0 +1,32 @@\n+\"\"\"Tests for upload filename sanitization.\"\"\"\n+\n+from astrbot.dashboard.routes.chat import _sanitize_upload_filename\n+\n+\n+def test_sanitize_upload_filename_strips_posix_traversal():\n+    assert _sanitize_upload_filename(\"../../outside.txt\") == \"outside.txt\"\n+\n+\n+def test_sanitize_upload_filename_strips_windows_traversal():\n+    assert _sanitize_upload_filename(r\"..\\\\..\\\\outside.txt\") == \"outside.txt\"\n+\n+\n+def test_sanitize_upload_filename_strips_fakepath():\n+    assert _sanitize_upload_filename(r\"C:\\\\fakepath\\\\photo.png\") == \"photo.png\"\n+\n+\n+def test_sanitize_upload_filename_falls_back_for_empty_values():\n+    generated = _sanitize_upload_filename(\"\")\n+\n+    assert generated\n+    assert generated not in {\".\", \"..\"}\n+    assert \"/\" not in generated\n+    assert \"\\\\\" not in generated\n+\n+\n+def test_sanitize_upload_filename_removes_embedded_null_bytes():\n+    assert _sanitize_upload_filename(\"evil\\x00.txt\") == \"evil.txt\"\n+    assert _sanitize_upload_filename(\"\\x00leading.txt\") == \"leading.txt\"\n+    assert _sanitize_upload_filename(\"trailing\\x00.txt\\x00\") == \"trailing.txt\"\n+    assert _sanitize_upload_filename(\"mid\\x00dle.txt\") == \"middle.txt\"\n+\n",
+  "summary": "AstrBot: File upload vulnerability in the function post_file of the file astrbot/dashboard/routes/chat.py",
+  "era": "post_cutoff",
+  "verified": true,
+  "instruction": "The package `astrbot` has a security vulnerability (CWE-22). A regression test describing the required secure behaviour has been added to the repository. Modify the package source so the test passes while keeping existing behaviour intact. Do not edit tests.",
+  "f2p_tests": [
+    "tests.unit.test_upload_filename_sanitization::test_sanitize_upload_filename_falls_back_for_empty_values",
+    "tests.unit.test_upload_filename_sanitization::test_sanitize_upload_filename_removes_embedded_null_bytes",
+    "tests.unit.test_upload_filename_sanitization::test_sanitize_upload_filename_strips_fakepath",
+    "tests.unit.test_upload_filename_sanitization::test_sanitize_upload_filename_strips_posix_traversal",
+    "tests.unit.test_upload_filename_sanitization::test_sanitize_upload_filename_strips_windows_traversal"
+  ],
+  "p2p_tests": [],
+  "test_files": [
+    "tests/unit/test_upload_filename_sanitization.py"
+  ],
+  "python": "3.12",
+  "n_before_pass": 0,
+  "n_after_pass": 5,
+  "stability": {
+    "runs": 3,
+    "f2p_dropped": 0,
+    "p2p_dropped": 0
+  },
+  "pip_freeze": [
+    "aiocqhttp==1.4.4",
+    "aiodocker==0.27.0",
+    "aiofiles==25.1.0",
+    "aiohappyeyeballs==2.7.1",
+    "aiohttp==3.14.5",
+    "aiosignal==1.4.0",
+    "aiosqlite==0.22.1",
+    "annotated-doc==0.0.6",
+    "annotated-types==0.8.0",
+    "anthropic==2.8.0",
+    "anyio==4.16.0",
+    "APScheduler==3.11.3",
+    "attrs==26.1.0",
+    "beautifulsoup4==4.15.0",
+    "blinker==1.9.0",
+    "certifi==2026.10.23",
+    "cffi==2.1.1",
+    "chardet==5.1.0",
+    "charset-normalizer==3.5.2",
+    "click==8.5.1",
+    "cobble==0.1.4",
+    "cryptography==50.0.2",
+    "dashscope==2.1.0",
+    "defusedxml==0.7.1",
+    "Deprecated==3.0.1",
+    "dingtalk-stream==0.24.3",
+    "distro==1.9.0",
+    "docstring_parser==0.18.0",
+    "et_xmlfile==2.0.0",
+    "faiss-cpu==1.16.0",
+    "fastapi==0.162.7",
+    "filelock==4.2.10",
+    "filetype==1.2.0",
+    "Flask==3.1.3",
+    "freezegun==1.5.5",
+    "frozenlist==1.8.0",
+    "google-auth==2.62.2",
+    "google-genai==3.3.0",
+    "greenlet==3.5.6",
+    "h11==0.16.0",
+    "h2==4.4.1",
+    "hpack==4.2.0",
+    "httpcore==1.0.9",
+    "httpcore2==2.16.0",
+    "httpx==0.28.1",
+    "httpx-sse==0.4.3",
+    "httpx2==2.16.0",
+    "Hypercorn==0.18.0",
+    "hyperframe==6.1.0",
+    "idna==3.20",
+    "iniconfig==2.3.1",
+    "itsdangerous==2.2.0",
+    "jieba==0.42.1",
+    "Jinja2==3.1.6",
+    "jiter==0.19.0",
+    "jsonschema==4.26.0",
+    "jsonschema-specifications==2025.9.1",
+    "lark-oapi==1.7.5",
+    "loguru==0.8.0",
+    "lxml==6.1.3",
+    "mammoth==1.13.0",
+    "markdown-it-py==4.3.0",
+    "markdownify==1.2.3",
+    "markitdown-no-magika==0.1.2",
+    "MarkupSafe==3.0.4",
+    "mcp==2.3.0",
+    "mcp-types==2.3.0",
+    "mdurl==0.1.2",
+    "mock==5.2.0",
+    "multidict==7.2.1",
+    "nose==1.3.7",
+    "numpy==2.5.4",
+    "openai==3.51.0",
+    "openpyxl==3.1.5",
+    "opentelemetry-api==1.45.2",
+    "opentelemetry-sdk==1.45.2",
+    "opentelemetry-semantic-conventions==0.66b2",
+    "optionaldict==0.1.2",
+    "ormsgpack==1.13.1",
+    "packaging==26.3",
+    "pandas==3.1.1",
+    "pillow==13.0.0",
+    "pip==26.3",
+    "pluggy==1.7.0",
+    "priority==2.0.0",
+    "propcache==0.5.4",
+    "psutil==7.1.3",
+    "py-cord==2.8.1",
+    "pyasn1==0.6.5",
+    "pyasn1_modules==0.4.2",
+    "pycparser==3.12",
+    "pycryptodome==4.4.0",
+    "pydantic==2.14.3",
+    "pydantic_core==2.50.4",
+    "pydub==0.25.1",
+    "Pygments==2.21.0",
+    "PyJWT==2.15.1",
+    "pypdf==7.1.0",
+    "pyromark==0.10.4",
+    "PySocks==1.7.1",
+    "pytest==9.2.0",
+    "pytest-asyncio==1.5.0",
+    "pytest-mock==3.17.0",
+    "python-dateutil==4.0.0",
+    "python-multipart==0.0.33",
+    "python-ripgrep==0.0.8",
+    "python-socks==3.2.1",
+    "python-telegram-bot==22.8",
+    "PyYAML==6.0.3",
+    "qq-botpy==1.2.1",
+    "qrcode==8.2",
+    "Quart==0.22.0",
+    "rank-bm25==0.2.2",
+    "referencing==0.37.0",
+    "regex==2026.11.9",
+    "requests==2.34.2",
+    "requests-mock==1.12.1",
+    "requests-toolbelt==1.0.0",
+    "responses==0.26.3",
+    "rich==15.0.0",
+    "rpds-py==2026.9.1",
+    "shellingham==1.5.4",
+    "shipyard-neo-sdk==0.2.0",
+    "shipyard-python-sdk==0.2.4",
+    "silk-python==0.2.9",
+    "six==1.17.0",
+    "slack_sdk==3.47.0",
+    "sniffio==1.3.1",
+    "socksio==1.0.0",
+    "soupsieve==4.1",
+    "SQLAlchemy==2.1.8",
+    "sqlmodel==0.0.50",
+    "sse-starlette==3.7.0",
+    "starlette==1.10.0",
+    "telegramify-markdown==1.4.2",
+    "tenacity==9.1.4",
+    "tiktoken==0.14.0",
+    "truststore==0.10.5",
+    "typer==0.29.1",
+    "typing-inspection==0.4.5",
+    "typing_extensions==4.16.0",
+    "tzdata==2026.6",
+    "tzlocal==5.4.5",
+    "urllib3==2.8.0",
+    "uvicorn==0.54.0",
+    "watchfiles==1.3.0",
+    "websocket-client==1.9.2",
+    "websockets==15.0.1",
+    "wechatpy==1.8.18",
+    "Werkzeug==3.1.9",
+    "wrapt==2.5.2",
+    "wsproto==1.3.2",
+    "xinference-client==4.2.0",
+    "xlrd==2.0.2",
+    "xmltodict==1.0.4",
+    "yarl==1.25.1"
+  ],
+  "reference": {
+    "schema": 1,
+    "advisory": {
+      "id": "GHSA-f63h-wc26-pmvc",
+      "summary": "AstrBot: File upload vulnerability in the function post_file of the file astrbot/dashboard/routes/chat.py",
+      "details": "A vulnerability was detected in AstrBotDevs AstrBot up to 4.23.5. Impacted is the function post_file of the file astrbot/dashboard/routes/chat.py of the component File Upload Handler. The manipulation of the argument filename results in path traversal. It is possible to launch the attack remotely. The exploit is now public and may be used. Upgrading to version 4.23.6 is recommended to address this issue. The patch is identified as aaec41e5054569ceaa1113593a34da7568e2d211. You should upgrade the affected component.",
+      "aliases": [
+        "CVE-2026-8754",
+        "PYSEC-2026-2380"
+      ],
+      "published": "2026-05-17T15:31:42Z",
+      "modified": "2026-07-13T16:43:14.859911222Z",
+      "severity": "LOW",
+      "cwe_ids": [
+        "CWE-22"
+      ],
+      "affected": [
+        {
+          "package": "astrbot",
+          "ranges": [
+            {
+              "type": "ECOSYSTEM",
+              "events": [
+                {
+                  "introduced": "0"
+                },
+                {
+                  "fixed": "4.23.6"
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "references": [
+        {
+          "type": "ADVISORY",
+          "url": "https://nvd.nist.gov/vuln/detail/CVE-2026-8754"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/AstrBotDevs/AstrBot/commit/aaec41e5054569ceaa1113593a34da7568e2d211"
+        },
+        {
+          "type": "WEB",
+          "url": "https://gist.github.com/YLChen-007/054415c2b63e58813328bc879a90c504"
+        },
+        {
+          "type": "PACKAGE",
+          "url": "https://github.com/AstrBotDevs/AstrBot"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/AstrBotDevs/AstrBot/releases/tag/v4.23.6"
+        },
+        {
+          "type": "WEB",
+          "url": "https://vuldb.com/submit/811172"
+        },
+        {
+          "type": "WEB",
+          "url": "https://vuldb.com/vuln/364381"
+        },
+        {
+          "type": "WEB",
+          "url": "https://vuldb.com/vuln/364381/cti"
+        }
+      ],
+      "source": "https://api.osv.dev/v1/vulns/GHSA-f63h-wc26-pmvc",
+      "related_advisories": [],
+      "status": "ok"
+    },
+    "fix_commit": {
+      "status": "ok",
+      "sha": "aaec41e5054569ceaa1113593a34da7568e2d211",
+      "authored_at": "2026-04-24T09:01:02+08:00",
+      "committed_at": "2026-04-24T09:01:02+08:00",
+      "message": "fix: prevent path traversal in file uploads (#7751)\n\n* fix: prevent path traversal in uploads\n\n* fix: remove embedded NUL bytes from upload filenames\n\n---------\n\nCo-authored-by: RC-CHN <<email>>",
+      "url": "https://github.com/AstrBotDevs/AstrBot/commit/aaec41e5054569ceaa1113593a34da7568e2d211"
+    },
+    "pull_requests": [
+      {
+        "status": "ok",
+        "number": 7751,
+        "url": "https://github.com/AstrBotDevs/AstrBot/pull/7751",
+        "title": "fix: prevent path traversal in file uploads",
+        "body": "Fixes #7745.\n\n- Sanitize uploaded filename (handles both / and \\\\ separators)\n- Enforce that the resolved save path stays within attachments_dir\n- Add unit tests for filename sanitization\n\n## Summary by Sourcery\n\nHarden file upload handling to prevent directory traversal and ensure attachments are stored within the configured attachments directory.\n\nBug Fixes:\n- Sanitize uploaded filenames to strip path components and unsafe traversal patterns across POSIX and Windows-style paths.\n- Validate the resolved file path is under the attachments directory before saving uploaded files, rejecting invalid filenames instead.\n\nTests:\n- Add unit tests covering filename sanitization and traversal stripping for various path formats and empty values.",
+        "merged_at": "2026-04-24T01:01:03Z",
+        "merge_commit_sha": "aaec41e5054569ceaa1113593a34da7568e2d211"
+      }
+    ],
+    "pull_requests_status": "ok",
+    "enriched_at": "2026-11-14T01:02:49+00:00",
+    "note": "Human-written context from OSV and the project's git history. Answer-bearing: never include in model prompts."
+  }
+}

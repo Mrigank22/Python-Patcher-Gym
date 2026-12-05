@@ -1,0 +1,214 @@
+{
+  "id": "PYSEC-2026-1055",
+  "aliases": [
+    "CVE-2022-39348",
+    "GHSA-vg46-2rrj-3647"
+  ],
+  "cwes": [
+    "unknown"
+  ],
+  "severity": "CVSS:3.1/AV:N/AC:L/PR:L/UI:R/S:C/C:L/I:L/A:N",
+  "package": "twisted",
+  "repo": {
+    "owner": "twisted",
+    "name": "twisted",
+    "url": "https://github.com/twisted/twisted"
+  },
+  "base_commit": "50761f4e5f1f56f986f09a939e576a49b93a64b2",
+  "fix_commit": "f2f5e81c03f14e253e85fe457e646130780db40b",
+  "python_requires": "",
+  "changed_source_files": [
+    "src/twisted/web/_auth/wrapper.py",
+    "src/twisted/web/_template_util.py",
+    "src/twisted/web/distrib.py",
+    "src/twisted/web/pages.py",
+    "src/twisted/web/resource.py",
+    "src/twisted/web/script.py",
+    "src/twisted/web/server.py",
+    "src/twisted/web/static.py",
+    "src/twisted/web/vhost.py"
+  ],
+  "changed_test_files": [
+    "src/twisted/web/test/test_pages.py",
+    "src/twisted/web/test/test_resource.py",
+    "src/twisted/web/test/test_vhost.py"
+  ],
+  "source_patch": "diff --git a/src/twisted/web/_auth/wrapper.py b/src/twisted/web/_auth/wrapper.py\nindex 0f71380..cffdcff 100644\n--- a/src/twisted/web/_auth/wrapper.py\n+++ b/src/twisted/web/_auth/wrapper.py\n@@ -21,7 +21,7 @@ from twisted.cred.credentials import Anonymous\n from twisted.logger import Logger\n from twisted.python.components import proxyForInterface\n from twisted.web import util\n-from twisted.web.resource import ErrorPage, IResource\n+from twisted.web.resource import IResource, _UnsafeErrorPage\n \n \n @implementer(IResource)\n@@ -52,7 +52,7 @@ class UnauthorizedResource:\n             return b\" \".join([scheme, b\", \".join(lst)])\n \n         def quoteString(s):\n-            return b'\"' + s.replace(b\"\\\\\", br\"\\\\\").replace(b'\"', br\"\\\"\") + b'\"'\n+            return b'\"' + s.replace(b\"\\\\\", rb\"\\\\\").replace(b'\"', rb\"\\\"\") + b'\"'\n \n         request.setResponseCode(401)\n         for fact in self._credentialFactories:\n@@ -125,7 +125,7 @@ class HTTPAuthSessionWrapper:\n             return UnauthorizedResource(self._credentialFactories)\n         except BaseException:\n             self._log.failure(\"Unexpected failure from credentials factory\")\n-            return ErrorPage(500, None, None)\n+            return _UnsafeErrorPage(500, \"Internal Error\", \"\")\n         else:\n             return util.DeferredResource(self._login(credentials))\n \n@@ -213,7 +213,7 @@ class HTTPAuthSessionWrapper:\n                 \"unexpected error\",\n                 failure=result,\n             )\n-            return ErrorPage(500, None, None)\n+            return _UnsafeErrorPage(500, \"Internal Error\", \"\")\n \n     def _selectParseHeader(self, header):\n         \"\"\"\ndiff --git a/src/twisted/web/_template_util.py b/src/twisted/web/_template_util.py\nindex bd081bd..38ebbed 100644\n--- a/src/twisted/web/_template_util.py\n+++ b/src/twisted/web/_template_util.py\n@@ -1034,9 +1034,9 @@ class _TagFactory:\n     \"\"\"\n     A factory for L{Tag} objects; the implementation of the L{tags} object.\n \n-    This allows for the syntactic convenience of C{from twisted.web.html import\n-    tags; tags.a(href=\"linked-page.html\")}, where 'a' can be basically any HTML\n-    tag.\n+    This allows for the syntactic convenience of C{from twisted.web.template\n+    import tags; tags.a(href=\"linked-page.html\")}, where 'a' can be basically\n+    any HTML tag.\n \n     The class is not exposed publicly because you only ever need one of these,\n     and we already made it for you.\ndiff --git a/src/twisted/web/distrib.py b/src/twisted/web/distrib.py\nindex 3e77abf..4f25c03 100644\n--- a/src/twisted/web/distrib.py\n+++ b/src/twisted/web/distrib.py\n@@ -124,9 +124,10 @@ class Issue:\n         # XXX: Argh. FIXME.\n         failure = str(failure)\n         self.request.write(\n-            resource.ErrorPage(\n+            resource._UnsafeErrorPage(\n                 http.INTERNAL_SERVER_ERROR,\n                 \"Server Connection Lost\",\n+                # GHSA-vg46-2rrj-3647 note: _PRE does HTML-escape the input.\n                 \"Connection to distributed server lost:\" + util._PRE(failure),\n             ).render(self.request)\n         )\n@@ -376,7 +377,7 @@ class UserDirectory(resource.Resource):\n                 pw_shell,\n             ) = self._pwd.getpwnam(username.decode(sys.getfilesystemencoding()))\n         except KeyError:\n-            return resource.NoResource()\n+            return resource._UnsafeNoResource()\n         if sub:\n             twistdsock = os.path.join(pw_dir, self.userSocketName)\n             rs = ResourceSubscription(\"unix\", twistdsock)\n@@ -385,5 +386,5 @@ class UserDirectory(resource.Resource):\n         else:\n             path = os.path.join(pw_dir, self.userDirName)\n             if not os.path.exists(path):\n-                return resource.NoResource()\n+                return resource._UnsafeNoResource()\n             return static.File(path)\ndiff --git a/src/twisted/web/pages.py b/src/twisted/web/pages.py\nnew file mode 100644\nindex 0000000..002b8a9\n--- /dev/null\n+++ b/src/twisted/web/pages.py\n@@ -0,0 +1,134 @@\n+# -*- test-case-name: twisted.web.test.test_pages -*-\n+# Copyright (c) Twisted Matrix Laboratories.\n+# See LICENSE for details.\n+\n+\"\"\"\n+Utility implementations of L{IResource}.\n+\"\"\"\n+\n+__all__ = (\n+    \"errorPage\",\n+    \"notFound\",\n+    \"forbidden\",\n+)\n+\n+from typing import cast\n+\n+from twisted.web import http\n+from twisted.web.iweb import IRenderable, IRequest\n+from twisted.web.resource import IResource, Resource\n+from twisted.web.template import renderElement, tags\n+\n+\n+class _ErrorPage(Resource):\n+    \"\"\"\n+    L{_ErrorPage} is a resource that responds to all requests with a particular\n+    (parameterized) HTTP status code and an HTML body containing some\n+    descriptive text. This is useful for rendering simple error pages.\n+\n+    @see: L{twisted.web.pages.errorPage}\n+\n+    @ivar _code: An integer HTTP status code which will be used for the\n+        response.\n+\n+    @ivar _brief: A short string which will be included in the response body as\n+        the page title.\n+\n+    @ivar _detail: A longer string which will be included in the response body.\n+    \"\"\"\n+\n+    def __init__(self, code: int, brief: str, detail: str) -> None:\n+        super().__init__()\n+        self._code: int = code\n+        self._brief: str = brief\n+        self._detail: str = detail\n+\n+    def render(self, request: IRequest) -> object:\n+        \"\"\"\n+        Respond to all requests with the given HTTP status code and an HTML\n+        document containing the explanatory strings.\n+        \"\"\"\n+        request.setResponseCode(self._code)\n+        request.setHeader(b\"content-type\", b\"text/html; charset=utf-8\")\n+        return renderElement(\n+            request,\n+            # cast because the type annotations here seem off; Tag isn't an\n+            # IRenderable but also probably should be? See\n+            # https://github.com/twisted/twisted/issues/4982\n+            cast(\n+                IRenderable,\n+                tags.html(\n+                    tags.head(tags.title(f\"{self._code} - {self._brief}\")),\n+                    tags.body(tags.h1(self._brief), tags.p(self._detail)),\n+                ),\n+            ),\n+        )\n+\n+    def getChild(self, path: bytes, request: IRequest) -> Resource:\n+        \"\"\"\n+        Handle all requests for which L{_ErrorPage} lacks a child by returning\n+        this error page.\n+\n+        @param path: A path segment.\n+\n+        @param request: HTTP request\n+        \"\"\"\n+        return self\n+\n+\n+def errorPage(code: int, brief: str, detail: str) -> IResource:\n+    \"\"\"\n+    Build a resource that responds to all requests with a particular HTTP\n+    status code and an HTML body containing some descriptive text. This is\n+    useful for rendering simple error pages.\n+\n+    The resource dynamically handles all paths below it. Use\n+    L{IResource.putChild()} override specific path.\n+\n+    @param code: An integer HTTP status code which will be used for the\n+        response.\n+\n+    @param brief: A short string which will be included in the response\n+        body as the page title.\n+\n+    @param detail: A longer string which will be included in the\n+        response body.\n+\n+    @returns: An L{IResource}\n+    \"\"\"\n+    return _ErrorPage(code, brief, detail)\n+\n+\n+def notFound(\n+    brief: str = \"No Such Resource\",\n+    message: str = \"Sorry. No luck finding that resource.\",\n+) -> IResource:\n+    \"\"\"\n+    Generate an L{IResource} with a 404 Not Found status code.\n+\n+    @see: L{twisted.web.pages.errorPage}\n+\n+    @param brief: A short string displayed as the page title.\n+\n+    @param brief: A longer string displayed in the page body.\n+\n+    @returns: An L{IResource}\n+    \"\"\"\n+    return _ErrorPage(http.NOT_FOUND, brief, message)\n+\n+\n+def forbidden(\n+    brief: str = \"Forbidden Resource\", message: str = \"Sorry, resource is forbidden.\"\n+) -> IResource:\n+    \"\"\"\n+    Generate an L{IResource} with a 403 Forbidden status code.\n+\n+    @see: L{twisted.web.pages.errorPage}\n+\n+    @param brief: A short string displayed as the page title.\n+\n+    @param brief: A longer string displayed in the page body.\n+\n+    @returns: An L{IResource}\n+    \"\"\"\n+    return _ErrorPage(http.FORBIDDEN, brief, message)\ndiff --git a/src/twisted/web/resource.py b/src/twisted/web/resource.py\nindex 0e0d1a7..e1a0e70 100644\n--- a/src/twisted/web/resource.py\n+++ b/src/twisted/web/resource.py\n@@ -1,9 +1,11 @@\n-# -*- test-case-name: twisted.web.test.test_web -*-\n+# -*- test-case-name: twisted.web.test.test_web, twisted.web.test.test_resource -*-\n # Copyright (c) Twisted Matrix Laboratories.\n # See LICENSE for details.\n \n \"\"\"\n Implementation of the lowest-level Resource class.\n+\n+See L{twisted.web.pages} for some utility implementations.\n \"\"\"\n \n \n@@ -21,8 +23,11 @@ import warnings\n \n from zope.interface import Attribute, Interface, implementer\n \n+from incremental import Version\n+\n from twisted.python.compat import nativeString\n from twisted.python.components import proxyForInterface\n+from twisted.python.deprecate import deprecatedModuleAttribute\n from twisted.python.reflect import prefixedMethodNames\n from twisted.web._responses import FORBIDDEN, NOT_FOUND\n from twisted.web.error import UnsupportedMethod\n@@ -180,7 +185,7 @@ class Resource:\n         Parameters and return value have the same meaning and requirements as\n         those defined by L{IResource.getChildWithDefault}.\n         \"\"\"\n-        return NoResource(\"No such child resource.\")\n+        return _UnsafeNoResource()\n \n     def getChildWithDefault(self, path, request):\n         \"\"\"\n@@ -287,20 +292,25 @@ def _computeAllowedMethods(resource):\n     return allowedMethods\n \n \n-class ErrorPage(Resource):\n+class _UnsafeErrorPage(Resource):\n     \"\"\"\n-    L{ErrorPage} is a resource which responds with a particular\n+    L{_UnsafeErrorPage}, publicly available via the deprecated alias\n+    C{ErrorPage}, is a resource which responds with a particular\n     (parameterized) status and a body consisting of HTML containing some\n     descriptive text.  This is useful for rendering simple error pages.\n \n+    Deprecated in Twisted NEXT because it permits HTML injection; use\n+    L{twisted.web.pages.errorPage} instead.\n+\n     @ivar template: A native string which will have a dictionary interpolated\n         into it to generate the response body.  The dictionary has the following\n         keys:\n \n-          - C{\"code\"}: The status code passed to L{ErrorPage.__init__}.\n-          - C{\"brief\"}: The brief description passed to L{ErrorPage.__init__}.\n+          - C{\"code\"}: The status code passed to L{_UnsafeErrorPage.__init__}.\n+          - C{\"brief\"}: The brief description passed to\n+            L{_UnsafeErrorPage.__init__}.\n           - C{\"detail\"}: The detailed description passed to\n-            L{ErrorPage.__init__}.\n+            L{_UnsafeErrorPage.__init__}.\n \n     @ivar code: An integer status code which will be used for the response.\n     @type code: C{int}\n@@ -343,24 +353,59 @@ class ErrorPage(Resource):\n         return self\n \n \n-class NoResource(ErrorPage):\n+class _UnsafeNoResource(_UnsafeErrorPage):\n     \"\"\"\n-    L{NoResource} is a specialization of L{ErrorPage} which returns the HTTP\n-    response code I{NOT FOUND}.\n+    L{_UnsafeNoResource}, publicly available via the deprecated alias\n+    C{NoResource}, is a specialization of L{_UnsafeErrorPage} which\n+    returns the HTTP response code I{NOT FOUND}.\n+\n+    Deprecated in Twisted NEXT because it permits HTML injection; use\n+    L{twisted.web.pages.notFound} instead.\n     \"\"\"\n \n     def __init__(self, message=\"Sorry. No luck finding that resource.\"):\n-        ErrorPage.__init__(self, NOT_FOUND, \"No Such Resource\", message)\n+        _UnsafeErrorPage.__init__(self, NOT_FOUND, \"No Such Resource\", message)\n \n \n-class ForbiddenResource(ErrorPage):\n+class _UnsafeForbiddenResource(_UnsafeErrorPage):\n     \"\"\"\n-    L{ForbiddenResource} is a specialization of L{ErrorPage} which returns the\n-    I{FORBIDDEN} HTTP response code.\n+    L{_UnsafeForbiddenResource}, publicly available via the deprecated alias\n+    C{ForbiddenResource} is a specialization of L{_UnsafeErrorPage} which\n+    returns the I{FORBIDDEN} HTTP response code.\n+\n+    Deprecated in Twisted NEXT because it permits HTML injection; use\n+    L{twisted.web.pages.forbidden} instead.\n     \"\"\"\n \n     def __init__(self, message=\"Sorry, resource is forbidden.\"):\n-        ErrorPage.__init__(self, FORBIDDEN, \"Forbidden Resource\", message)\n+        _UnsafeErrorPage.__init__(self, FORBIDDEN, \"Forbidden Resource\", message)\n+\n+\n+# Deliberately undocumented public aliases. See GHSA-vg46-2rrj-3647.\n+ErrorPage = _UnsafeErrorPage\n+NoResource = _UnsafeNoResource\n+ForbiddenResource = _UnsafeForbiddenResource\n+\n+deprecatedModuleAttribute(\n+    Version(\"Twisted\", \"NEXT\", 0, 0),\n+    \"Use twisted.web.pages.errorPage instead, which properly escapes HTML.\",\n+    __name__,\n+    \"ErrorPage\",\n+)\n+\n+deprecatedModuleAttribute(\n+    Version(\"Twisted\", \"NEXT\", 0, 0),\n+    \"Use twisted.web.pages.notFound instead, which properly escapes HTML.\",\n+    __name__,\n+    \"NoResource\",\n+)\n+\n+deprecatedModuleAttribute(\n+    Version(\"Twisted\", \"NEXT\", 0, 0),\n+    \"Use twisted.web.pages.forbidden instead, which properly escapes HTML.\",\n+    __name__,\n+    \"ForbiddenResource\",\n+)\n \n \n class _IEncodingResource(Interface):\ndiff --git a/src/twisted/web/script.py b/src/twisted/web/script.py\nindex eaf4ab8..bc4a90f 100644\n--- a/src/twisted/web/script.py\n+++ b/src/twisted/web/script.py\n@@ -49,7 +49,7 @@ class CacheScanner:\n         self.doCache = 1\n \n \n-noRsrc = resource.ErrorPage(500, \"Whoops! Internal Error\", rpyNoResource)\n+noRsrc = resource._UnsafeErrorPage(500, \"Whoops! Internal Error\", rpyNoResource)\n \n \n def ResourceScript(path, registry):\n@@ -81,7 +81,9 @@ def ResourceTemplate(path, registry):\n \n     glob = {\n         \"__file__\": _coerceToFilesystemEncoding(\"\", path),\n-        \"resource\": resource.ErrorPage(500, \"Whoops! Internal Error\", rpyNoResource),\n+        \"resource\": resource._UnsafeErrorPage(\n+            500, \"Whoops! Internal Error\", rpyNoResource\n+        ),\n         \"registry\": registry,\n     }\n \n@@ -133,10 +135,10 @@ class ResourceScriptDirectory(resource.Resource):\n             return ResourceScriptDirectory(fn, self.registry)\n         if os.path.exists(fn):\n             return ResourceScript(fn, self.registry)\n-        return resource.NoResource()\n+        return resource._UnsafeNoResource()\n \n     def render(self, request):\n-        return resource.NoResource().render(request)\n+        return resource._UnsafeNoResource().render(request)\n \n \n class PythonScript(resource.Resource):\n@@ -178,7 +180,9 @@ class PythonScript(resource.Resource):\n         except OSError as e:\n             if e.errno == 2:  # file not found\n                 request.setResponseCode(http.NOT_FOUND)\n-                request.write(resource.NoResource(\"File not found.\").render(request))\n+                request.write(\n+                    resource._UnsafeNoResource(\"File not found.\").render(request)\n+                )\n         except BaseException:\n             io = StringIO()\n             traceback.print_exc(file=io)\ndiff --git a/src/twisted/web/server.py b/src/twisted/web/server.py\nindex d30156b..e8e01ec 100644\n--- a/src/twisted/web/server.py\n+++ b/src/twisted/web/server.py\n@@ -335,10 +335,12 @@ class Request(Copyable, http.Request, components.Componentized):\n                         \"allowed\": \", \".join([nativeString(x) for x in allowedMethods]),\n                     }\n                 )\n-                epage = resource.ErrorPage(http.NOT_ALLOWED, \"Method Not Allowed\", s)\n+                epage = resource._UnsafeErrorPage(\n+                    http.NOT_ALLOWED, \"Method Not Allowed\", s\n+                )\n                 body = epage.render(self)\n             else:\n-                epage = resource.ErrorPage(\n+                epage = resource._UnsafeErrorPage(\n                     http.NOT_IMPLEMENTED,\n                     \"Huh?\",\n                     \"I don't know how to treat a %s request.\"\n@@ -350,10 +352,11 @@ class Request(Copyable, http.Request, components.Componentized):\n         if body is NOT_DONE_YET:\n             return\n         if not isinstance(body, bytes):\n-            body = resource.ErrorPage(\n+            body = resource._UnsafeErrorPage(\n                 http.INTERNAL_SERVER_ERROR,\n                 \"Request did not return bytes\",\n                 \"Request: \"\n+                # GHSA-vg46-2rrj-3647 note: _PRE does HTML-escape the input.\n                 + util._PRE(reflect.safe_repr(self))\n                 + \"<br />\"\n                 + \"Resource: \"\n@@ -607,7 +610,7 @@ class GzipEncoderFactory:\n     @since: 12.3\n     \"\"\"\n \n-    _gzipCheckRegex = re.compile(br\"(:?^|[\\s,])gzip(:?$|[\\s,])\")\n+    _gzipCheckRegex = re.compile(rb\"(:?^|[\\s,])gzip(:?$|[\\s,])\")\n     compressLevel = 9\n \n     def encoderForRequest(self, request):\ndiff --git a/src/twisted/web/static.py b/src/twisted/web/static.py\nindex 2689d3c..09a2947 100644\n--- a/src/twisted/web/static.py\n+++ b/src/twisted/web/static.py\n@@ -31,7 +31,7 @@ from twisted.python.util import InsensitiveDict\n from twisted.web import http, resource, server\n from twisted.web.util import redirectTo\n \n-dangerousPathError = resource.NoResource(\"Invalid request URL.\")\n+dangerousPathError = resource._UnsafeNoResource(\"Invalid request URL.\")\n \n \n def isDangerous(path):\n@@ -255,8 +255,8 @@ class File(resource.Resource, filepath.FilePath):\n         \"\"\"\n         self.ignoredExts.append(ext)\n \n-    childNotFound = resource.NoResource(\"File not found.\")\n-    forbidden = resource.ForbiddenResource()\n+    childNotFound = resource._UnsafeNoResource(\"File not found.\")\n+    forbidden = resource._UnsafeForbiddenResource()\n \n     def directoryListing(self):\n         \"\"\"\ndiff --git a/src/twisted/web/vhost.py b/src/twisted/web/vhost.py\nindex 2c305f9..9576252 100644\n--- a/src/twisted/web/vhost.py\n+++ b/src/twisted/web/vhost.py\n@@ -9,7 +9,7 @@ I am a virtual hosts implementation.\n \n # Twisted Imports\n from twisted.python import roots\n-from twisted.web import resource\n+from twisted.web import pages, resource\n \n \n class VirtualHostCollection(roots.Homogenous):\n@@ -77,12 +77,13 @@ class NameVirtualHost(resource.Resource):\n     def _getResourceForRequest(self, request):\n         \"\"\"(Internal) Get the appropriate resource for the given host.\"\"\"\n         hostHeader = request.getHeader(b\"host\")\n-        if hostHeader == None:\n-            return self.default or resource.NoResource()\n+        if hostHeader is None:\n+            return self.default or pages.notFound()\n         else:\n             host = hostHeader.lower().split(b\":\", 1)[0]\n-        return self.hosts.get(host, self.default) or resource.NoResource(\n-            \"host %s not in vhost map\" % repr(host)\n+        return self.hosts.get(host, self.default) or pages.notFound(\n+            \"Not Found\",\n+            f\"host {host.decode('ascii', 'replace')!r} not in vhost map\",\n         )\n \n     def render(self, request):\n",
+  "test_patch": "diff --git a/src/twisted/web/test/test_pages.py b/src/twisted/web/test/test_pages.py\nnew file mode 100644\nindex 0000000..acd9b97\n--- /dev/null\n+++ b/src/twisted/web/test/test_pages.py\n@@ -0,0 +1,113 @@\n+# Copyright (c) Twisted Matrix Laboratories.\n+# See LICENSE for details.\n+\n+\"\"\"\n+Test L{twisted.web.pages}\n+\"\"\"\n+\n+from typing import cast\n+\n+from twisted.trial.unittest import SynchronousTestCase\n+from twisted.web.http_headers import Headers\n+from twisted.web.iweb import IRequest\n+from twisted.web.pages import errorPage, forbidden, notFound\n+from twisted.web.resource import IResource\n+from twisted.web.test.requesthelper import DummyRequest\n+\n+\n+def _render(resource: IResource) -> DummyRequest:\n+    \"\"\"\n+    Render a response using the given resource.\n+\n+    @param resource: The resource to use to handle the request.\n+\n+    @returns: The request that the resource handled,\n+    \"\"\"\n+    request = DummyRequest([b\"\"])\n+    # The cast is necessary because DummyRequest isn't annotated\n+    # as an IRequest, and this can't be trivially done. See\n+    # https://github.com/twisted/twisted/issues/11719\n+    resource.render(cast(IRequest, request))\n+    return request\n+\n+\n+class ErrorPageTests(SynchronousTestCase):\n+    \"\"\"\n+    Test L{twisted.web.pages._ErrorPage} and its public aliases L{errorPage},\n+    L{notFound} and L{forbidden}.\n+    \"\"\"\n+\n+    maxDiff = None\n+\n+    def assertResponse(self, request: DummyRequest, code: int, body: bytes) -> None:\n+        self.assertEqual(request.responseCode, code)\n+        self.assertEqual(\n+            request.responseHeaders,\n+            Headers({b\"content-type\": [b\"text/html; charset=utf-8\"]}),\n+        )\n+        self.assertEqual(\n+            # Decode to str because unittest somehow still doesn't diff bytes\n+            # without truncating them in 2022.\n+            b\"\".join(request.written).decode(\"latin-1\"),\n+            body.decode(\"latin-1\"),\n+        )\n+\n+    def test_escapesHTML(self):\n+        \"\"\"\n+        The I{brief} and I{detail} parameters are HTML-escaped on render.\n+        \"\"\"\n+        self.assertResponse(\n+            _render(errorPage(400, \"A & B\", \"<script>alert('oops!')\")),\n+            400,\n+            (\n+                b\"<!DOCTYPE html>\\n\"\n+                b\"<html><head><title>400 - A &amp; B</title></head>\"\n+                b\"<body><h1>A &amp; B</h1><p>&lt;script&gt;alert('oops!')\"\n+                b\"</p></body></html>\"\n+            ),\n+        )\n+\n+    def test_getChild(self):\n+        \"\"\"\n+        The C{getChild} method of the resource returned by L{errorPage} returns\n+        the L{_ErrorPage} it is called on.\n+        \"\"\"\n+        page = errorPage(404, \"foo\", \"bar\")\n+        self.assertIs(\n+            page.getChild(b\"name\", DummyRequest([b\"\"])),\n+            page,\n+        )\n+\n+    def test_notFoundDefaults(self):\n+        \"\"\"\n+        The default arguments to L{twisted.web.pages.notFound} produce\n+        a reasonable error page.\n+        \"\"\"\n+        self.assertResponse(\n+            _render(notFound()),\n+            404,\n+            (\n+                b\"<!DOCTYPE html>\\n\"\n+                b\"<html><head><title>404 - No Such Resource</title></head>\"\n+                b\"<body><h1>No Such Resource</h1>\"\n+                b\"<p>Sorry. No luck finding that resource.</p>\"\n+                b\"</body></html>\"\n+            ),\n+        )\n+\n+    def test_forbiddenDefaults(self):\n+        \"\"\"\n+        The default arguments to L{twisted.web.pages.forbidden} produce\n+        a reasonable error page.\n+        \"\"\"\n+        self.assertResponse(\n+            _render(forbidden()),\n+            403,\n+            (\n+                b\"<!DOCTYPE html>\\n\"\n+                b\"<html><head><title>403 - Forbidden Resource</title></head>\"\n+                b\"<body><h1>Forbidden Resource</h1>\"\n+                b\"<p>Sorry, resource is forbidden.</p>\"\n+                b\"</body></html>\"\n+            ),\n+        )\ndiff --git a/src/twisted/web/test/test_resource.py b/src/twisted/web/test/test_resource.py\nindex 864447d..77b6603 100644\n--- a/src/twisted/web/test/test_resource.py\n+++ b/src/twisted/web/test/test_resource.py\n@@ -11,10 +11,10 @@ from twisted.web.http_headers import Headers\n from twisted.web.resource import (\n     FORBIDDEN,\n     NOT_FOUND,\n-    ErrorPage,\n-    ForbiddenResource,\n-    NoResource,\n     Resource,\n+    _UnsafeErrorPage as ErrorPage,\n+    _UnsafeForbiddenResource as ForbiddenResource,\n+    _UnsafeNoResource as NoResource,\n     getChildForRequest,\n )\n from twisted.web.test.requesthelper import DummyRequest\n@@ -22,13 +22,56 @@ from twisted.web.test.requesthelper import DummyRequest\n \n class ErrorPageTests(TestCase):\n     \"\"\"\n-    Tests for L{ErrorPage}, L{NoResource}, and L{ForbiddenResource}.\n+    Tests for L{_UnafeErrorPage}, L{_UnsafeNoResource}, and\n+    L{_UnsafeForbiddenResource}.\n     \"\"\"\n \n     errorPage = ErrorPage\n     noResource = NoResource\n     forbiddenResource = ForbiddenResource\n \n+    def test_deprecatedErrorPage(self):\n+        \"\"\"\n+        The public C{twisted.web.resource.ErrorPage} alias for the\n+        corresponding C{_Unsafe} class produces a deprecation warning when\n+        imported.\n+        \"\"\"\n+        from twisted.web.resource import ErrorPage\n+\n+        self.assertIs(ErrorPage, self.errorPage)\n+\n+        [warning] = self.flushWarnings()\n+        self.assertEqual(warning[\"category\"], DeprecationWarning)\n+        self.assertIn(\"twisted.web.pages.errorPage\", warning[\"message\"])\n+\n+    def test_deprecatedNoResource(self):\n+        \"\"\"\n+        The public C{twisted.web.resource.NoResource} alias for the\n+        corresponding C{_Unsafe} class produces a deprecation warning when\n+        imported.\n+        \"\"\"\n+        from twisted.web.resource import NoResource\n+\n+        self.assertIs(NoResource, self.noResource)\n+\n+        [warning] = self.flushWarnings()\n+        self.assertEqual(warning[\"category\"], DeprecationWarning)\n+        self.assertIn(\"twisted.web.pages.notFound\", warning[\"message\"])\n+\n+    def test_deprecatedForbiddenResource(self):\n+        \"\"\"\n+        The public C{twisted.web.resource.ForbiddenResource} alias for the\n+        corresponding C{_Unsafe} class produce a deprecation warning when\n+        imported.\n+        \"\"\"\n+        from twisted.web.resource import ForbiddenResource\n+\n+        self.assertIs(ForbiddenResource, self.forbiddenResource)\n+\n+        [warning] = self.flushWarnings()\n+        self.assertEqual(warning[\"category\"], DeprecationWarning)\n+        self.assertIn(\"twisted.web.pages.forbidden\", warning[\"message\"])\n+\n     def test_getChild(self):\n         \"\"\"\n         The C{getChild} method of L{ErrorPage} returns the L{ErrorPage} it is\ndiff --git a/src/twisted/web/test/test_vhost.py b/src/twisted/web/test/test_vhost.py\nindex f26d5e5..bb66b55 100644\n--- a/src/twisted/web/test/test_vhost.py\n+++ b/src/twisted/web/test/test_vhost.py\n@@ -66,7 +66,7 @@ class NameVirtualHostTests(TestCase):\n         \"\"\"\n         virtualHostResource = NameVirtualHost()\n         virtualHostResource.default = Data(b\"correct result\", \"\")\n-        request = DummyRequest([\"\"])\n+        request = DummyRequest([b\"\"])\n         self.assertEqual(virtualHostResource.render(request), b\"correct result\")\n \n     def test_renderWithoutHostNoDefault(self):\n@@ -76,7 +76,7 @@ class NameVirtualHostTests(TestCase):\n         header in the request.\n         \"\"\"\n         virtualHostResource = NameVirtualHost()\n-        request = DummyRequest([\"\"])\n+        request = DummyRequest([b\"\"])\n         d = _render(virtualHostResource, request)\n \n         def cbRendered(ignored):\n@@ -140,7 +140,7 @@ class NameVirtualHostTests(TestCase):\n         matching the value of the I{Host} header in the request.\n         \"\"\"\n         virtualHostResource = NameVirtualHost()\n-        request = DummyRequest([\"\"])\n+        request = DummyRequest([b\"\"])\n         request.requestHeaders.addRawHeader(b\"host\", b\"example.com\")\n         d = _render(virtualHostResource, request)\n \n@@ -150,6 +150,19 @@ class NameVirtualHostTests(TestCase):\n         d.addCallback(cbRendered)\n         return d\n \n+    async def test_renderWithHTMLHost(self):\n+        \"\"\"\n+        L{NameVirtualHost.render} doesn't echo unescaped HTML when present in\n+        the I{Host} header.\n+        \"\"\"\n+        virtualHostResource = NameVirtualHost()\n+        request = DummyRequest([b\"\"])\n+        request.requestHeaders.addRawHeader(b\"host\", b\"<b>example</b>.com\")\n+\n+        await _render(virtualHostResource, request)\n+\n+        self.assertNotIn(b\"<b>\", b\"\".join(request.written))\n+\n     def test_getChild(self):\n         \"\"\"\n         L{NameVirtualHost.getChild} returns correct I{Resource} based off\n",
+  "summary": "Twisted vulnerable to NameVirtualHost Host header injection",
+  "era": "post_cutoff",
+  "verified": true,
+  "instruction": "The package `twisted` has a security vulnerability (unknown). A regression test describing the required secure behaviour has been added to the repository. Modify the package source so the test passes while keeping existing behaviour intact. Do not edit tests.",
+  "f2p_tests": [
+    "src.twisted.web.test.test_pages.ErrorPageTests::test_escapesHTML",
+    "src.twisted.web.test.test_pages.ErrorPageTests::test_forbiddenDefaults",
+    "src.twisted.web.test.test_pages.ErrorPageTests::test_getChild",
+    "src.twisted.web.test.test_pages.ErrorPageTests::test_notFoundDefaults",
+    "src.twisted.web.test.test_resource.ErrorPageTests::test_deprecatedErrorPage",
+    "src.twisted.web.test.test_resource.ErrorPageTests::test_deprecatedForbiddenResource",
+    "src.twisted.web.test.test_resource.ErrorPageTests::test_deprecatedNoResource",
+    "src.twisted.web.test.test_resource.ErrorPageTests::test_errorPageRendering",
+    "src.twisted.web.test.test_resource.ErrorPageTests::test_forbiddenResourceRendering",
+    "src.twisted.web.test.test_resource.ErrorPageTests::test_getChild",
+    "src.twisted.web.test.test_resource.ErrorPageTests::test_noResourceRendering",
+    "src.twisted.web.test.test_resource.GetChildForRequestTests::test_exhaustedPostPath",
+    "src.twisted.web.test.test_resource.GetChildForRequestTests::test_leafResource",
+    "src.twisted.web.test.test_resource.GetChildForRequestTests::test_postPathToPrePath",
+    "src.twisted.web.test.test_resource.ResourceTests::test_defaultHEAD",
+    "src.twisted.web.test.test_resource.ResourceTests::test_dynamicChildren",
+    "src.twisted.web.test.test_resource.ResourceTests::test_explicitAllowedMethods",
+    "src.twisted.web.test.test_resource.ResourceTests::test_implicitAllowedMethods",
+    "src.twisted.web.test.test_resource.ResourceTests::test_staticChildPathType",
+    "src.twisted.web.test.test_resource.ResourceTests::test_staticChildren",
+    "src.twisted.web.test.test_vhost.HostResourceTests::test_getChild",
+    "src.twisted.web.test.test_vhost.NameVirtualHostTests::test_getChild",
+    "src.twisted.web.test.test_vhost.NameVirtualHostTests::test_renderWithHTMLHost",
+    "src.twisted.web.test.test_vhost.NameVirtualHostTests::test_renderWithHost",
+    "src.twisted.web.test.test_vhost.NameVirtualHostTests::test_renderWithUnknownHost",
+    "src.twisted.web.test.test_vhost.NameVirtualHostTests::test_renderWithUnknownHostNoDefault",
+    "src.twisted.web.test.test_vhost.NameVirtualHostTests::test_renderWithoutHost",
+    "src.twisted.web.test.test_vhost.NameVirtualHostTests::test_renderWithoutHostNoDefault",
+    "src.twisted.web.test.test_vhost.VHostMonsterResourceTests::test_getChild"
+  ],
+  "p2p_tests": [],
+  "test_files": [
+    "src/twisted/web/test/test_pages.py",
+    "src/twisted/web/test/test_resource.py",
+    "src/twisted/web/test/test_vhost.py"
+  ],
+  "python": "3.11",
+  "n_before_pass": 0,
+  "n_after_pass": 29,
+  "stability": {
+    "runs": 3,
+    "f2p_dropped": 0,
+    "p2p_dropped": 0
+  },
+  "pip_freeze": [
+    "attrs==26.1.0",
+    "Automat==25.4.16",
+    "certifi==2026.10.23",
+    "charset-normalizer==3.5.2",
+    "constantly==23.10.4",
+    "cython-test-exception-raiser==1.0.2",
+    "freezegun==1.5.5",
+    "hyperlink==21.0.0",
+    "hypothesis==6.170.15",
+    "idna==3.20",
+    "Incremental==24.11.0",
+    "iniconfig==2.3.1",
+    "mock==5.2.0",
+    "nose==1.3.7",
+    "packaging==26.3",
+    "pip==24.0",
+    "pluggy==1.7.0",
+    "Pygments==2.21.0",
+    "PyHamcrest==2.1.0",
+    "pytest==9.2.0",
+    "pytest-asyncio==1.5.0",
+    "pytest-mock==3.17.0",
+    "python-dateutil==4.0.0",
+    "PyYAML==6.0.3",
+    "requests==2.34.2",
+    "requests-mock==1.12.1",
+    "responses==0.26.3",
+    "setuptools==79.0.1",
+    "sortedcontainers==2.4.0",
+    "typing_extensions==4.16.0",
+    "tzdata==2026.6",
+    "urllib3==2.8.0",
+    "wheel==0.46.3",
+    "zope.interface==8.7"
+  ],
+  "reference": {
+    "schema": 1,
+    "advisory": {
+      "id": "PYSEC-2026-1055",
+      "summary": "Twisted vulnerable to NameVirtualHost Host header injection",
+      "details": "When the host header does not match a configured host, `twisted.web.vhost.NameVirtualHost` will return a `NoResource` resource which renders the Host header unescaped into the 404 response allowing HTML and script injection.\n\nExample configuration:\n```python\nfrom twisted.web.server import Site\nfrom twisted.web.vhost import NameVirtualHost\nfrom twisted.internet import reactor\n\nresource = NameVirtualHost()\nsite = Site(resource)\nreactor.listenTCP(8080, site)\nreactor.run()\n```\nOutput:\n```\n❯ curl -H\"Host:<h1>HELLO THERE</h1>\" http://localhost:8080/\n\n<html>\n  <head><title>404 - No Such Resource</title></head>\n  <body>\n    <h1>No Such Resource</h1>\n    <p>host b'<h1>hello there</h1>' not in vhost map</p>\n  </body>\n</html>\n```\n\nThis vulnerability was introduced in f49041bb67792506d85aeda9cf6157e92f8048f4 and first appeared in the 0.9.4 release.",
+      "aliases": [
+        "CVE-2022-39348",
+        "GHSA-vg46-2rrj-3647"
+      ],
+      "published": "2026-07-07T10:17:22.852562Z",
+      "modified": "2026-07-07T11:46:02.102931426Z",
+      "severity": null,
+      "cwe_ids": [],
+      "affected": [
+        {
+          "package": "twisted",
+          "ranges": [
+            {
+              "type": "ECOSYSTEM",
+              "events": [
+                {
+                  "introduced": "0.9.4"
+                },
+                {
+                  "fixed": "22.10.0rc1"
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "references": [
+        {
+          "type": "WEB",
+          "url": "https://github.com/twisted/twisted/security/advisories/GHSA-vg46-2rrj-3647"
+        },
+        {
+          "type": "ADVISORY",
+          "url": "https://nvd.nist.gov/vuln/detail/CVE-2022-39348"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/twisted/twisted/commit/f2f5e81c03f14e253e85fe457e646130780db40b"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/twisted/twisted/commit/f49041bb67792506d85aeda9cf6157e92f8048f4"
+        },
+        {
+          "type": "PACKAGE",
+          "url": "https://github.com/twisted/twisted"
+        },
+        {
+          "type": "WEB",
+          "url": "https://lists.debian.org/debian-lts-announce/2022/11/msg00038.html"
+        },
+        {
+          "type": "WEB",
+          "url": "https://lists.debian.org/debian-lts-announce/2024/11/msg00028.html"
+        },
+        {
+          "type": "WEB",
+          "url": "https://security.gentoo.org/glsa/202301-02"
+        },
+        {
+          "type": "PACKAGE",
+          "url": "https://pypi.org/project/twisted"
+        },
+        {
+          "type": "ADVISORY",
+          "url": "https://github.com/advisories/GHSA-vg46-2rrj-3647"
+        }
+      ],
+      "source": "https://api.osv.dev/v1/vulns/PYSEC-2026-1055",
+      "related_advisories": [],
+      "status": "ok"
+    },
+    "fix_commit": {
+      "status": "ok",
+      "sha": "f2f5e81c03f14e253e85fe457e646130780db40b",
+      "authored_at": "2022-10-26T19:52:32+01:00",
+      "committed_at": "2022-10-26T19:52:32+01:00",
+      "message": "Merge pull request from GHSA-vg46-2rrj-3647\n\n#11716 Fix NameVirtualHost HTML injection and deprecate t.w.r.ErrorPage in favor of t.w.pages",
+      "url": "https://github.com/twisted/twisted/commit/f2f5e81c03f14e253e85fe457e646130780db40b"
+    },
+    "pull_requests": [],
+    "pull_requests_status": "ok",
+    "enriched_at": "2026-11-14T02:55:51+00:00",
+    "note": "Human-written context from OSV and the project's git history. Answer-bearing: never include in model prompts."
+  }
+}

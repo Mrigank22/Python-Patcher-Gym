@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import argparse
 import collections
+import itertools
 import contextlib
 import json
 import os
@@ -228,12 +229,24 @@ def wait_for_docker():
         print("  docker back: resuming", flush=True)
 
 
-def trim_build_cache(max_gb: int = 30):
-    """Routine cleanup after a verify wave: cap BuildKit's cache instead of
-    wiping it, so base images, compiler layers and the shared pip cache stay
-    warm (re-downloading them is the slow part of a build on a slow link)."""
-    subprocess.run(["docker", "builder", "prune", "-f", "--max-used-space", f"{max_gb}gb"],
-                   capture_output=True, timeout=300)
+CACHE_GB = 30
+
+
+def trim_build_cache(max_gb: int = 0):
+    """Cap BuildKit's cache instead of wiping it, so base images, compiler
+    layers and the shared pip cache stay warm (re-downloading them is the slow
+    part of a build). Least recently used entries go first. Called every few
+    finished verifications: with 8 workers the cache grows ~30 GB an hour, so
+    trimming only at the end of a wave once filled the disk."""
+    try:
+        # The reserved floor stops a trim from wiping the cache when leftovers
+        # of killed builds count toward the limit (it once went 37 -> 1.3 GB);
+        # the user's rule is to keep at least 50 GB of cache.
+        subprocess.run(["docker", "builder", "prune", "-f", "--max-used-space",
+                        f"{max_gb or CACHE_GB}gb", "--reserved-space", "50gb"],
+                       capture_output=True, timeout=600)
+    except (OSError, subprocess.TimeoutExpired):
+        pass
 
 
 def order_candidates(cands, ledger):
@@ -278,10 +291,19 @@ def main():
     ap.add_argument("--verify-workers", type=int, default=0,
                     help="concurrent Docker verifications (default: --workers); Docker "
                          "builds need far fewer than network-bound git fetches")
+    ap.add_argument("--cache-gb", type=int, default=30, help="build-cache cap (LRU trim)")
+    ap.add_argument("--trim-every", type=int, default=20,
+                    help="trim the build cache after this many finished verifications")
+    ap.add_argument("--limit-file", default=None,
+                    help="file holding the live max number of concurrent verifications")
+    ap.add_argument("--stagger", type=float, default=0,
+                    help="seconds between the first builds' starts (all workers starting at "
+                         "once wrote ~20 GB in 3 minutes)")
     args = ap.parse_args()
     vworkers = args.verify_workers or args.workers
-    global DISK_PATH
+    global DISK_PATH, CACHE_GB
     DISK_PATH = args.disk_path
+    CACHE_GB = args.cache_gb
     # A user-level http.postBuffer (often raised to ~500 MB to fix big pushes)
     # is allocated up front by every git-remote-https; across dozens of
     # parallel fetches that alone exhausts RAM. Fetches never need it, so pin
@@ -312,7 +334,55 @@ def main():
                          "era": c.get("era"), "ts": time.time(), "tries": tries})
         return c["id"] if res["status"] == "spec_written" else None
 
+    started = itertools.count()
+    # Live concurrency limit: the pool has --verify-workers threads, but only
+    # as many verifications run at once as the number in --limit-file says.
+    # The watchdog lowers it when Docker's VM or Windows run short of memory
+    # (paging made builds crawl) and raises it again when there is room, so
+    # concurrency adapts without restarting (which would kill in-flight work).
+    active = [0]
+    active_lock = threading.Lock()
+
+    # Tasks being verified right now, for the watchdog: a task that keeps
+    # getting killed by disk compactions (too big for this machine) is skipped.
+    running: dict = {}
+    running_file = (Path(args.limit_file).parent / "running.json") if args.limit_file else None
+
+    def _write_running():
+        if running_file:
+            try:
+                running_file.write_text(json.dumps(running), encoding="utf-8")
+            except OSError:
+                pass
+
+    def current_limit() -> int:
+        try:
+            return max(1, min(vworkers, int(Path(args.limit_file).read_text().strip())))
+        except (OSError, ValueError, TypeError):
+            return vworkers
+
     def do_verify(cid):
+        while True:
+            with active_lock:
+                if active[0] < current_limit():
+                    active[0] += 1
+                    break
+            time.sleep(5)
+        with active_lock:
+            running[cid] = time.time()
+            _write_running()
+        try:
+            return _do_verify(cid)
+        finally:
+            with active_lock:
+                active[0] -= 1
+                running.pop(cid, None)
+                _write_running()
+
+    def _do_verify(cid):
+        n = next(started)
+        if n < vworkers and args.stagger:
+            time.sleep(n * args.stagger)
         disk_guard(args.min_free_gb)
         sp = SPECS / f"{_safe(cid)}.json"
         if not sp.exists():
@@ -362,6 +432,8 @@ def main():
                 with ThreadPoolExecutor(max_workers=vworkers) as pool:
                     for fut in as_completed(pool.submit(do_verify, cid) for cid in todo):
                         vdone += 1
+                        if vdone % args.trim_every == 0:
+                            trim_build_cache()
                         if vdone % 5 == 0:
                             n = sum(1 for v in load_ledger().values() if v["status"] == "verified")
                             print(f"    verified {vdone}/{len(todo)} (total verified: {n})", flush=True)
@@ -407,6 +479,8 @@ def main():
             with ThreadPoolExecutor(max_workers=vworkers) as pool:
                 for fut in as_completed(pool.submit(do_verify, cid) for cid in to_verify):
                     vdone += 1
+                    if vdone % args.trim_every == 0:
+                        trim_build_cache()
                     if vdone % 5 == 0:
                         n = sum(1 for v in load_ledger().values() if v["status"] == "verified")
                         print(f"    verified {vdone}/{len(to_verify)} (total verified: {n})", flush=True)

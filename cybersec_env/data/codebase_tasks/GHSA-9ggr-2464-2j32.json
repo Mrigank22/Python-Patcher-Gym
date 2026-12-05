@@ -1,0 +1,177 @@
+{
+  "id": "GHSA-9ggr-2464-2j32",
+  "aliases": [
+    "CVE-2025-59420",
+    "PYSEC-2026-1200"
+  ],
+  "cwes": [
+    "CWE-345",
+    "CWE-863"
+  ],
+  "severity": "HIGH",
+  "package": "authlib",
+  "repo": {
+    "owner": "authlib",
+    "name": "authlib",
+    "url": "https://github.com/authlib/authlib"
+  },
+  "base_commit": "99e330f2845286f100644b606890709a3432630f",
+  "fix_commit": "6b1813e4392eb7c168c276099ff7783b176479df",
+  "python_requires": ">=3.9",
+  "changed_source_files": [
+    "authlib/jose/errors.py",
+    "authlib/jose/rfc7515/jws.py"
+  ],
+  "changed_test_files": [
+    "tests/jose/test_jws.py"
+  ],
+  "source_patch": "diff --git a/authlib/jose/errors.py b/authlib/jose/errors.py\nindex e2e7444..385a866 100644\n--- a/authlib/jose/errors.py\n+++ b/authlib/jose/errors.py\n@@ -33,6 +33,14 @@ class InvalidHeaderParameterNameError(JoseError):\n         super().__init__(description=description)\n \n \n+class InvalidCritHeaderParameterNameError(JoseError):\n+    error = \"invalid_crit_header_parameter_name\"\n+\n+    def __init__(self, name):\n+        description = f\"Invalid Header Parameter Name: {name}\"\n+        super().__init__(description=description)\n+\n+\n class InvalidEncryptionAlgorithmForECDH1PUWithKeyWrappingError(JoseError):\n     error = \"invalid_encryption_algorithm_for_ECDH_1PU_with_key_wrapping\"\n \ndiff --git a/authlib/jose/rfc7515/jws.py b/authlib/jose/rfc7515/jws.py\nindex 6ec56ce..3cb226b 100644\n--- a/authlib/jose/rfc7515/jws.py\n+++ b/authlib/jose/rfc7515/jws.py\n@@ -4,6 +4,7 @@ from authlib.common.encoding import to_unicode\n from authlib.common.encoding import urlsafe_b64encode\n from authlib.jose.errors import BadSignatureError\n from authlib.jose.errors import DecodeError\n+from authlib.jose.errors import InvalidCritHeaderParameterNameError\n from authlib.jose.errors import InvalidHeaderParameterNameError\n from authlib.jose.errors import MissingAlgorithmError\n from authlib.jose.errors import UnsupportedAlgorithmError\n@@ -64,6 +65,7 @@ class JsonWebSignature:\n         \"\"\"\n         jws_header = JWSHeader(protected, None)\n         self._validate_private_headers(protected)\n+        self._validate_crit_headers(protected)\n         algorithm, key = self._prepare_algorithm_key(protected, payload, key)\n \n         protected_segment = json_b64encode(jws_header.protected)\n@@ -95,6 +97,7 @@ class JsonWebSignature:\n             raise DecodeError(\"Not enough segments\") from exc\n \n         protected = _extract_header(protected_segment)\n+        self._validate_crit_headers(protected)\n         jws_header = JWSHeader(protected, None)\n \n         payload = _extract_payload(payload_segment)\n@@ -132,6 +135,11 @@ class JsonWebSignature:\n \n         def _sign(jws_header):\n             self._validate_private_headers(jws_header)\n+            # RFC 7515 §4.1.11: 'crit' MUST be integrity-protected.\n+            # Reject if present in unprotected header, and validate only\n+            # against the protected header parameters.\n+            self._reject_unprotected_crit(jws_header.header)\n+            self._validate_crit_headers(jws_header.protected)\n             _alg, _key = self._prepare_algorithm_key(jws_header, payload, key)\n \n             protected_segment = json_b64encode(jws_header.protected)\n@@ -272,6 +280,28 @@ class JsonWebSignature:\n                 if k not in names:\n                     raise InvalidHeaderParameterNameError(k)\n \n+    def _reject_unprotected_crit(self, unprotected_header):\n+        \"\"\"Reject 'crit' when found in the unprotected header (RFC 7515 §4.1.11).\"\"\"\n+        if unprotected_header and \"crit\" in unprotected_header:\n+            raise InvalidHeaderParameterNameError(\"crit\")\n+\n+    def _validate_crit_headers(self, header):\n+        if \"crit\" in header:\n+            crit_headers = header[\"crit\"]\n+            # Type enforcement for robustness and predictable errors\n+            if not isinstance(crit_headers, list) or not all(\n+                isinstance(x, str) for x in crit_headers\n+            ):\n+                raise InvalidHeaderParameterNameError(\"crit\")\n+            names = self.REGISTERED_HEADER_PARAMETER_NAMES.copy()\n+            if self._private_headers:\n+                names = names.union(self._private_headers)\n+            for k in crit_headers:\n+                if k not in names:\n+                    raise InvalidCritHeaderParameterNameError(k)\n+                elif k not in header:\n+                    raise InvalidCritHeaderParameterNameError(k)\n+\n     def _validate_json_jws(self, payload_segment, payload, header_obj, key):\n         protected_segment = header_obj.get(\"protected\")\n         if not protected_segment:\n@@ -286,7 +316,14 @@ class JsonWebSignature:\n         header = header_obj.get(\"header\")\n         if header and not isinstance(header, dict):\n             raise DecodeError('Invalid \"header\" value')\n-\n+        # RFC 7515 §4.1.11: 'crit' MUST be integrity-protected. If present in\n+        # the unprotected header object, reject the JWS.\n+        self._reject_unprotected_crit(header)\n+\n+        # Enforce must-understand semantics for names listed in protected\n+        # 'crit'. This will also ensure each listed name is present in the\n+        # protected header.\n+        self._validate_crit_headers(protected)\n         jws_header = JWSHeader(protected, header)\n         algorithm, key = self._prepare_algorithm_key(jws_header, payload, key)\n         signing_input = b\".\".join([protected_segment, payload_segment])\n",
+  "test_patch": "diff --git a/tests/jose/test_jws.py b/tests/jose/test_jws.py\nindex d2484f3..76902c7 100644\n--- a/tests/jose/test_jws.py\n+++ b/tests/jose/test_jws.py\n@@ -226,6 +226,55 @@ def test_validate_header():\n     assert isinstance(s, dict)\n \n \n+def test_validate_crit_header_with_serialize():\n+    jws = JsonWebSignature()\n+    protected = {\"alg\": \"HS256\", \"kid\": \"1\", \"crit\": [\"kid\"]}\n+    jws.serialize(protected, b\"hello\", \"secret\")\n+\n+    protected = {\"alg\": \"HS256\", \"crit\": [\"kid\"]}\n+    with pytest.raises(errors.InvalidCritHeaderParameterNameError):\n+        jws.serialize(protected, b\"hello\", \"secret\")\n+\n+    protected = {\"alg\": \"HS256\", \"invalid\": \"1\", \"crit\": [\"invalid\"]}\n+    with pytest.raises(errors.InvalidCritHeaderParameterNameError):\n+        jws.serialize(protected, b\"hello\", \"secret\")\n+\n+\n+def test_validate_crit_header_with_deserialize():\n+    jws = JsonWebSignature()\n+    case1 = \"eyJhbGciOiJIUzI1NiIsImNyaXQiOlsia2lkIl19.aGVsbG8.RVimhJH2LRGAeHy0ZcbR9xsgKhzhxIBkHs7S_TDgWvc\"\n+    with pytest.raises(errors.InvalidCritHeaderParameterNameError):\n+        jws.deserialize(case1, \"secret\")\n+\n+    case2 = (\n+        \"eyJhbGciOiJIUzI1NiIsImludmFsaWQiOiIxIiwiY3JpdCI6WyJpbnZhbGlkIl19.\"\n+        \"aGVsbG8.ifW_D1AQWzggrpd8npcnmpiwMD9dp5FTX66lCkYFENM\"\n+    )\n+    with pytest.raises(errors.InvalidCritHeaderParameterNameError):\n+        jws.deserialize(case2, \"secret\")\n+\n+\n+def test_unprotected_crit_rejected_in_json_serialize():\n+    jws = JsonWebSignature()\n+    protected = {\"alg\": \"HS256\", \"kid\": \"a\"}\n+    # Place 'crit' in unprotected header; must be rejected\n+    header = {\"protected\": protected, \"header\": {\"kid\": \"a\", \"crit\": [\"kid\"]}}\n+    with pytest.raises(errors.InvalidHeaderParameterNameError):\n+        jws.serialize_json(header, b\"hello\", \"secret\")\n+\n+\n+def test_unprotected_crit_rejected_in_json_deserialize():\n+    jws = JsonWebSignature()\n+    protected = {\"alg\": \"HS256\", \"kid\": \"a\"}\n+    header = {\"protected\": protected, \"header\": {\"kid\": \"a\"}}\n+    data = jws.serialize_json(header, b\"hello\", \"secret\")\n+    # Tamper by adding 'crit' into the unprotected header; must be rejected\n+    data_tampered = dict(data)\n+    data_tampered[\"header\"] = {\"kid\": \"a\", \"crit\": [\"kid\"]}\n+    with pytest.raises(errors.InvalidHeaderParameterNameError):\n+        jws.deserialize_json(data_tampered, \"secret\")\n+\n+\n def test_ES512_alg():\n     jws = JsonWebSignature()\n     private_key = read_file_path(\"secp521r1-private.json\")\n",
+  "summary": "Authlib: JWS/JWT accepts unknown crit headers (RFC violation → possible authz bypass)",
+  "era": "post_cutoff",
+  "verified": true,
+  "instruction": "The package `authlib` has a security vulnerability (CWE-345, CWE-863). A regression test describing the required secure behaviour has been added to the repository. Modify the package source so the test passes while keeping existing behaviour intact. Do not edit tests.",
+  "f2p_tests": [
+    "tests.jose.test_jws::test_unprotected_crit_rejected_in_json_deserialize",
+    "tests.jose.test_jws::test_unprotected_crit_rejected_in_json_serialize",
+    "tests.jose.test_jws::test_validate_crit_header_with_deserialize",
+    "tests.jose.test_jws::test_validate_crit_header_with_serialize"
+  ],
+  "p2p_tests": [
+    "tests.jose.test_jws::test_ES256K_alg",
+    "tests.jose.test_jws::test_ES512_alg",
+    "tests.jose.test_jws::test_bad_signature",
+    "tests.jose.test_jws::test_compact_jws",
+    "tests.jose.test_jws::test_compact_none",
+    "tests.jose.test_jws::test_compact_rsa",
+    "tests.jose.test_jws::test_compact_rsa_pss",
+    "tests.jose.test_jws::test_fail_deserialize_json",
+    "tests.jose.test_jws::test_flattened_json_jws",
+    "tests.jose.test_jws::test_function_key",
+    "tests.jose.test_jws::test_invalid_alg",
+    "tests.jose.test_jws::test_invalid_input",
+    "tests.jose.test_jws::test_nested_json_jws",
+    "tests.jose.test_jws::test_not_supported_alg",
+    "tests.jose.test_jws::test_serialize_json_empty_payload",
+    "tests.jose.test_jws::test_serialize_json_overwrite_header",
+    "tests.jose.test_jws::test_validate_header"
+  ],
+  "test_files": [
+    "tests/jose/test_jws.py"
+  ],
+  "python": "3.9",
+  "n_before_pass": 17,
+  "n_after_pass": 21,
+  "stability": {
+    "runs": 3,
+    "f2p_dropped": 0,
+    "p2p_dropped": 0
+  },
+  "pip_freeze": [
+    "backports.asyncio.runner==1.2.0",
+    "certifi==2026.10.23",
+    "cffi==2.0.0",
+    "charset-normalizer==3.5.2",
+    "cryptography==50.0.2",
+    "exceptiongroup==1.3.1",
+    "freezegun==1.5.5",
+    "idna==3.20",
+    "iniconfig==2.1.0",
+    "mock==5.2.0",
+    "nose==1.3.7",
+    "packaging==26.3",
+    "pip==23.0.1",
+    "pluggy==1.6.0",
+    "pycparser==2.23",
+    "Pygments==2.21.0",
+    "pytest==8.4.2",
+    "pytest-asyncio==1.2.0",
+    "pytest-mock==3.15.1",
+    "python-dateutil==3.0.0",
+    "PyYAML==6.0.3",
+    "requests==2.32.5",
+    "requests-mock==1.12.1",
+    "responses==0.26.3",
+    "setuptools==79.0.1",
+    "six==1.17.0",
+    "tomli==2.5.0",
+    "typing_extensions==4.16.0",
+    "tzdata==2026.5",
+    "urllib3==2.6.3",
+    "wheel==0.45.1"
+  ],
+  "reference": {
+    "schema": 1,
+    "advisory": {
+      "id": "GHSA-9ggr-2464-2j32",
+      "summary": "Authlib: JWS/JWT accepts unknown crit headers (RFC violation → possible authz bypass)",
+      "details": "## Summary\nAuthlib’s JWS verification accepts tokens that declare unknown critical header parameters (`crit`), violating RFC 7515 “must‑understand” semantics. An attacker can craft a signed token with a critical header (for example, `bork` or `cnf`) that strict verifiers reject but Authlib accepts. In mixed‑language fleets, this enables split‑brain verification and can lead to policy bypass, replay, or privilege escalation.\n\n## Affected Component and Versions\n- Library: Authlib (JWS verification)\n- API: `authlib.jose.JsonWebSignature.deserialize_compact(...)`\n- Version tested: 1.6.3\n- Configuration: Default; no allowlist or special handling for `crit`\n\n## Details\nRFC 7515 (JWS) §4.1.11 defines `crit` as a “must‑understand” list: recipients MUST understand and enforce every header parameter listed in `crit`, otherwise they MUST reject the token. Security‑sensitive semantics such as token binding (e.g., `cnf` from RFC 7800) are often conveyed via `crit`.\n\nObserved behavior with Authlib 1.6.3:\n- When a compact JWS contains a protected header with `crit: [\"cnf\"]` and a `cnf` object, or `crit: [\"bork\"]` with an unknown parameter, Authlib verifies the signature and returns the payload without rejecting the token or enforcing semantics of the critical parameter.\n- By contrast, Java Nimbus JOSE+JWT (9.37.x) and Node `jose` v5 both reject such tokens by default when `crit` lists unknown names.\n\nImpact in heterogeneous fleets:\n- A strict ingress/gateway (Nimbus/Node) rejects a token, but a lenient Python microservice (Authlib) accepts the same token. This split‑brain acceptance bypasses intended security policies and can enable replay or privilege escalation if `crit` carries binding or policy information.\n\n## Proof of Concept (PoC)\nThis repository provides a multi‑runtime PoC demonstrating the issue across Python (Authlib), Node (`jose` v5), and Java (Nimbus).\n\n### Prerequisites\n- Python 3.8+\n- Node.js 18+\n- Java 11+ with Maven\n\n### Setup\n\nEnter the directory **authlib-crit-bypass-poc** & run following commands.\n```bash\nmake setup\nmake tokens\n```\n\n### Tokens minted\n- `tokens/unknown_crit.jwt` with protected header:\n  `{ \"alg\": \"HS256\", \"crit\": [\"bork\"], \"bork\": \"x\" }`\n- `tokens/cnf_header.jwt` with protected header:\n  `{ \"alg\": \"HS256\", \"crit\": [\"cnf\"], \"cnf\": {\"jkt\": \"thumb-42\"} }`\n\n### Reproduction\nRun the cross‑runtime demo:\n```bash\nmake  demo\n```\n\nExpected output for each token (strict verifiers reject; Authlib accepts):\n\nFor `tokens/unknown_crit.jwt`:\n```\nStrict(Nimbus): REJECTED (unknown critical header: bork)\nStrict(Node jose): REJECTED (unrecognized crit)\nLenient(Authlib): ACCEPTED -> payload={'sub': '123', 'role': 'user'}\n```\n\nFor `tokens/cnf_header.jwt`:\n```\nStrict(Nimbus): REJECTED (unknown critical header: cnf)\nStrict(Node jose): REJECTED (unrecognized crit)\nLenient(Authlib): ACCEPTED -> payload={'sub': '123', 'role': 'user'}\n```\n\nEnvironment notes:\n- Authlib version used: `1.6.3` (from PyPI)\n- Node `jose` version: `^5`\n- Nimbus JOSE+JWT version: `9.37.x`\n- HS256 secret is 32 bytes to satisfy strict verifiers: `0123456789abcdef0123456789abcdef`\n\n## Impact\n- Class: Violation of JWS `crit` “must‑understand” semantics; specification non‑compliance leading to authentication/authorization policy bypass.\n- Who is impacted: Any service that relies on `crit` to carry mandatory security semantics (e.g., token binding via `cnf`) or operates in a heterogeneous fleet with strict verifiers elsewhere.\n- Consequences: Split‑brain acceptance (gateway rejects while a backend accepts), replay, or privilege escalation if critical semantics are ignored.\n\n## References\n- RFC 7515: JSON Web Signature (JWS), §4.1.11 `crit`\n- RFC 7800: Proof‑of‑Possession Key Semantics for JWTs (`cnf`)",
+      "aliases": [
+        "CVE-2025-59420",
+        "PYSEC-2026-1200"
+      ],
+      "published": "2025-09-22T14:42:12Z",
+      "modified": "2026-09-10T03:50:28.176043463Z",
+      "severity": "HIGH",
+      "cwe_ids": [
+        "CWE-345",
+        "CWE-863"
+      ],
+      "affected": [
+        {
+          "package": "authlib",
+          "ranges": [
+            {
+              "type": "ECOSYSTEM",
+              "events": [
+                {
+                  "introduced": "0"
+                },
+                {
+                  "fixed": "1.6.4"
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "references": [
+        {
+          "type": "WEB",
+          "url": "https://github.com/authlib/authlib/security/advisories/GHSA-9ggr-2464-2j32"
+        },
+        {
+          "type": "ADVISORY",
+          "url": "https://nvd.nist.gov/vuln/detail/CVE-2025-59420"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/authlib/authlib/commit/6b1813e4392eb7c168c276099ff7783b176479df"
+        },
+        {
+          "type": "PACKAGE",
+          "url": "https://github.com/authlib/authlib"
+        },
+        {
+          "type": "WEB",
+          "url": "https://lists.debian.org/debian-lts-announce/2025/10/msg00032.html"
+        }
+      ],
+      "source": "https://api.osv.dev/v1/vulns/GHSA-9ggr-2464-2j32",
+      "related_advisories": [],
+      "status": "ok"
+    },
+    "fix_commit": {
+      "status": "ok",
+      "sha": "6b1813e4392eb7c168c276099ff7783b176479df",
+      "authored_at": "2025-09-17T18:55:16+09:00",
+      "committed_at": "2025-09-17T18:55:16+09:00",
+      "message": "chore: merge branch 'fix-jose-crit'",
+      "url": "https://github.com/authlib/authlib/commit/6b1813e4392eb7c168c276099ff7783b176479df"
+    },
+    "pull_requests": [],
+    "pull_requests_status": "ok",
+    "enriched_at": "2026-10-25T15:57:32+00:00",
+    "note": "Human-written context from OSV and the project's git history. Answer-bearing: never include in model prompts."
+  }
+}

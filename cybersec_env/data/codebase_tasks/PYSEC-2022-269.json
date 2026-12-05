@@ -1,0 +1,179 @@
+{
+  "id": "PYSEC-2022-269",
+  "aliases": [
+    "CVE-2022-36087",
+    "GHSA-3pgj-pg6c-r5p7"
+  ],
+  "cwes": [
+    "unknown"
+  ],
+  "severity": "",
+  "package": "oauthlib",
+  "repo": {
+    "owner": "oauthlib",
+    "name": "oauthlib",
+    "url": "https://github.com/oauthlib/oauthlib"
+  },
+  "base_commit": "b4bdd09c56aa5dedb475529e75ce73c092ca0898",
+  "fix_commit": "2e40b412c844ecc4673c3fa3f72181f228bdbacd",
+  "python_requires": ">=3.6",
+  "changed_source_files": [
+    "oauthlib/uri_validate.py"
+  ],
+  "changed_test_files": [
+    "tests/test_uri_validate.py"
+  ],
+  "source_patch": "diff --git a/oauthlib/uri_validate.py b/oauthlib/uri_validate.py\nindex 8a6d9c2..a6fe0fb 100644\n--- a/oauthlib/uri_validate.py\n+++ b/oauthlib/uri_validate.py\n@@ -66,7 +66,7 @@ IPv4address = r\"%(dec_octet)s \\. %(dec_octet)s \\. %(dec_octet)s \\. %(dec_octet)s\n )\n \n #   IPv6address\n-IPv6address = r\"([A-Fa-f0-9:]+:+)+[A-Fa-f0-9]+\"\n+IPv6address = r\"([A-Fa-f0-9:]+[:$])[A-Fa-f0-9]{1,4}\"\n \n #   IPvFuture     = \"v\" 1*HEXDIG \".\" 1*( unreserved / sub-delims / \":\" )\n IPvFuture = r\"v %(HEXDIG)s+ \\. (?: %(unreserved)s | %(sub_delims)s | : )+\" % locals()\n",
+  "test_patch": "diff --git a/tests/test_uri_validate.py b/tests/test_uri_validate.py\nindex 3489d95..6a9f8ea 100644\n--- a/tests/test_uri_validate.py\n+++ b/tests/test_uri_validate.py\n@@ -1,4 +1,4 @@\n-import oauthlib\n+import unittest\n from oauthlib.uri_validate import is_absolute_uri\n \n from tests.unittest import TestCase\n@@ -7,7 +7,6 @@ from tests.unittest import TestCase\n class UriValidateTest(TestCase):\n \n     def test_is_absolute_uri(self):\n-\n         self.assertIsNotNone(is_absolute_uri('schema://example.com/path'))\n         self.assertIsNotNone(is_absolute_uri('https://example.com/path'))\n         self.assertIsNotNone(is_absolute_uri('https://example.com'))\n@@ -17,17 +16,69 @@ class UriValidateTest(TestCase):\n         self.assertIsNotNone(is_absolute_uri('http://example.com'))\n         self.assertIsNotNone(is_absolute_uri('http://example.com/path'))\n         self.assertIsNotNone(is_absolute_uri('http://example.com:80/path'))\n-        self.assertIsNotNone(is_absolute_uri('com.example.bundle.id:/'))\n+\n+    def test_query(self):\n+        self.assertIsNotNone(is_absolute_uri('http://example.com:80/path?foo'))\n+        self.assertIsNotNone(is_absolute_uri('http://example.com:80/path?foo=bar'))\n+        self.assertIsNotNone(is_absolute_uri('http://example.com:80/path?foo=bar&fruit=banana'))\n+\n+    def test_fragment_forbidden(self):\n+        self.assertIsNone(is_absolute_uri('http://example.com:80/path#foo'))\n+        self.assertIsNone(is_absolute_uri('http://example.com:80/path#foo=bar'))\n+        self.assertIsNone(is_absolute_uri('http://example.com:80/path#foo=bar&fruit=banana'))\n+\n+    def test_combined_forbidden(self):\n+        self.assertIsNone(is_absolute_uri('http://example.com:80/path?foo#bar'))\n+        self.assertIsNone(is_absolute_uri('http://example.com:80/path?foo&bar#fruit'))\n+        self.assertIsNone(is_absolute_uri('http://example.com:80/path?foo=1&bar#fruit=banana'))\n+        self.assertIsNone(is_absolute_uri('http://example.com:80/path?foo=1&bar=2#fruit=banana&bar=foo'))\n+\n+    def test_custom_scheme(self):\n+        self.assertIsNotNone(is_absolute_uri('com.example.bundle.id://'))\n+\n+    def test_ipv6_bracket(self):\n         self.assertIsNotNone(is_absolute_uri('http://[::1]:38432/path'))\n         self.assertIsNotNone(is_absolute_uri('http://[::1]/path'))\n         self.assertIsNotNone(is_absolute_uri('http://[fd01:0001::1]/path'))\n         self.assertIsNotNone(is_absolute_uri('http://[fd01:1::1]/path'))\n         self.assertIsNotNone(is_absolute_uri('http://[0123:4567:89ab:cdef:0123:4567:89ab:cdef]/path'))\n+        self.assertIsNotNone(is_absolute_uri('http://[0123:4567:89ab:cdef:0123:4567:89ab:cdef]:8080/path'))\n+\n+    @unittest.skip(\"ipv6 edge-cases not supported\")\n+    def test_ipv6_edge_cases(self):\n+        self.assertIsNotNone(is_absolute_uri('http://2001:db8::'))\n+        self.assertIsNotNone(is_absolute_uri('http://::1234:5678'))\n+        self.assertIsNotNone(is_absolute_uri('http://2001:db8::1234:5678'))\n+        self.assertIsNotNone(is_absolute_uri('http://2001:db8:3333:4444:5555:6666:7777:8888'))\n+        self.assertIsNotNone(is_absolute_uri('http://2001:db8:3333:4444:CCCC:DDDD:EEEE:FFFF'))\n+        self.assertIsNotNone(is_absolute_uri('http://0123:4567:89ab:cdef:0123:4567:89ab:cdef/path'))\n+        self.assertIsNotNone(is_absolute_uri('http://::'))\n+        self.assertIsNotNone(is_absolute_uri('http://2001:0db8:0001:0000:0000:0ab9:C0A8:0102'))\n+\n+    @unittest.skip(\"ipv6 dual ipv4 not supported\")\n+    def test_ipv6_dual(self):\n+        self.assertIsNotNone(is_absolute_uri('http://2001:db8:3333:4444:5555:6666:1.2.3.4'))\n+        self.assertIsNotNone(is_absolute_uri('http://::11.22.33.44'))\n+        self.assertIsNotNone(is_absolute_uri('http://2001:db8::123.123.123.123'))\n+        self.assertIsNotNone(is_absolute_uri('http://::1234:5678:91.123.4.56'))\n+        self.assertIsNotNone(is_absolute_uri('http://::1234:5678:1.2.3.4'))\n+        self.assertIsNotNone(is_absolute_uri('http://2001:db8::1234:5678:5.6.7.8'))\n+\n+    def test_ipv4(self):\n         self.assertIsNotNone(is_absolute_uri('http://127.0.0.1:38432/'))\n         self.assertIsNotNone(is_absolute_uri('http://127.0.0.1:38432/'))\n         self.assertIsNotNone(is_absolute_uri('http://127.1:38432/'))\n \n+    def test_failures(self):\n         self.assertIsNone(is_absolute_uri('http://example.com:notaport/path'))\n         self.assertIsNone(is_absolute_uri('wrong'))\n         self.assertIsNone(is_absolute_uri('http://[:1]:38432/path'))\n         self.assertIsNone(is_absolute_uri('http://[abcd:efgh::1]/'))\n+\n+    def test_recursive_regex(self):\n+        from datetime import datetime\n+        t0 = datetime.now()\n+        is_absolute_uri('http://[::::::::::::::::::::::::::]/path')\n+        t1 = datetime.now()\n+        spent = t1 - t0\n+        self.assertGreater(0.1, spent.total_seconds(), \"possible recursive loop detected\")\n",
+  "summary": "",
+  "era": "recent",
+  "verified": true,
+  "instruction": "The package `oauthlib` has a security vulnerability (unknown). A regression test describing the required secure behaviour has been added to the repository. Modify the package source so the test passes while keeping existing behaviour intact. Do not edit tests.",
+  "f2p_tests": [
+    "tests.test_uri_validate.UriValidateTest::test_recursive_regex"
+  ],
+  "p2p_tests": [
+    "tests.test_uri_validate.UriValidateTest::test_combined_forbidden",
+    "tests.test_uri_validate.UriValidateTest::test_custom_scheme",
+    "tests.test_uri_validate.UriValidateTest::test_failures",
+    "tests.test_uri_validate.UriValidateTest::test_fragment_forbidden",
+    "tests.test_uri_validate.UriValidateTest::test_ipv4",
+    "tests.test_uri_validate.UriValidateTest::test_ipv6_bracket",
+    "tests.test_uri_validate.UriValidateTest::test_is_absolute_uri",
+    "tests.test_uri_validate.UriValidateTest::test_query"
+  ],
+  "test_files": [
+    "tests/test_uri_validate.py"
+  ],
+  "python": "3.11",
+  "n_before_pass": 8,
+  "n_after_pass": 9,
+  "stability": {
+    "runs": 3,
+    "f2p_dropped": 0,
+    "p2p_dropped": 0
+  },
+  "pip_freeze": [
+    "blinker==1.4",
+    "certifi==2026.10.23",
+    "cffi==2.1.1",
+    "charset-normalizer==3.5.2",
+    "coverage==7.17.3",
+    "cryptography==50.0.2",
+    "freezegun==1.5.5",
+    "idna==3.20",
+    "iniconfig==2.3.1",
+    "mock==5.2.0",
+    "nose==1.3.7",
+    "packaging==26.3",
+    "pip==24.0",
+    "pluggy==1.7.0",
+    "pycparser==3.12",
+    "Pygments==2.21.0",
+    "PyJWT==2.15.1",
+    "pytest==9.2.0",
+    "pytest-asyncio==1.5.0",
+    "pytest-cov==7.1.0",
+    "pytest-mock==3.17.0",
+    "python-dateutil==4.0.0",
+    "PyYAML==6.0.3",
+    "requests==2.34.2",
+    "requests-mock==1.12.1",
+    "responses==0.26.3",
+    "setuptools==79.0.1",
+    "typing_extensions==4.16.0",
+    "tzdata==2026.6",
+    "urllib3==2.8.0",
+    "wheel==0.46.3"
+  ],
+  "reference": {
+    "schema": 1,
+    "advisory": {
+      "id": "PYSEC-2022-269",
+      "summary": "",
+      "details": "OAuthLib is an implementation of the OAuth request-signing logic for Python 3.6+. In OAuthLib versions 3.1.1 until 3.2.1, an attacker providing malicious redirect uri can cause denial of service. An attacker can also leverage usage of `uri_validate` functions depending where it is used. OAuthLib applications using OAuth2.0 provider support or use directly `uri_validate` are affected by this issue. Version 3.2.1 contains a patch. There are no known workarounds.",
+      "aliases": [
+        "CVE-2022-36087",
+        "GHSA-3pgj-pg6c-r5p7"
+      ],
+      "published": "2022-09-09T21:15:00Z",
+      "modified": "2023-11-08T04:10:00.371667Z",
+      "severity": null,
+      "cwe_ids": [],
+      "affected": [
+        {
+          "package": "oauthlib",
+          "ranges": [
+            {
+              "type": "GIT",
+              "repo": "https://github.com/oauthlib/oauthlib",
+              "events": [
+                {
+                  "introduced": "0"
+                },
+                {
+                  "fixed": "2e40b412c844ecc4673c3fa3f72181f228bdbacd"
+                }
+              ]
+            },
+            {
+              "type": "ECOSYSTEM",
+              "events": [
+                {
+                  "introduced": "3.1.1"
+                },
+                {
+                  "fixed": "3.2.1"
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "references": [
+        {
+          "type": "WEB",
+          "url": "https://github.com/oauthlib/oauthlib/blob/2b8a44855a51ad5a5b0c348a08c2564a2e197ea2/oauthlib/uri_validate.py"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/oauthlib/oauthlib/releases/tag/v3.2.1"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/oauthlib/oauthlib/blob/d4bafd9f1d0eba3766e933b1ac598cbbf37b8914/oauthlib/oauth2/rfc6749/grant_types/base.py#L232"
+        },
+        {
+          "type": "ADVISORY",
+          "url": "https://github.com/oauthlib/oauthlib/security/advisories/GHSA-3pgj-pg6c-r5p7"
+        },
+        {
+          "type": "FIX",
+          "url": "https://github.com/oauthlib/oauthlib/commit/2e40b412c844ecc4673c3fa3f72181f228bdbacd"
+        }
+      ],
+      "source": "https://api.osv.dev/v1/vulns/PYSEC-2022-269",
+      "related_advisories": [
+        {
+          "id": "GHSA-3pgj-pg6c-r5p7",
+          "summary": "OAuthLib vulnerable to DoS when attacker provides malicious IPV6 URI",
+          "details": "### Impact\n- Attacker providing malicious redirect uri can cause DoS to oauthlib's web application.\n- Attacker can also leverage usage of `uri_validate` functions depending where it is used.\n\n_What kind of vulnerability is it? Who is impacted?_\n\nOauthlib applications using OAuth2.0 provider support or use directly `uri_validate` function.\n\n### Patches\n_Has the problem been patched? What versions should users upgrade to?_\n\nIssue fixed in 3.2.2 release.\n\n### Workarounds\n_Is there a way for users to fix or remediate the vulnerability without upgrading?_\n\nThe `redirect_uri` can be verified in web toolkit (i.e `bottle-oauthlib`, `django-oauth-toolkit`, ...) before oauthlib is called. A sample check if `:` is present to reject the request can prevent the DoS, assuming no port or IPv6 is fundamentally required.\n\n### References\nAttack Vector:\n- Attacker providing malicious redirect uri:\nhttps://github.com/oauthlib/oauthlib/blob/d4bafd9f1d0eba3766e933b1ac598cbbf37b8914/oauthlib/oauth2/rfc6749/grant_types/base.py#L232\n- Vulnerable `uri_validate` functions:\nhttps://github.com/oauthlib/oauthlib/blob/2b8a44855a51ad5a5b0c348a08c2564a2e197ea2/oauthlib/uri_validate.py\n\n### PoC\n```python\nis_absolute_uri(\"http://[:::::::::::::::::::::::::::::::::::::::]/path\")\n```\n\n### Acknowledgement\nSpecial thanks to Sebastian Chnelik - PyUp.io",
+          "source": "https://api.osv.dev/v1/vulns/GHSA-3pgj-pg6c-r5p7"
+        }
+      ],
+      "status": "ok"
+    },
+    "fix_commit": {
+      "status": "ok",
+      "sha": "2e40b412c844ecc4673c3fa3f72181f228bdbacd",
+      "authored_at": "2022-09-09T21:48:14+02:00",
+      "committed_at": "2022-09-09T21:48:14+02:00",
+      "message": "Merge pull request from GHSA-3pgj-pg6c-r5p7\n\nImprove test coverage of IPv6 parsing",
+      "url": "https://github.com/oauthlib/oauthlib/commit/2e40b412c844ecc4673c3fa3f72181f228bdbacd"
+    },
+    "pull_requests": [],
+    "pull_requests_status": "ok",
+    "enriched_at": "2026-11-13T13:47:28+00:00",
+    "note": "Human-written context from OSV and the project's git history. Answer-bearing: never include in model prompts."
+  }
+}

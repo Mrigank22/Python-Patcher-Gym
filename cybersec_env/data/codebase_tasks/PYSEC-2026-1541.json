@@ -1,0 +1,309 @@
+{
+  "id": "PYSEC-2026-1541",
+  "aliases": [
+    "CVE-2024-6825",
+    "GHSA-53gh-p8jc-7rg8"
+  ],
+  "cwes": [
+    "unknown"
+  ],
+  "severity": "CVSS:3.0/AV:N/AC:L/PR:L/UI:N/S:U/C:H/I:H/A:H",
+  "package": "litellm",
+  "repo": {
+    "owner": "berriai",
+    "name": "litellm",
+    "url": "https://github.com/berriai/litellm"
+  },
+  "base_commit": "e6403b717c2707bc8b3b7e790225cbbf640dea6e",
+  "fix_commit": "441c7275ed2715f47650a7c2e525055c804073a9",
+  "python_requires": "",
+  "changed_source_files": [
+    "litellm/proxy/types_utils/utils.py"
+  ],
+  "changed_test_files": [
+    "tests/litellm/proxy/types_utils/test_utils.py"
+  ],
+  "source_patch": "diff --git a/litellm/proxy/types_utils/utils.py b/litellm/proxy/types_utils/utils.py\nindex 788849b..f3dbfda 100644\n--- a/litellm/proxy/types_utils/utils.py\n+++ b/litellm/proxy/types_utils/utils.py\n@@ -14,6 +14,9 @@ def get_instance_fn(value: str, config_file_path: Optional[str] = None) -> Any:\n         module_name = \".\".join(parts[:-1])\n         instance_name = parts[-1]\n \n+        # Security: Check if the module name contains any dangerous modules that can execute arbitrary code\n+        security_checks(module_name=module_name)\n+\n         # If config_file_path is provided, use it to determine the module spec and load the module\n         if config_file_path is not None:\n             directory = os.path.dirname(config_file_path)\n@@ -47,6 +50,35 @@ def get_instance_fn(value: str, config_file_path: Optional[str] = None) -> Any:\n         raise e\n \n \n+def security_checks(\n+    module_name: str,\n+):\n+    \"\"\"\n+    This function checks if the module name contains any dangerous modules that can execute arbitrary code.\n+\n+    Reference: https://huntr.com/bounties/1d98bebb-6cf4-46c9-87c3-d3b1972973b5\n+    \"\"\"\n+    DANGEROUS_MODULES = [\n+        \"os\",\n+        \"sys\",\n+        \"subprocess\",\n+        \"shutil\",\n+        \"socket\",\n+        \"multiprocessing\",\n+        \"threading\",\n+        \"ctypes\",\n+        \"pickle\",\n+        \"marshal\",\n+        \"builtins\",\n+        \"__builtin__\",\n+    ]\n+    # Security: Check if the module name contains any dangerous modules\n+    if any(dangerous in module_name.lower() for dangerous in DANGEROUS_MODULES):\n+        raise ImportError(\n+            f\"Importing from module {module_name} is not allowed for security reasons\"\n+        )\n+\n+\n def validate_custom_validate_return_type(\n     fn: Optional[Callable[..., Any]]\n ) -> Optional[Callable[..., Literal[True]]]:\n",
+  "test_patch": "diff --git a/tests/litellm/proxy/types_utils/test_utils.py b/tests/litellm/proxy/types_utils/test_utils.py\nnew file mode 100644\nindex 0000000..5685489\n--- /dev/null\n+++ b/tests/litellm/proxy/types_utils/test_utils.py\n@@ -0,0 +1,72 @@\n+import json\n+import os\n+import sys\n+\n+import pytest\n+from fastapi.testclient import TestClient\n+\n+from litellm.proxy.types_utils.utils import security_checks\n+\n+sys.path.insert(\n+    0, os.path.abspath(\"../../..\")\n+)  # Adds the parent directory to the system path\n+\n+\n+def test_security_checks_blocks_dangerous_modules():\n+    \"\"\"\n+    Resolves: https://huntr.com/bounties/1d98bebb-6cf4-46c9-87c3-d3b1972973b5\n+\n+    This test checks if the security_checks function correctly blocks the import of dangerous modules.\n+    \"\"\"\n+    dangerous_module = \"/usr/lib/python3/os.system\"\n+    with pytest.raises(ImportError) as exc_info:\n+        security_checks(dangerous_module)\n+\n+    assert \"not allowed for security reasons\" in str(exc_info.value)\n+    assert dangerous_module in str(exc_info.value)\n+\n+\n+def test_security_checks_various_dangerous_modules():\n+    dangerous_modules = [\n+        \"subprocess.run\",\n+        \"socket.socket\",\n+        \"pickle.loads\",\n+        \"marshal.loads\",\n+        \"ctypes.CDLL\",\n+        \"builtins.eval\",\n+        \"__builtin__.exec\",\n+        \"shutil.rmtree\",\n+        \"multiprocessing.Process\",\n+        \"threading.Thread\",\n+    ]\n+\n+    for module in dangerous_modules:\n+        with pytest.raises(ImportError) as exc_info:\n+            security_checks(module)\n+        assert \"not allowed for security reasons\" in str(exc_info.value)\n+        assert module in str(exc_info.value)\n+\n+\n+def test_security_checks_case_insensitive():\n+    # Test that the check is case-insensitive\n+    variations = [\"OS.system\", \"os.System\", \"Os.SyStEm\", \"SUBPROCESS.run\"]\n+\n+    for module in variations:\n+        with pytest.raises(ImportError) as exc_info:\n+            security_checks(module)\n+        assert \"not allowed for security reasons\" in str(exc_info.value)\n+\n+\n+def test_security_checks_nested_paths():\n+    # Test nested paths that contain dangerous modules\n+    nested_paths = [\n+        \"some/path/to/os/system\",\n+        \"myproject/utils/subprocess_wrapper\",\n+        \"lib/helpers/socket_utils\",\n+        \"../../../system/os.py\",\n+    ]\n+\n+    for path in nested_paths:\n+        with pytest.raises(ImportError) as exc_info:\n+            security_checks(path)\n+        assert \"not allowed for security reasons\" in str(exc_info.value)\n",
+  "summary": "LiteLLM Vulnerable to Remote Code Execution (RCE)",
+  "era": "post_cutoff",
+  "verified": true,
+  "instruction": "The package `litellm` has a security vulnerability (unknown). A regression test describing the required secure behaviour has been added to the repository. Modify the package source so the test passes while keeping existing behaviour intact. Do not edit tests.",
+  "f2p_tests": [
+    "tests.litellm.proxy.types_utils.test_utils::test_security_checks_blocks_dangerous_modules",
+    "tests.litellm.proxy.types_utils.test_utils::test_security_checks_case_insensitive",
+    "tests.litellm.proxy.types_utils.test_utils::test_security_checks_nested_paths",
+    "tests.litellm.proxy.types_utils.test_utils::test_security_checks_various_dangerous_modules"
+  ],
+  "p2p_tests": [],
+  "test_files": [
+    "tests/litellm/proxy/types_utils/test_utils.py"
+  ],
+  "python": "3.11",
+  "n_before_pass": 0,
+  "n_after_pass": 4,
+  "stability": {
+    "runs": 3,
+    "f2p_dropped": 0,
+    "p2p_dropped": 0
+  },
+  "pip_freeze": [
+    "aioboto3==12.3.0",
+    "aiobotocore==2.11.2",
+    "aiohappyeyeballs==2.7.1",
+    "aiohttp==3.10.2",
+    "aioitertools==0.13.0",
+    "aiosignal==1.4.0",
+    "annotated-types==0.8.0",
+    "anthropic==0.21.3",
+    "anyio==4.5.0",
+    "APScheduler==3.10.4",
+    "async-generator==1.10",
+    "attrs==26.1.0",
+    "azure-ai-contentsafety==1.0.0",
+    "azure-core==1.41.0",
+    "azure-identity==1.16.1",
+    "azure-storage-blob==12.31.1",
+    "azure-storage-file-datalake==12.15.0",
+    "backoff==2.2.1",
+    "boto3==1.34.34",
+    "botocore==1.34.34",
+    "bytecode==0.19.1",
+    "certifi==2026.10.23",
+    "cffi==2.1.1",
+    "charset-normalizer==3.5.2",
+    "click==8.1.7",
+    "coloredlogs==15.0.1",
+    "cryptography==43.0.1",
+    "ddtrace==2.19.0",
+    "Deprecated==1.3.1",
+    "detect-secrets==1.5.0",
+    "distro==1.9.0",
+    "dnspython==2.9.2",
+    "docstring_parser==0.18.0",
+    "email-validator==2.3.0",
+    "envier==0.6.1",
+    "fastapi==0.115.5",
+    "fastapi-sso==0.16.0",
+    "filelock==4.2.10",
+    "freezegun==1.5.5",
+    "frozenlist==1.8.0",
+    "fsspec==2026.9.0",
+    "google-ai-generativelanguage==0.6.1",
+    "google-api-core==2.30.3",
+    "google-api-python-client==2.202.0",
+    "google-auth==2.62.2",
+    "google-auth-httplib2==0.4.4",
+    "google-cloud-aiplatform==1.47.0",
+    "google-cloud-bigquery==3.30.0",
+    "google-cloud-core==2.8.0",
+    "google-cloud-resource-manager==1.18.0",
+    "google-cloud-storage==2.19.0",
+    "google-crc32c==1.9.0",
+    "google-generativeai==0.5.0",
+    "google-resumable-media==2.11.0",
+    "googleapis-common-protos==1.75.0",
+    "grpc-google-iam-v1==0.14.4",
+    "grpcio==1.85.1",
+    "grpcio-status==1.62.3",
+    "gunicorn==23.0.0",
+    "h11==0.16.0",
+    "hf-xet==1.8.0",
+    "httpcore==1.0.9",
+    "httpcore2==2.16.0",
+    "httplib2==0.32.1",
+    "httpx==0.27.0",
+    "httpx-sse==0.4.3",
+    "httpx2==2.16.0",
+    "huggingface_hub==0.36.2",
+    "humanfriendly==10.0",
+    "idna==3.20",
+    "importlib-metadata==6.8.0",
+    "iniconfig==2.3.1",
+    "isodate==0.7.2",
+    "Jinja2==3.1.6",
+    "jiter==0.19.0",
+    "jmespath==1.1.0",
+    "jsonschema==4.22.0",
+    "jsonschema-specifications==2025.9.1",
+    "langfuse==2.45.0",
+    "lazy-importer==0.1.0",
+    "litellm-proxy-extras==0.1.3",
+    "mangum==0.17.0",
+    "MarkupSafe==3.0.4",
+    "mcp==1.5.0",
+    "ml-dtypes==0.4.1",
+    "mock==5.2.0",
+    "msal==1.39.0",
+    "msal-extensions==1.3.1",
+    "multidict==6.9.1",
+    "nodeenv==1.12.0",
+    "nose==1.3.7",
+    "numpy==1.26.4",
+    "oauthlib==4.0.1",
+    "openai==1.68.2",
+    "opentelemetry-api==1.25.0",
+    "opentelemetry-exporter-otlp==1.25.0",
+    "opentelemetry-exporter-otlp-proto-common==1.25.0",
+    "opentelemetry-exporter-otlp-proto-grpc==1.25.0",
+    "opentelemetry-exporter-otlp-proto-http==1.25.0",
+    "opentelemetry-proto==1.25.0",
+    "opentelemetry-sdk==1.25.0",
+    "opentelemetry-semantic-conventions==0.46b0",
+    "orjson==3.10.12",
+    "packaging==26.3",
+    "pillow==11.0.0",
+    "pip==24.0",
+    "pluggy==1.7.0",
+    "prisma==0.11.0",
+    "prometheus_client==0.20.0",
+    "propcache==0.5.4",
+    "proto-plus==1.28.2",
+    "protobuf==4.25.9",
+    "pyasn1==0.6.5",
+    "pyasn1_modules==0.4.2",
+    "pycparser==3.12",
+    "pydantic==2.10.2",
+    "pydantic-settings==2.15.0",
+    "pydantic_core==2.27.1",
+    "Pygments==2.21.0",
+    "PyJWT==2.9.0",
+    "PyNaCl==1.5.0",
+    "pyparsing==3.3.3",
+    "pytest==9.2.0",
+    "pytest-asyncio==1.5.0",
+    "pytest-mock==3.17.0",
+    "python-dateutil==2.9.0.post0",
+    "python-dotenv==1.0.0",
+    "python-multipart==0.0.18",
+    "python-ulid==3.2.1",
+    "pytz==2026.6",
+    "PyYAML==6.0.2",
+    "redis==5.2.1",
+    "redisvl==0.4.1",
+    "referencing==0.37.0",
+    "regex==2026.11.9",
+    "requests==2.34.2",
+    "requests-mock==1.12.1",
+    "responses==0.26.3",
+    "rpds-py==2026.9.1",
+    "s3transfer==0.10.4",
+    "sentry-sdk==2.21.0",
+    "setuptools==79.0.1",
+    "shapely==2.2.0",
+    "six==1.17.0",
+    "sniffio==1.3.1",
+    "sse-starlette==2.1.3",
+    "starlette==0.41.3",
+    "tabulate==0.9.0",
+    "tenacity==8.2.3",
+    "tiktoken==0.8.0",
+    "tokenizers==0.20.2",
+    "tomlkit==0.15.2",
+    "tqdm==4.70.1",
+    "truststore==0.10.5",
+    "typing-inspection==0.4.5",
+    "typing_extensions==4.16.0",
+    "tzdata==2025.1",
+    "tzlocal==5.4.5",
+    "uritemplate==4.2.0",
+    "urllib3==2.0.7",
+    "uvicorn==0.29.0",
+    "uvloop==0.21.0",
+    "websockets==13.1",
+    "wheel==0.46.3",
+    "wrapt==1.17.3",
+    "xmltodict==1.0.4",
+    "yarl==1.25.1",
+    "zipp==4.1.2"
+  ],
+  "reference": {
+    "schema": 1,
+    "advisory": {
+      "id": "PYSEC-2026-1541",
+      "summary": "LiteLLM Vulnerable to Remote Code Execution (RCE)",
+      "details": "BerriAI/litellm version 1.40.12 contains a vulnerability that allows remote code execution. The issue exists in the handling of the 'post_call_rules' configuration, where a callback function can be added. The provided value is split at the final '.' mark, with the last part considered the function name and the remaining part appended with the '.py' extension and imported. This allows an attacker to set a system method, such as 'os.system', as a callback, enabling the execution of arbitrary commands when a chat response is processed.",
+      "aliases": [
+        "CVE-2024-6825",
+        "GHSA-53gh-p8jc-7rg8"
+      ],
+      "published": "2026-07-07T14:34:54.867610Z",
+      "modified": "2026-07-07T17:46:52.152742975Z",
+      "severity": null,
+      "cwe_ids": [],
+      "affected": [
+        {
+          "package": "litellm",
+          "ranges": [
+            {
+              "type": "ECOSYSTEM",
+              "events": [
+                {
+                  "introduced": "1.40.3.dev2"
+                },
+                {
+                  "last_affected": "1.40.12"
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "references": [
+        {
+          "type": "ADVISORY",
+          "url": "https://nvd.nist.gov/vuln/detail/CVE-2024-6825"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/berriai/litellm/commit/441c7275ed2715f47650a7c2e525055c804073a9"
+        },
+        {
+          "type": "PACKAGE",
+          "url": "https://github.com/BerriAI/litellm"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/BerriAI/litellm/blob/056913fd7049923a106130b02d7c29e7f312beec/litellm/utils.py#L2818"
+        },
+        {
+          "type": "WEB",
+          "url": "https://huntr.com/bounties/1d98bebb-6cf4-46c9-87c3-d3b1972973b5"
+        },
+        {
+          "type": "PACKAGE",
+          "url": "https://pypi.org/project/litellm"
+        },
+        {
+          "type": "ADVISORY",
+          "url": "https://github.com/advisories/GHSA-53gh-p8jc-7rg8"
+        }
+      ],
+      "source": "https://api.osv.dev/v1/vulns/PYSEC-2026-1541",
+      "related_advisories": [],
+      "status": "ok"
+    },
+    "fix_commit": {
+      "status": "ok",
+      "sha": "441c7275ed2715f47650a7c2e525055c804073a9",
+      "authored_at": "2025-04-08T13:55:37-07:00",
+      "committed_at": "2025-04-08T13:55:37-07:00",
+      "message": "test fix post call rules (#9826)",
+      "url": "https://github.com/berriai/litellm/commit/441c7275ed2715f47650a7c2e525055c804073a9"
+    },
+    "pull_requests": [
+      {
+        "status": "ok",
+        "number": 9826,
+        "url": "https://github.com/berriai/litellm/pull/9826",
+        "title": "[Security Fix CVE-2024-6825] Fix remote code execution in post call rules ",
+        "body": "## [Security Fix CVE-2024-6825] Fix remote code execution in post call rules \r\n\r\nFixed a security vulnerability where malicious actors could execute arbitrary code through callback function configurations. The vulnerability existed in the dynamic module loading functionality. \r\n\r\n### Key Changes:\r\n- Added strict security validation for module imports\r\n- Implemented a blocklist of dangerous modules (os, sys, subprocess, etc.)\r\n- Added security_checks() function to validate module names against a predefined list of dangerous modules\r\n\r\n\r\n### Alternative patches/solutions considered:\r\nWe considered implementing a whitelist approach for allowed modules/callbacks file paths (eg. only accept callbacks from `litellm_callbacks/`  but decided against it since this would require many litellm users to rename their existing callback files, causing significant disruption to existing implementations\r\n\r\n### Security Impact:\r\nThis fix prevents attackers from:\r\n- Loading system modules that could enable arbitrary code execution\r\n- Accessing dangerous built-in Python functionality\r\n- Executing system commands through callback configurations\r\n\r\n<!-- e.g. \"Implement user authentication feature\" -->\r\n\r\n## Relevant issues\r\n\r\n<!-- e.g. \"Fixes #000\" -->\r\n\r\n## Pre-Submission checklist\r\n\r\n**Please complete all items before asking a LiteLLM maintainer to review your PR**\r\n\r\n- [x] I have Added testing in the [`tests/litellm/`](https://github.com/BerriAI/litellm/tree/main/tests/litellm) directory, **Adding at least 1 test is a hard requirement** - [see details](https://docs.litellm.ai/docs/extras/contributing_code)\r\n- [x] I have added a screenshot of my new test passing locally \r\n- [x] My PR passes all unit tests on (`make test-unit`)[https://docs.litellm.ai/docs/extras/contributing_code]\r\n- [x] My PR's scope is as isolated as possible, it only solves 1 specific problem\r\n\r\n\r\n## Type\r\n\r\n<!-- Select the type of Pull Request -->\r\n<!-- Keep only the necessary ones -->\r\n\r\n🆕 New Feature\r\n✅ Test\r\n\r\n## Changes\r\n\r\n\r\n",
+        "merged_at": "2025-04-08T20:55:37Z",
+        "merge_commit_sha": "441c7275ed2715f47650a7c2e525055c804073a9"
+      }
+    ],
+    "pull_requests_status": "ok",
+    "enriched_at": "2026-11-14T09:10:25+00:00",
+    "note": "Human-written context from OSV and the project's git history. Answer-bearing: never include in model prompts."
+  }
+}

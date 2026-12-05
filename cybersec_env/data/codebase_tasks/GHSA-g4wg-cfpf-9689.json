@@ -1,0 +1,175 @@
+{
+  "id": "GHSA-g4wg-cfpf-9689",
+  "aliases": [
+    "CVE-2023-3674",
+    "PYSEC-2023-128"
+  ],
+  "cwes": [
+    "CWE-1283"
+  ],
+  "severity": "MODERATE",
+  "package": "keylime",
+  "repo": {
+    "owner": "keylime",
+    "name": "keylime",
+    "url": "https://github.com/keylime/keylime"
+  },
+  "base_commit": "7d8765b10ee9e0c62a48abf18dfd4c50bad23f12",
+  "fix_commit": "95ce3d86bd2c53009108ffda2dcf553312d733db",
+  "python_requires": "",
+  "changed_source_files": [
+    "keylime/tpm/tpm_util.py"
+  ],
+  "changed_test_files": [
+    "keylime/tpm/tpm_util_test.py"
+  ],
+  "source_patch": "diff --git a/keylime/tpm/tpm_util.py b/keylime/tpm/tpm_util.py\nindex a0666de..30ad707 100644\n--- a/keylime/tpm/tpm_util.py\n+++ b/keylime/tpm/tpm_util.py\n@@ -3,7 +3,6 @@ import string\n import struct\n from typing import Any, Dict, List, Optional, Tuple, Union\n \n-from cryptography.exceptions import InvalidSignature\n from cryptography.hazmat import backends\n from cryptography.hazmat.primitives import hashes, hmac, serialization\n from cryptography.hazmat.primitives.asymmetric import ec, padding\n@@ -155,10 +154,7 @@ def checkquote(\n     digest.update(quoteblob)\n     quote_digest = digest.finalize()\n \n-    try:\n-        verify(pubkey, signature, quote_digest, hashfunc)\n-    except InvalidSignature:\n-        logger.error(\"Invalid quote signature!\")\n+    verify(pubkey, signature, quote_digest, hashfunc)\n \n     # Check that reported nonce is expected one\n     retDict = tpm2_objects.unmarshal_tpms_attest(quoteblob)\n",
+  "test_patch": "diff --git a/keylime/tpm/tpm_util_test.py b/keylime/tpm/tpm_util_test.py\nindex aaf16cd..2c73997 100644\n--- a/keylime/tpm/tpm_util_test.py\n+++ b/keylime/tpm/tpm_util_test.py\n@@ -2,6 +2,7 @@ import base64\n import unittest\n from unittest import mock\n \n+from cryptography.exceptions import InvalidSignature\n from cryptography.hazmat.primitives.asymmetric.ec import (\n     SECP256R1,\n     EllipticCurve,\n@@ -60,6 +61,26 @@ class TestTpmUtil(unittest.TestCase):\n         except Exception as e:\n             self.fail(f\"checkquote failed with {e}\")\n \n+        # test bad input\n+        bad_quoteblob = bytearray(quoteblob)\n+        bad_quoteblob[5] ^= 0x1\n+        with self.assertRaises(InvalidSignature):\n+            checkquote(aikblob, nonce, sigblob, bad_quoteblob, pcrblob, \"sha256\")\n+\n+        l = list(nonce)\n+        l[0] = \"a\"\n+        bad_nonce = \"\".join(l)\n+        with self.assertRaises(Exception):\n+            checkquote(aikblob, bad_nonce, sigblob, quoteblob, pcrblob, \"sha256\")\n+\n+        bad_pcrblob = bytearray(pcrblob)\n+        bad_pcrblob[5] ^= 0x1\n+        with self.assertRaises(Exception):\n+            checkquote(aikblob, nonce, sigblob, quoteblob, bad_pcrblob, \"sha256\")\n+\n+        with self.assertRaises(ValueError):\n+            checkquote(aikblob, nonce, sigblob, quoteblob, pcrblob, \"sha1\")\n+\n     @staticmethod\n     def not_random(numbytes: int) -> bytes:\n         return b\"\\x12\" * numbytes\n",
+  "summary": "keylime fails to flag device as untrusted when signature does not validate",
+  "era": "recent",
+  "verified": true,
+  "instruction": "The package `keylime` has a security vulnerability (CWE-1283). A regression test describing the required secure behaviour has been added to the repository. Modify the package source so the test passes while keeping existing behaviour intact. Do not edit tests.",
+  "f2p_tests": [
+    "keylime.tpm.tpm_util_test.TestTpmUtil::test_checkquote"
+  ],
+  "p2p_tests": [
+    "keylime.tpm.tpm_util_test.TestTpmUtil::test_makecredential"
+  ],
+  "test_files": [
+    "keylime/tpm/tpm_util_test.py"
+  ],
+  "python": "3.11",
+  "n_before_pass": 1,
+  "n_after_pass": 2,
+  "stability": {
+    "runs": 3,
+    "f2p_dropped": 0,
+    "p2p_dropped": 0
+  },
+  "pip_freeze": [
+    "alembic==1.20.1",
+    "attrs==26.1.0",
+    "certifi==2026.10.23",
+    "cffi==2.1.1",
+    "charset-normalizer==3.5.2",
+    "cryptography==50.0.2",
+    "freezegun==1.5.5",
+    "idna==3.20",
+    "iniconfig==2.3.1",
+    "Jinja2==3.1.6",
+    "jsonschema==4.26.0",
+    "jsonschema-specifications==2025.9.1",
+    "lark==1.3.1",
+    "Mako==1.4.3",
+    "MarkupSafe==3.0.4",
+    "mock==5.2.0",
+    "nose==1.3.7",
+    "packaging==26.3",
+    "pip==24.0",
+    "pluggy==1.7.0",
+    "psutil==7.2.2",
+    "pyasn1==0.6.5",
+    "pyasn1_modules==0.4.2",
+    "pycparser==3.12",
+    "Pygments==2.21.0",
+    "pytest==9.2.0",
+    "pytest-asyncio==1.5.0",
+    "pytest-mock==3.17.0",
+    "python-dateutil==4.0.0",
+    "PyYAML==6.0.3",
+    "pyzmq==27.3.0",
+    "referencing==0.37.0",
+    "requests==2.34.2",
+    "requests-mock==1.12.1",
+    "responses==0.26.3",
+    "rpds-py==2026.9.1",
+    "setuptools==79.0.1",
+    "SQLAlchemy==2.1.8",
+    "tornado==6.6.1",
+    "typing_extensions==4.16.0",
+    "tzdata==2026.6",
+    "urllib3==2.8.0",
+    "wheel==0.46.3"
+  ],
+  "reference": {
+    "schema": 1,
+    "advisory": {
+      "id": "GHSA-g4wg-cfpf-9689",
+      "summary": "keylime fails to flag device as untrusted when signature does not validate",
+      "details": "A flaw was found in the keylime attestation verifier, which fails to flag a device's submitted TPM quote as faulty when the quote's signature does not validate for some reason. Instead, it will only emit an error in the log without flagging the device as untrusted.",
+      "aliases": [
+        "CVE-2023-3674",
+        "PYSEC-2023-128"
+      ],
+      "published": "2023-07-19T21:30:23Z",
+      "modified": "2025-02-15T05:25:51.153424Z",
+      "severity": "MODERATE",
+      "cwe_ids": [
+        "CWE-1283"
+      ],
+      "affected": [
+        {
+          "package": "keylime",
+          "ranges": [
+            {
+              "type": "ECOSYSTEM",
+              "events": [
+                {
+                  "introduced": "0"
+                },
+                {
+                  "fixed": "7.2.5"
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "references": [
+        {
+          "type": "ADVISORY",
+          "url": "https://nvd.nist.gov/vuln/detail/CVE-2023-3674"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/keylime/keylime/commit/95ce3d86bd2c53009108ffda2dcf553312d733db"
+        },
+        {
+          "type": "WEB",
+          "url": "https://access.redhat.com/errata/RHSA-2024:1139"
+        },
+        {
+          "type": "WEB",
+          "url": "https://access.redhat.com/security/cve/CVE-2023-3674"
+        },
+        {
+          "type": "WEB",
+          "url": "https://bugzilla.redhat.com/show_bug.cgi?id=2222903"
+        },
+        {
+          "type": "PACKAGE",
+          "url": "https://github.com/keylime/keylime"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/pypa/advisory-database/tree/main/vulns/keylime/PYSEC-2023-128.yaml"
+        }
+      ],
+      "source": "https://api.osv.dev/v1/vulns/GHSA-g4wg-cfpf-9689",
+      "related_advisories": [],
+      "status": "ok"
+    },
+    "fix_commit": {
+      "status": "ok",
+      "sha": "95ce3d86bd2c53009108ffda2dcf553312d733db",
+      "authored_at": "2023-07-11T18:03:28-04:00",
+      "committed_at": "2023-07-12T10:58:57-04:00",
+      "message": "tpm_util: Replace a logger.error with an Exception in case of invalid signature\n\nThis fixes a possibly severe issue in 7.2.5 & 7.3.0.\n\nSigned-off-by: Stefan Berger <<email>>",
+      "url": "https://github.com/keylime/keylime/commit/95ce3d86bd2c53009108ffda2dcf553312d733db"
+    },
+    "pull_requests": [],
+    "pull_requests_status": "ok",
+    "enriched_at": "2026-11-13T20:01:01+00:00",
+    "note": "Human-written context from OSV and the project's git history. Answer-bearing: never include in model prompts."
+  }
+}

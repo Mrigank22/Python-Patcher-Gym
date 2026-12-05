@@ -1,0 +1,226 @@
+{
+  "id": "GHSA-647r-72hf-4vmh",
+  "aliases": [
+    "CVE-2026-10692",
+    "PYSEC-2026-2421"
+  ],
+  "cwes": [
+    "CWE-400"
+  ],
+  "severity": "LOW",
+  "package": "code-index-mcp",
+  "repo": {
+    "owner": "johnhuang316",
+    "name": "code-index-mcp",
+    "url": "https://github.com/johnhuang316/code-index-mcp"
+  },
+  "base_commit": "c45e9396f8ddc0054fd2619809136c75864ad126",
+  "fix_commit": "25bc02fac74051ddae15ce79e952f00211b1ea6b",
+  "python_requires": ">=3.10",
+  "changed_source_files": [
+    "src/code_index_mcp/search/ag.py",
+    "src/code_index_mcp/search/base.py",
+    "src/code_index_mcp/search/basic.py",
+    "src/code_index_mcp/search/grep.py",
+    "src/code_index_mcp/search/ripgrep.py",
+    "src/code_index_mcp/search/ugrep.py",
+    "src/code_index_mcp/server.py",
+    "src/code_index_mcp/services/search_service.py",
+    "src/code_index_mcp/utils/validation.py"
+  ],
+  "changed_test_files": [
+    "tests/search/test_search_filters.py",
+    "tests/search/test_search_service_regex_mode.py",
+    "tests/test_server_search_code_advanced_signature.py"
+  ],
+  "source_patch": "diff --git a/src/code_index_mcp/search/ag.py b/src/code_index_mcp/search/ag.py\nindex 2810e91..567f5a1 100644\n--- a/src/code_index_mcp/search/ag.py\n+++ b/src/code_index_mcp/search/ag.py\n@@ -5,7 +5,7 @@ import shutil\n import subprocess\n from typing import Dict, List, Optional, Tuple\n \n-from .base import SearchStrategy, parse_search_output, create_word_boundary_pattern, is_safe_regex_pattern\n+from .base import SearchStrategy, parse_search_output, create_word_boundary_pattern\n \n class AgStrategy(SearchStrategy):\n     \"\"\"Search strategy using 'The Silver Searcher' (ag) command-line tool.\"\"\"\n@@ -51,15 +51,10 @@ class AgStrategy(SearchStrategy):\n         # Prepare search pattern\n         search_pattern = pattern\n         \n-        if regex:\n-            # Use regex mode - check for safety first\n-            if not is_safe_regex_pattern(pattern):\n-                raise ValueError(f\"Potentially unsafe regex pattern: {pattern}\")\n-            # Don't add --literal, use regex mode\n-        elif fuzzy:\n+        if fuzzy:\n             # Use word boundary pattern for partial matching\n             search_pattern = create_word_boundary_pattern(pattern)\n-        else:\n+        elif not regex:\n             # Use literal string search\n             cmd.append('--literal')\n \ndiff --git a/src/code_index_mcp/search/base.py b/src/code_index_mcp/search/base.py\nindex 274cb7d..8622c63 100644\n--- a/src/code_index_mcp/search/base.py\n+++ b/src/code_index_mcp/search/base.py\n@@ -119,59 +119,6 @@ def create_word_boundary_pattern(pattern: str) -> str:\n         boundary_pattern = f\"\\\\b{escaped}\\\\b\"\n     \n     return boundary_pattern\n-\n-\n-def is_safe_regex_pattern(pattern: str) -> bool:\n-    \"\"\"\n-    Check if a pattern appears to be a safe regex pattern.\n-    \n-    Args:\n-        pattern: The search pattern to check\n-        \n-    Returns:\n-        True if the pattern looks like a safe regex, False otherwise\n-    \"\"\"\n-    # Strong indicators of regex intent\n-    strong_regex_indicators = ['|', '(', ')', '[', ']', '^', '$']\n-    \n-    # Weaker indicators that need context\n-    weak_regex_indicators = ['.', '*', '+', '?']\n-    \n-    # Check for strong regex indicators\n-    has_strong_regex = any(char in pattern for char in strong_regex_indicators)\n-    \n-    # Check for weak indicators with context\n-    has_weak_regex = any(char in pattern for char in weak_regex_indicators)\n-    \n-    # If has strong indicators, likely regex\n-    if has_strong_regex:\n-        # Still check for dangerous patterns\n-        dangerous_patterns = [\n-            r'(.+)+',  # Nested quantifiers\n-            r'(.*)*',  # Nested stars\n-            r'(.{0,})+',  # Potential ReDoS patterns\n-        ]\n-        \n-        has_dangerous_patterns = any(dangerous in pattern for dangerous in dangerous_patterns)\n-        return not has_dangerous_patterns\n-    \n-    # If only weak indicators, need more context\n-    if has_weak_regex:\n-        # Patterns like \".*\", \".+\", \"file.*py\" look like regex\n-        # But \"file.txt\", \"test.py\" look like literal filenames\n-        regex_like_patterns = [\n-            r'\\.\\*',  # .*\n-            r'\\.\\+',  # .+\n-            r'\\.\\w*\\*',  # .something*\n-            r'\\*\\.',  # *.\n-            r'\\w+\\.\\*\\w*',  # word.*word\n-        ]\n-        \n-        return any(re.search(regex_pattern, pattern) for regex_pattern in regex_like_patterns)\n-    \n-    return False\n-\n-\n class SearchStrategy(ABC):\n     \"\"\"\n     Abstract base class for a search strategy.\ndiff --git a/src/code_index_mcp/search/basic.py b/src/code_index_mcp/search/basic.py\nindex 7603979..84a610f 100644\n--- a/src/code_index_mcp/search/basic.py\n+++ b/src/code_index_mcp/search/basic.py\n@@ -7,7 +7,7 @@ import re\n from pathlib import Path\n from typing import Dict, List, Optional, Tuple\n \n-from .base import SearchStrategy, create_word_boundary_pattern, is_safe_regex_pattern\n+from .base import SearchStrategy, create_word_boundary_pattern\n \n class BasicSearchStrategy(SearchStrategy):\n     \"\"\"\n@@ -15,7 +15,8 @@ class BasicSearchStrategy(SearchStrategy):\n \n     This strategy iterates through files and lines manually. It's a fallback\n     for when no advanced command-line search tools are available.\n-    It does not support context lines.\n+    It supports literal and fuzzy matching only.\n+    It does not support context lines or regex mode.\n     \"\"\"\n \n     @property\n@@ -52,7 +53,9 @@ class BasicSearchStrategy(SearchStrategy):\n         \"\"\"\n         Execute a basic, line-by-line search.\n \n-        Note: This implementation does not support context_lines.\n+        Note: This implementation supports literal and fuzzy matching only.\n+        It does not support context_lines or regex mode.\n+\n         Args:\n             pattern: The search pattern\n             base_path: Directory to search in\n@@ -60,19 +63,20 @@ class BasicSearchStrategy(SearchStrategy):\n             context_lines: Number of context lines (not supported)\n             file_pattern: File pattern to filter\n             fuzzy: Enable word boundary matching\n-            regex: Enable regex pattern matching\n+            regex: Request regex matching (rejected for the basic strategy)\n         \"\"\"\n         results: Dict[str, List[Tuple[int, str]]] = {}\n+\n+        if regex:\n+            raise ValueError(\n+                \"Regex mode requires an external search tool; \"\n+                \"basic search only supports literal and fuzzy matching\"\n+            )\n         \n         flags = 0 if case_sensitive else re.IGNORECASE\n         \n         try:\n-            if regex:\n-                # Use regex mode - check for safety first\n-                if not is_safe_regex_pattern(pattern):\n-                    raise ValueError(f\"Potentially unsafe regex pattern: {pattern}\")\n-                search_regex = re.compile(pattern, flags)\n-            elif fuzzy:\n+            if fuzzy:\n                 # Use word boundary pattern for partial matching\n                 search_pattern = create_word_boundary_pattern(pattern)\n                 search_regex = re.compile(search_pattern, flags)\n@@ -80,7 +84,7 @@ class BasicSearchStrategy(SearchStrategy):\n                 # Use literal string search\n                 search_regex = re.compile(re.escape(pattern), flags)\n         except re.error as e:\n-            raise ValueError(f\"Invalid regex pattern: {pattern}, error: {e}\")\n+            raise ValueError(f\"Invalid search pattern: {pattern}, error: {e}\")\n \n         file_filter = getattr(self, 'file_filter', None)\n         base = Path(base_path)\ndiff --git a/src/code_index_mcp/search/grep.py b/src/code_index_mcp/search/grep.py\nindex 3c6dfd7..4211b52 100644\n--- a/src/code_index_mcp/search/grep.py\n+++ b/src/code_index_mcp/search/grep.py\n@@ -5,7 +5,7 @@ import shutil\n import subprocess\n from typing import Dict, List, Optional, Tuple\n \n-from .base import SearchStrategy, parse_search_output, create_word_boundary_pattern, is_safe_regex_pattern\n+from .base import SearchStrategy, parse_search_output, create_word_boundary_pattern\n \n class GrepStrategy(SearchStrategy):\n     \"\"\"\n@@ -53,22 +53,14 @@ class GrepStrategy(SearchStrategy):\n         search_pattern = pattern\n         \n         if regex:\n-            # Use regex mode - check for safety first\n-            if not is_safe_regex_pattern(pattern):\n-                raise ValueError(f\"Potentially unsafe regex pattern: {pattern}\")\n             cmd.append('-E')  # Extended Regular Expressions\n         elif fuzzy:\n             # Use word boundary pattern for partial matching\n             search_pattern = create_word_boundary_pattern(pattern)\n             cmd.append('-E')  # Extended Regular Expressions\n         else:\n-            # Auto-detect if pattern looks like a safe regex\n-            if is_safe_regex_pattern(pattern):\n-                # Pattern contains regex chars, use extended regex mode\n-                cmd.append('-E')\n-            else:\n-                # Use literal string search\n-                cmd.append('-F')\n+            # Regex is explicit; default searches are literal.\n+            cmd.append('-F')\n \n         if not case_sensitive:\n             cmd.append('-i')\ndiff --git a/src/code_index_mcp/search/ripgrep.py b/src/code_index_mcp/search/ripgrep.py\nindex c36b0e0..4e71c5b 100644\n--- a/src/code_index_mcp/search/ripgrep.py\n+++ b/src/code_index_mcp/search/ripgrep.py\n@@ -5,7 +5,7 @@ import shutil\n import subprocess\n from typing import Dict, List, Optional, Tuple\n \n-from .base import SearchStrategy, parse_search_output, create_word_boundary_pattern, is_safe_regex_pattern\n+from .base import SearchStrategy, parse_search_output, create_word_boundary_pattern\n \n class RipgrepStrategy(SearchStrategy):\n     \"\"\"Search strategy using the 'ripgrep' (rg) command-line tool.\"\"\"\n@@ -49,15 +49,10 @@ class RipgrepStrategy(SearchStrategy):\n         # Prepare search pattern\n         search_pattern = pattern\n         \n-        if regex:\n-            # Use regex mode - check for safety first\n-            if not is_safe_regex_pattern(pattern):\n-                raise ValueError(f\"Potentially unsafe regex pattern: {pattern}\")\n-            # Don't add --fixed-strings, use regex mode\n-        elif fuzzy:\n+        if fuzzy:\n             # Use word boundary pattern for partial matching\n             search_pattern = create_word_boundary_pattern(pattern)\n-        else:\n+        elif not regex:\n             # Use literal string search\n             cmd.append('--fixed-strings')\n \ndiff --git a/src/code_index_mcp/search/ugrep.py b/src/code_index_mcp/search/ugrep.py\nindex a1176ae..71d018c 100644\n--- a/src/code_index_mcp/search/ugrep.py\n+++ b/src/code_index_mcp/search/ugrep.py\n@@ -5,7 +5,7 @@ import shutil\n import subprocess\n from typing import Dict, List, Optional, Tuple\n \n-from .base import SearchStrategy, parse_search_output, create_word_boundary_pattern, is_safe_regex_pattern\n+from .base import SearchStrategy, parse_search_output, create_word_boundary_pattern\n \n class UgrepStrategy(SearchStrategy):\n     \"\"\"Search strategy using the 'ugrep' (ug) command-line tool.\"\"\"\n@@ -49,12 +49,7 @@ class UgrepStrategy(SearchStrategy):\n         if fuzzy:\n             # ugrep has native fuzzy search support\n             cmd.append('--fuzzy')\n-        elif regex:\n-            # Use regex mode - check for safety first\n-            if not is_safe_regex_pattern(pattern):\n-                raise ValueError(f\"Potentially unsafe regex pattern: {pattern}\")\n-            # Don't add --fixed-strings, use regex mode\n-        else:\n+        elif not regex:\n             # Use literal string search\n             cmd.append('--fixed-strings')\n \ndiff --git a/src/code_index_mcp/server.py b/src/code_index_mcp/server.py\nindex 2d2983f..20449c8 100644\n--- a/src/code_index_mcp/server.py\n+++ b/src/code_index_mcp/server.py\n@@ -285,15 +285,16 @@ def search_code_advanced(\n     ctx: Context,\n     case_sensitive: bool = True,\n     context_lines: int = 0,\n-    file_pattern: str = None,\n+    file_pattern: str | None = None,\n     fuzzy: bool = False,\n-    regex: bool = None,\n+    regex: bool | None = None,\n     start_index: int = 0,\n     max_results: int | None = 10,\n ) -> dict[str, Any]:\n     \"\"\"\n Search for code pattern with pagination. Auto-selects best search tool (ugrep/ripgrep/ag/grep).\n-Supports glob file_pattern (e.g., \"*.py\"), regex patterns, and fuzzy matching (ugrep only).\n+Supports glob file_pattern (e.g., \"*.py\"), explicit regex mode, and fuzzy matching (ugrep only).\n+Regex matching requires passing regex=True and may require an external search tool.\n \"\"\"\n     return SearchService(ctx).search_code(\n         pattern=pattern,\ndiff --git a/src/code_index_mcp/services/search_service.py b/src/code_index_mcp/services/search_service.py\nindex 151843e..d6e36d9 100644\n--- a/src/code_index_mcp/services/search_service.py\n+++ b/src/code_index_mcp/services/search_service.py\n@@ -10,7 +10,6 @@ from typing import Any, Dict, List, Optional, Tuple\n \n from .base_service import BaseService\n from ..utils import FileFilter, ResponseFormatter, ValidationHelper\n-from ..search.base import is_safe_regex_pattern\n \n \n class SearchService(BaseService):\n@@ -35,7 +34,7 @@ class SearchService(BaseService):\n         self._require_project_setup()\n \n         if regex is None:\n-            regex = is_safe_regex_pattern(pattern)\n+            regex = False\n \n         error = ValidationHelper.validate_search_pattern(pattern, regex)\n         if error:\n@@ -57,6 +56,12 @@ class SearchService(BaseService):\n         if not strategy:\n             raise ValueError(\"No search strategies available\")\n \n+        if regex and getattr(strategy, 'name', '').lower() == 'basic':\n+            raise ValueError(\n+                \"Regex mode requires an external search tool; \"\n+                \"basic search only supports literal and fuzzy matching\"\n+            )\n+\n         self._configure_strategy(strategy)\n \n         try:\n@@ -100,11 +105,13 @@ class SearchService(BaseService):\n             return {\"error\": \"Settings not available\"}\n \n         config = self.settings.get_search_tools_config()\n+        available_tools = config.get('available_tools', [])\n+        supports_regex = any(tool.lower() != 'basic' for tool in available_tools)\n \n         capabilities = {\n-            \"available_tools\": config.get('available_tools', []),\n+            \"available_tools\": available_tools,\n             \"preferred_tool\": config.get('preferred_tool', 'basic'),\n-            \"supports_regex\": True,\n+            \"supports_regex\": supports_regex,\n             \"supports_fuzzy\": True,\n             \"supports_case_sensitivity\": True,\n             \"supports_context_lines\": True,\ndiff --git a/src/code_index_mcp/utils/validation.py b/src/code_index_mcp/utils/validation.py\nindex 8c4fe87..90496ee 100644\n--- a/src/code_index_mcp/utils/validation.py\n+++ b/src/code_index_mcp/utils/validation.py\n@@ -138,7 +138,6 @@ class ValidationHelper:\n             return \"Search pattern cannot be empty\"\n \n         if regex:\n-            # Basic regex validation - check for potentially dangerous patterns\n             try:\n                 re.compile(pattern)\n             except re.error as e:\n@@ -147,18 +146,6 @@ class ValidationHelper:\n                     \"If you intended a literal search, pass regex=False.\"\n                 )\n \n-            # Check for potentially expensive regex patterns (basic ReDoS protection)\n-            dangerous_patterns = [\n-                r'\\(\\?\\=.*\\)\\+',  # Positive lookahead with quantifier\n-                r'\\(\\?\\!.*\\)\\+',  # Negative lookahead with quantifier\n-                r'\\(\\?\\<\\=.*\\)\\+',  # Positive lookbehind with quantifier\n-                r'\\(\\?\\<\\!.*\\)\\+',  # Negative lookbehind with quantifier\n-            ]\n-\n-            for dangerous in dangerous_patterns:\n-                if re.search(dangerous, pattern):\n-                    return \"Potentially dangerous regex pattern detected\"\n-\n         return None\n \n     @staticmethod\n",
+  "test_patch": "diff --git a/tests/search/test_search_filters.py b/tests/search/test_search_filters.py\nindex 787461d..04e4817 100644\n--- a/tests/search/test_search_filters.py\n+++ b/tests/search/test_search_filters.py\n@@ -5,12 +5,15 @@ from unittest.mock import patch\n from pathlib import Path as _TestPath\n import sys\n \n+import pytest\n+\n ROOT = _TestPath(__file__).resolve().parents[2]\n SRC_PATH = ROOT / 'src'\n if str(SRC_PATH) not in sys.path:\n     sys.path.insert(0, str(SRC_PATH))\n \n from code_index_mcp.search.basic import BasicSearchStrategy\n+from code_index_mcp.search.grep import GrepStrategy\n from code_index_mcp.search.ripgrep import RipgrepStrategy\n from code_index_mcp.utils.file_filter import FileFilter\n \n@@ -37,6 +40,16 @@ def test_basic_strategy_skips_excluded_directories(tmp_path):\n     assert excluded_path not in results\n \n \n+def test_basic_strategy_rejects_regex_mode_without_external_tool(tmp_path):\n+    test_file = tmp_path / \"app.py\"\n+    test_file.write_text(\"hello world\\n\")\n+\n+    strategy = BasicSearchStrategy()\n+\n+    with pytest.raises(ValueError, match=\"external search tool\"):\n+        strategy.search(\"hello.*world\", str(tmp_path), regex=True)\n+\n+\n @patch(\"code_index_mcp.search.ripgrep.subprocess.run\")\n def test_ripgrep_strategy_adds_exclude_globs(mock_run, tmp_path):\n     mock_run.return_value = SimpleNamespace(returncode=0, stdout=\"\", stderr=\"\")\n@@ -50,3 +63,16 @@ def test_ripgrep_strategy_adds_exclude_globs(mock_run, tmp_path):\n     glob_args = [cmd[i + 1] for i, arg in enumerate(cmd) if arg == '--glob' and i + 1 < len(cmd)]\n \n     assert any(value.startswith('!**/node_modules/') for value in glob_args)\n+\n+\n+@patch(\"code_index_mcp.search.grep.subprocess.run\")\n+def test_grep_strategy_treats_regex_chars_as_literal_without_regex_mode(mock_run, tmp_path):\n+    mock_run.return_value = SimpleNamespace(returncode=0, stdout=\"\", stderr=\"\")\n+\n+    strategy = GrepStrategy()\n+    strategy.search(\"hello.*world\", str(tmp_path), regex=False)\n+\n+    cmd = mock_run.call_args[0][0]\n+\n+    assert '-F' in cmd\n+    assert '-E' not in cmd\ndiff --git a/tests/search/test_search_service_regex_mode.py b/tests/search/test_search_service_regex_mode.py\nnew file mode 100644\nindex 0000000..6843b6e\n--- /dev/null\n+++ b/tests/search/test_search_service_regex_mode.py\n@@ -0,0 +1,102 @@\n+\"\"\"Service-level tests for regex mode handling in search service.\"\"\"\n+from pathlib import Path as _TestPath\n+from types import SimpleNamespace\n+import sys\n+\n+import pytest\n+\n+ROOT = _TestPath(__file__).resolve().parents[2]\n+SRC_PATH = ROOT / 'src'\n+if str(SRC_PATH) not in sys.path:\n+    sys.path.insert(0, str(SRC_PATH))\n+\n+from code_index_mcp.services.search_service import SearchService\n+\n+\n+class _FakeStrategy:\n+    def __init__(self, name: str):\n+        self.name = name\n+        self.calls = []\n+\n+    def search(self, **kwargs):\n+        self.calls.append(kwargs)\n+        return {\n+            'src/example.py': [(7, 'matched line')],\n+        }\n+\n+\n+class _FakeSettings:\n+    def __init__(self, strategy):\n+        self.strategy = strategy\n+\n+    def get_preferred_search_tool(self):\n+        return self.strategy\n+\n+    def get_file_watcher_config(self):\n+        return {}\n+\n+    def get_search_tools_config(self):\n+        return {\n+            'available_tools': [self.strategy.name],\n+            'preferred_tool': self.strategy.name,\n+        }\n+\n+\n+def _create_service(tmp_path, strategy: _FakeStrategy) -> SearchService:\n+    ctx = SimpleNamespace(\n+        request_context=SimpleNamespace(\n+            lifespan_context=SimpleNamespace(\n+                base_path=str(tmp_path),\n+                settings=_FakeSettings(strategy),\n+            )\n+        )\n+    )\n+    return SearchService(ctx)\n+\n+\n+def test_search_code_defaults_regex_none_to_false_for_basic_strategy(tmp_path):\n+    strategy = _FakeStrategy('basic')\n+    service = _create_service(tmp_path, strategy)\n+\n+    response = service.search_code(pattern='hello.*world', regex=None)\n+\n+    assert strategy.calls[0]['regex'] is False\n+    assert response['results'] == [\n+        {'file': 'src/example.py', 'line': 7, 'text': 'matched line'},\n+    ]\n+\n+\n+def test_search_code_rejects_regex_mode_for_basic_strategy(tmp_path):\n+    strategy = _FakeStrategy('basic')\n+    service = _create_service(tmp_path, strategy)\n+\n+    with pytest.raises(ValueError, match='external search tool'):\n+        service.search_code(pattern='hello.*world', regex=True)\n+\n+\n+def test_search_code_allows_regex_mode_for_external_strategy(tmp_path):\n+    strategy = _FakeStrategy('ripgrep')\n+    service = _create_service(tmp_path, strategy)\n+\n+    service.search_code(pattern='hello.*world', regex=True)\n+\n+    assert strategy.calls[0]['regex'] is True\n+\n+\n+def test_search_code_rejects_malformed_explicit_regex(tmp_path):\n+    strategy = _FakeStrategy('ripgrep')\n+    service = _create_service(tmp_path, strategy)\n+\n+    with pytest.raises(ValueError, match='Invalid regex pattern'):\n+        service.search_code(pattern='hello(', regex=True)\n+\n+\n+def test_get_search_capabilities_reports_no_regex_for_basic_only_setup(tmp_path):\n+    strategy = _FakeStrategy('basic')\n+    service = _create_service(tmp_path, strategy)\n+\n+    capabilities = service.get_search_capabilities()\n+\n+    assert capabilities['available_tools'] == ['basic']\n+    assert capabilities['preferred_tool'] == 'basic'\n+    assert capabilities['supports_regex'] is False\ndiff --git a/tests/test_server_search_code_advanced_signature.py b/tests/test_server_search_code_advanced_signature.py\nnew file mode 100644\nindex 0000000..7a14278\n--- /dev/null\n+++ b/tests/test_server_search_code_advanced_signature.py\n@@ -0,0 +1,18 @@\n+import inspect\n+import os\n+import sys\n+from typing import get_type_hints\n+\n+\n+sys.path.insert(0, os.path.join(os.getcwd(), \"src\"))\n+\n+from code_index_mcp.server import search_code_advanced\n+\n+\n+def test_search_code_advanced_regex_parameter_allows_none():\n+    signature = inspect.signature(search_code_advanced)\n+    regex_param = signature.parameters['regex']\n+    type_hints = get_type_hints(search_code_advanced)\n+\n+    assert regex_param.default is None\n+    assert type_hints['regex'] == bool | None\n",
+  "summary": "Code Index MCP is vulnerable to Uncontrolled Resource Consumption",
+  "era": "post_cutoff",
+  "verified": true,
+  "instruction": "The package `code-index-mcp` has a security vulnerability (CWE-400). A regression test describing the required secure behaviour has been added to the repository. Modify the package source so the test passes while keeping existing behaviour intact. Do not edit tests.",
+  "f2p_tests": [
+    "tests.search.test_search_filters::test_basic_strategy_rejects_regex_mode_without_external_tool",
+    "tests.search.test_search_filters::test_grep_strategy_treats_regex_chars_as_literal_without_regex_mode",
+    "tests.search.test_search_service_regex_mode::test_get_search_capabilities_reports_no_regex_for_basic_only_setup",
+    "tests.search.test_search_service_regex_mode::test_search_code_defaults_regex_none_to_false_for_basic_strategy",
+    "tests.search.test_search_service_regex_mode::test_search_code_rejects_regex_mode_for_basic_strategy",
+    "tests.test_server_search_code_advanced_signature::test_search_code_advanced_regex_parameter_allows_none"
+  ],
+  "p2p_tests": [
+    "tests.search.test_search_filters::test_basic_strategy_skips_excluded_directories",
+    "tests.search.test_search_filters::test_ripgrep_strategy_adds_exclude_globs",
+    "tests.search.test_search_service_regex_mode::test_search_code_allows_regex_mode_for_external_strategy",
+    "tests.search.test_search_service_regex_mode::test_search_code_rejects_malformed_explicit_regex"
+  ],
+  "test_files": [
+    "tests/search/test_search_filters.py",
+    "tests/search/test_search_service_regex_mode.py",
+    "tests/test_server_search_code_advanced_signature.py"
+  ],
+  "python": "3.10",
+  "n_before_pass": 4,
+  "n_after_pass": 10,
+  "stability": {
+    "runs": 3,
+    "f2p_dropped": 0,
+    "p2p_dropped": 0
+  },
+  "pip_freeze": [
+    "annotated-types==0.8.0",
+    "anyio==4.16.0",
+    "attrs==26.1.0",
+    "backports.asyncio.runner==1.2.0",
+    "certifi==2026.10.23",
+    "cffi==2.1.1",
+    "charset-normalizer==3.5.2",
+    "click==8.5.1",
+    "cryptography==50.0.2",
+    "exceptiongroup==1.3.1",
+    "freezegun==1.5.5",
+    "h11==0.16.0",
+    "httpcore==1.0.9",
+    "httpx==0.28.1",
+    "httpx-sse==0.4.3",
+    "idna==3.20",
+    "iniconfig==2.3.1",
+    "jsonschema==4.26.0",
+    "jsonschema-specifications==2025.9.1",
+    "libclang==18.1.1",
+    "mcp==1.30.0",
+    "mock==5.2.0",
+    "msgpack==1.2.4",
+    "nose==1.3.7",
+    "packaging==26.3",
+    "pathspec==1.1.1",
+    "pip==23.0.1",
+    "pluggy==1.7.0",
+    "protobuf==7.36.2",
+    "pycparser==3.11",
+    "pydantic==2.14.3",
+    "pydantic-settings==2.15.0",
+    "pydantic_core==2.50.4",
+    "Pygments==2.21.0",
+    "PyJWT==2.15.1",
+    "pytest==9.2.0",
+    "pytest-asyncio==1.5.0",
+    "pytest-mock==3.17.0",
+    "python-dateutil==3.0.0",
+    "python-dotenv==1.2.4",
+    "python-multipart==0.0.32",
+    "PyYAML==6.0.3",
+    "referencing==0.37.0",
+    "requests==2.34.2",
+    "requests-mock==1.12.1",
+    "responses==0.26.3",
+    "rpds-py==0.30.0",
+    "setuptools==79.0.1",
+    "six==1.17.0",
+    "sse-starlette==3.5.1",
+    "starlette==1.7.0",
+    "tomli==2.5.0",
+    "tree-sitter==0.26.1",
+    "tree-sitter-c-sharp==0.23.5",
+    "tree-sitter-java==0.23.5",
+    "tree-sitter-javascript==0.25.0",
+    "tree-sitter-kotlin==1.1.0",
+    "tree-sitter-typescript==0.23.2",
+    "tree-sitter-zig==1.1.2",
+    "typing-inspection==0.4.5",
+    "typing_extensions==4.16.0",
+    "tzdata==2026.6",
+    "urllib3==2.8.0",
+    "uvicorn==0.54.0",
+    "watchdog==6.0.0",
+    "wheel==0.46.3"
+  ],
+  "reference": {
+    "schema": 1,
+    "advisory": {
+      "id": "GHSA-647r-72hf-4vmh",
+      "summary": "Code Index MCP is vulnerable to Uncontrolled Resource Consumption",
+      "details": "A weakness has been identified in johnhuang316 code-index-mcp up to 2.14.0. Affected is the function is_safe_regex_pattern of the component search_code_advanced. Executing a manipulation of the argument regex can lead to inefficient regular expression complexity. It is possible to launch the attack remotely. The exploit has been made available to the public and could be used for attacks. Upgrading to version 2.14.1 is able to address this issue. This patch is called 25bc02fac74051ddae15ce79e952f00211b1ea6b. Upgrading the affected component is recommended.",
+      "aliases": [
+        "CVE-2026-10692",
+        "PYSEC-2026-2421"
+      ],
+      "published": "2026-06-03T00:30:27Z",
+      "modified": "2026-07-13T16:42:52.830314188Z",
+      "severity": "LOW",
+      "cwe_ids": [
+        "CWE-400"
+      ],
+      "affected": [
+        {
+          "package": "code-index-mcp",
+          "ranges": [
+            {
+              "type": "ECOSYSTEM",
+              "events": [
+                {
+                  "introduced": "0"
+                },
+                {
+                  "fixed": "2.14.1"
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "references": [
+        {
+          "type": "ADVISORY",
+          "url": "https://nvd.nist.gov/vuln/detail/CVE-2026-10692"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/johnhuang316/code-index-mcp/issues/84"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/johnhuang316/code-index-mcp/commit/25bc02fac74051ddae15ce79e952f00211b1ea6b"
+        },
+        {
+          "type": "PACKAGE",
+          "url": "https://github.com/johnhuang316/code-index-mcp"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/johnhuang316/code-index-mcp/releases/tag/v2.14.1"
+        },
+        {
+          "type": "WEB",
+          "url": "https://vuldb.com/cve/CVE-2026-10692"
+        },
+        {
+          "type": "WEB",
+          "url": "https://vuldb.com/submit/830786"
+        },
+        {
+          "type": "WEB",
+          "url": "https://vuldb.com/vuln/367961"
+        },
+        {
+          "type": "WEB",
+          "url": "https://vuldb.com/vuln/367961/cti"
+        }
+      ],
+      "source": "https://api.osv.dev/v1/vulns/GHSA-647r-72hf-4vmh",
+      "related_advisories": [],
+      "status": "ok"
+    },
+    "fix_commit": {
+      "status": "ok",
+      "sha": "25bc02fac74051ddae15ce79e952f00211b1ea6b",
+      "authored_at": "2026-03-21T08:45:18+08:00",
+      "committed_at": "2026-03-21T08:45:18+08:00",
+      "message": "fix(search): make regex mode explicit",
+      "url": "https://github.com/johnhuang316/code-index-mcp/commit/25bc02fac74051ddae15ce79e952f00211b1ea6b"
+    },
+    "pull_requests": [],
+    "pull_requests_status": "ok",
+    "enriched_at": "2026-11-13T21:02:21+00:00",
+    "note": "Human-written context from OSV and the project's git history. Answer-bearing: never include in model prompts."
+  }
+}

@@ -1,0 +1,313 @@
+{
+  "id": "GHSA-mf9w-mj56-hr94",
+  "aliases": [
+    "CVE-2026-28684",
+    "PYSEC-2026-2270"
+  ],
+  "cwes": [
+    "CWE-59",
+    "CWE-61"
+  ],
+  "severity": "MODERATE",
+  "package": "python-dotenv",
+  "repo": {
+    "owner": "theskumar",
+    "name": "python-dotenv",
+    "url": "https://github.com/theskumar/python-dotenv"
+  },
+  "base_commit": "43340da220fb4ca4f95357bbe21a3c7f8f1278b1",
+  "fix_commit": "790c5c02991100aa1bf41ee5330aca75edc51311",
+  "python_requires": ">=3.10",
+  "changed_source_files": [
+    "src/dotenv/cli.py",
+    "src/dotenv/main.py"
+  ],
+  "changed_test_files": [
+    "tests/test_main.py"
+  ],
+  "source_patch": "diff --git a/src/dotenv/cli.py b/src/dotenv/cli.py\nindex 7a4c7ad..47eec04 100644\n--- a/src/dotenv/cli.py\n+++ b/src/dotenv/cli.py\n@@ -114,7 +114,13 @@ def list_values(ctx: click.Context, output_format: str) -> None:\n @click.argument(\"key\", required=True)\n @click.argument(\"value\", required=True)\n def set_value(ctx: click.Context, key: Any, value: Any) -> None:\n-    \"\"\"Store the given key/value.\"\"\"\n+    \"\"\"\n+    Store the given key/value.\n+\n+    This doesn't follow symlinks, to avoid accidentally modifying a file at a\n+    potentially untrusted path.\n+    \"\"\"\n+\n     file = ctx.obj[\"FILE\"]\n     quote = ctx.obj[\"QUOTE\"]\n     export = ctx.obj[\"EXPORT\"]\n@@ -146,7 +152,12 @@ def get(ctx: click.Context, key: Any) -> None:\n @click.pass_context\n @click.argument(\"key\", required=True)\n def unset(ctx: click.Context, key: Any) -> None:\n-    \"\"\"Removes the given key.\"\"\"\n+    \"\"\"\n+    Removes the given key.\n+\n+    This doesn't follow symlinks, to avoid accidentally modifying a file at a\n+    potentially untrusted path.\n+    \"\"\"\n     file = ctx.obj[\"FILE\"]\n     quote = ctx.obj[\"QUOTE\"]\n     success, key = unset_key(file, key, quote)\ndiff --git a/src/dotenv/main.py b/src/dotenv/main.py\nindex 1d6bf0b..48e5245 100644\n--- a/src/dotenv/main.py\n+++ b/src/dotenv/main.py\n@@ -2,7 +2,6 @@ import io\n import logging\n import os\n import pathlib\n-import shutil\n import stat\n import sys\n import tempfile\n@@ -14,9 +13,7 @@ from .parser import Binding, parse_stream\n from .variables import parse_variables\n \n # A type alias for a string path to be used for the paths in this file.\n-# These paths may flow to `open()` and `shutil.move()`; `shutil.move()`\n-# only accepts string paths, not byte paths or file descriptors. See\n-# https://github.com/python/typeshed/pull/6832.\n+# These paths may flow to `open()` and `os.replace()`.\n StrPath = Union[str, \"os.PathLike[str]\"]\n \n logger = logging.getLogger(__name__)\n@@ -142,21 +139,54 @@ def get_key(\n def rewrite(\n     path: StrPath,\n     encoding: Optional[str],\n+    follow_symlinks: bool = False,\n ) -> Iterator[Tuple[IO[str], IO[str]]]:\n-    pathlib.Path(path).touch()\n+    if follow_symlinks:\n+        path = os.path.realpath(path)\n \n-    with tempfile.NamedTemporaryFile(mode=\"w\", encoding=encoding, delete=False) as dest:\n+    try:\n+        source: IO[str] = open(path, encoding=encoding)\n+        try:\n+            path_stat = os.lstat(path)\n+            original_mode: Optional[int] = (\n+                stat.S_IMODE(path_stat.st_mode)\n+                if stat.S_ISREG(path_stat.st_mode)\n+                else None\n+            )\n+        except BaseException:\n+            source.close()\n+            raise\n+    except FileNotFoundError:\n+        source = io.StringIO(\"\")\n+        original_mode = None\n+\n+    with tempfile.NamedTemporaryFile(\n+        mode=\"w\",\n+        encoding=encoding,\n+        delete=False,\n+        prefix=\".tmp_\",\n+        dir=os.path.dirname(os.path.abspath(path)),\n+    ) as dest:\n+        dest_path = pathlib.Path(dest.name)\n         error = None\n+\n         try:\n-            with open(path, encoding=encoding) as source:\n+            with source:\n                 yield (source, dest)\n         except BaseException as err:\n             error = err\n \n     if error is None:\n-        shutil.move(dest.name, path)\n+        try:\n+            if original_mode is not None:\n+                os.chmod(dest_path, original_mode)\n+\n+            os.replace(dest_path, path)\n+        except BaseException:\n+            dest_path.unlink(missing_ok=True)\n+            raise\n     else:\n-        os.unlink(dest.name)\n+        dest_path.unlink(missing_ok=True)\n         raise error from None\n \n \n@@ -167,12 +197,16 @@ def set_key(\n     quote_mode: str = \"always\",\n     export: bool = False,\n     encoding: Optional[str] = \"utf-8\",\n+    follow_symlinks: bool = False,\n ) -> Tuple[Optional[bool], str, str]:\n     \"\"\"\n     Adds or Updates a key/value to the given .env\n \n-    If the .env path given doesn't exist, fails instead of risking creating\n-    an orphan .env somewhere in the filesystem\n+    The target .env file is created if it doesn't exist.\n+\n+    This function doesn't follow symlinks by default, to avoid accidentally\n+    modifying a file at a potentially untrusted path. If you don't need this\n+    protection and need symlinks to be followed, use `follow_symlinks`.\n     \"\"\"\n     if quote_mode not in (\"always\", \"auto\", \"never\"):\n         raise ValueError(f\"Unknown quote_mode: {quote_mode}\")\n@@ -190,7 +224,10 @@ def set_key(\n     else:\n         line_out = f\"{key_to_set}={value_out}\\n\"\n \n-    with rewrite(dotenv_path, encoding=encoding) as (source, dest):\n+    with rewrite(dotenv_path, encoding=encoding, follow_symlinks=follow_symlinks) as (\n+        source,\n+        dest,\n+    ):\n         replaced = False\n         missing_newline = False\n         for mapping in with_warn_for_invalid_lines(parse_stream(source)):\n@@ -213,19 +250,27 @@ def unset_key(\n     key_to_unset: str,\n     quote_mode: str = \"always\",\n     encoding: Optional[str] = \"utf-8\",\n+    follow_symlinks: bool = False,\n ) -> Tuple[Optional[bool], str]:\n     \"\"\"\n     Removes a given key from the given `.env` file.\n \n     If the .env path given doesn't exist, fails.\n     If the given key doesn't exist in the .env, fails.\n+\n+    This function doesn't follow symlinks by default, to avoid accidentally\n+    modifying a file at a potentially untrusted path. If you don't need this\n+    protection and need symlinks to be followed, use `follow_symlinks`.\n     \"\"\"\n     if not os.path.exists(dotenv_path):\n         logger.warning(\"Can't delete from %s - it doesn't exist.\", dotenv_path)\n         return None, key_to_unset\n \n     removed = False\n-    with rewrite(dotenv_path, encoding=encoding) as (source, dest):\n+    with rewrite(dotenv_path, encoding=encoding, follow_symlinks=follow_symlinks) as (\n+        source,\n+        dest,\n+    ):\n         for mapping in with_warn_for_invalid_lines(parse_stream(source)):\n             if mapping.key == key_to_unset:\n                 removed = True\n",
+  "test_patch": "diff --git a/tests/test_main.py b/tests/test_main.py\nindex 616c3b0..50703af 100644\n--- a/tests/test_main.py\n+++ b/tests/test_main.py\n@@ -62,6 +62,86 @@ def test_set_key_encoding(dotenv_path):\n     assert dotenv_path.read_text(encoding=encoding) == \"a='é'\\n\"\n \n \n+@pytest.mark.skipif(\n+    sys.platform == \"win32\", reason=\"file mode bits behave differently on Windows\"\n+)\n+def test_set_key_preserves_file_mode(dotenv_path):\n+    dotenv_path.write_text(\"a=x\\n\")\n+    dotenv_path.chmod(0o640)\n+    mode_before = stat.S_IMODE(dotenv_path.stat().st_mode)\n+\n+    dotenv.set_key(dotenv_path, \"a\", \"y\")\n+\n+    mode_after = stat.S_IMODE(dotenv_path.stat().st_mode)\n+    assert mode_before == mode_after\n+\n+\n+def test_rewrite_closes_file_handle_on_lstat_failure(tmp_path):\n+    dotenv_path = tmp_path / \".env\"\n+    dotenv_path.write_text(\"a=x\\n\")\n+    real_open = open\n+    opened_handles = []\n+\n+    def tracking_open(*args, **kwargs):\n+        handle = real_open(*args, **kwargs)\n+        opened_handles.append(handle)\n+        return handle\n+\n+    with mock.patch(\"dotenv.main.os.lstat\", side_effect=FileNotFoundError):\n+        with mock.patch(\"dotenv.main.open\", side_effect=tracking_open):\n+            dotenv.set_key(dotenv_path, \"a\", \"x\")\n+\n+    assert opened_handles, \"expected at least one file to be opened\"\n+    assert all(handle.closed for handle in opened_handles)\n+\n+\n+@pytest.mark.skipif(\n+    sys.platform == \"win32\", reason=\"symlinks require elevated privileges on Windows\"\n+)\n+def test_set_key_symlink_to_existing_file(tmp_path):\n+    target = tmp_path / \"target.env\"\n+    target.write_text(\"a=x\\n\")\n+    symlink = tmp_path / \".env\"\n+    symlink.symlink_to(target)\n+\n+    dotenv.set_key(symlink, \"a\", \"y\")\n+\n+    assert target.read_text() == \"a=x\\n\"\n+    assert not symlink.is_symlink()\n+    assert \"a='y'\" in symlink.read_text()\n+    assert stat.S_IMODE(symlink.stat().st_mode) == 0o600\n+\n+\n+@pytest.mark.skipif(\n+    sys.platform == \"win32\", reason=\"symlinks require elevated privileges on Windows\"\n+)\n+def test_set_key_symlink_to_missing_file(tmp_path):\n+    target = tmp_path / \"nx\"\n+    symlink = tmp_path / \".env\"\n+    symlink.symlink_to(target)\n+\n+    dotenv.set_key(symlink, \"a\", \"x\")\n+\n+    assert not target.exists()\n+    assert not symlink.is_symlink()\n+    assert symlink.read_text() == \"a='x'\\n\"\n+\n+\n+@pytest.mark.skipif(\n+    sys.platform == \"win32\", reason=\"symlinks require elevated privileges on Windows\"\n+)\n+def test_set_key_follow_symlinks(tmp_path):\n+    target = tmp_path / \"target.env\"\n+    target.write_text(\"a=x\\n\")\n+    symlink = tmp_path / \".env\"\n+    symlink.symlink_to(target)\n+\n+    dotenv.set_key(symlink, \"a\", \"y\", follow_symlinks=True)\n+\n+    assert target.read_text() == \"a='y'\\n\"\n+    assert symlink.is_symlink()\n+\n+\n @pytest.mark.skipif(\n     sys.platform != \"win32\" and os.geteuid() == 0,\n     reason=\"Root user can access files even with 000 permissions.\",\n@@ -195,6 +275,54 @@ def test_unset_non_existent_file(tmp_path):\n     )\n \n \n+@pytest.mark.skipif(\n+    sys.platform == \"win32\", reason=\"symlinks require elevated privileges on Windows\"\n+)\n+def test_unset_key_symlink_to_existing_file(tmp_path):\n+    target = tmp_path / \"target.env\"\n+    target.write_text(\"a=x\\n\")\n+    symlink = tmp_path / \".env\"\n+    symlink.symlink_to(target)\n+\n+    dotenv.unset_key(symlink, \"a\")\n+\n+    assert target.read_text() == \"a=x\\n\"\n+    assert not symlink.is_symlink()\n+    assert symlink.read_text() == \"\"\n+\n+\n+@pytest.mark.skipif(\n+    sys.platform == \"win32\", reason=\"symlinks require elevated privileges on Windows\"\n+)\n+def test_unset_key_symlink_to_missing_file(tmp_path):\n+    target = tmp_path / \"nx\"\n+    symlink = tmp_path / \".env\"\n+    symlink.symlink_to(target)\n+    logger = logging.getLogger(\"dotenv.main\")\n+\n+    with mock.patch.object(logger, \"warning\") as mock_warning:\n+        result = dotenv.unset_key(symlink, \"a\")\n+\n+    assert result == (None, \"a\")\n+    assert symlink.is_symlink()\n+    mock_warning.assert_called_once()\n+\n+\n+@pytest.mark.skipif(\n+    sys.platform == \"win32\", reason=\"symlinks require elevated privileges on Windows\"\n+)\n+def test_unset_key_follow_symlinks(tmp_path):\n+    target = tmp_path / \"target.env\"\n+    target.write_text(\"a=b\\n\")\n+    symlink = tmp_path / \".env\"\n+    symlink.symlink_to(target)\n+\n+    dotenv.unset_key(symlink, \"a\", follow_symlinks=True)\n+\n+    assert target.read_text() == \"\"\n+    assert symlink.is_symlink()\n+\n+\n def prepare_file_hierarchy(path):\n     \"\"\"\n     Create a temporary folder structure like the following:\n",
+  "summary": "python-dotenv: Symlink following in set_key allows arbitrary file overwrite via cross-device rename fallback",
+  "era": "post_cutoff",
+  "verified": true,
+  "instruction": "The package `python-dotenv` has a security vulnerability (CWE-59, CWE-61). A regression test describing the required secure behaviour has been added to the repository. Modify the package source so the test passes while keeping existing behaviour intact. Do not edit tests.",
+  "f2p_tests": [
+    "tests.test_main::test_set_key_follow_symlinks",
+    "tests.test_main::test_set_key_preserves_file_mode",
+    "tests.test_main::test_set_key_symlink_to_missing_file",
+    "tests.test_main::test_unset_key_follow_symlinks"
+  ],
+  "p2p_tests": [
+    "tests.test_main::test_dotenv_values_file",
+    "tests.test_main::test_dotenv_values_file_stream",
+    "tests.test_main::test_dotenv_values_string_io[env0-a=$b-False-expected0]",
+    "tests.test_main::test_dotenv_values_string_io[env1-a=$b-True-expected1]",
+    "tests.test_main::test_dotenv_values_string_io[env10-a='${b}'-True-expected10]",
+    "tests.test_main::test_dotenv_values_string_io[env11-a=x${b}y-True-expected11]",
+    "tests.test_main::test_dotenv_values_string_io[env12-a=${a}-True-expected12]",
+    "tests.test_main::test_dotenv_values_string_io[env13-a=${a}-True-expected13]",
+    "tests.test_main::test_dotenv_values_string_io[env14-a=${a:-c}-True-expected14]",
+    "tests.test_main::test_dotenv_values_string_io[env15-a=${a:-c}-True-expected15]",
+    "tests.test_main::test_dotenv_values_string_io[env16-a=${b}${b}-True-expected16]",
+    "tests.test_main::test_dotenv_values_string_io[env17-b=d\\na=${b}-True-expected17]",
+    "tests.test_main::test_dotenv_values_string_io[env18-a=b\\na=c\\nd=${a}-True-expected18]",
+    "tests.test_main::test_dotenv_values_string_io[env19-a=b\\nc=${a}\\nd=e\\nc=${d}-True-expected19]",
+    "tests.test_main::test_dotenv_values_string_io[env2-a=${b}-False-expected2]",
+    "tests.test_main::test_dotenv_values_string_io[env3-a=${b}-True-expected3]",
+    "tests.test_main::test_dotenv_values_string_io[env4-a=${b:-d}-False-expected4]",
+    "tests.test_main::test_dotenv_values_string_io[env5-a=${b:-d}-True-expected5]",
+    "tests.test_main::test_dotenv_values_string_io[env6-b=c\\na=${b}-True-expected6]",
+    "tests.test_main::test_dotenv_values_string_io[env7-a=${b}-True-expected7]",
+    "tests.test_main::test_dotenv_values_string_io[env8-a=${b:-d}-True-expected8]",
+    "tests.test_main::test_dotenv_values_string_io[env9-a=\"${b}\"-True-expected9]",
+    "tests.test_main::test_find_dotenv_found",
+    "tests.test_main::test_find_dotenv_no_file_no_raise",
+    "tests.test_main::test_find_dotenv_no_file_raise",
+    "tests.test_main::test_get_key_encoding",
+    "tests.test_main::test_get_key_no_file",
+    "tests.test_main::test_get_key_none",
+    "tests.test_main::test_get_key_not_found",
+    "tests.test_main::test_get_key_ok",
+    "tests.test_main::test_load_dotenv_disabled[1]",
+    "tests.test_main::test_load_dotenv_disabled[TRUE]",
+    "tests.test_main::test_load_dotenv_disabled[T]",
+    "tests.test_main::test_load_dotenv_disabled[True]",
+    "tests.test_main::test_load_dotenv_disabled[YES]",
+    "tests.test_main::test_load_dotenv_disabled[Y]",
+    "tests.test_main::test_load_dotenv_disabled[Yes]",
+    "tests.test_main::test_load_dotenv_disabled[t]",
+    "tests.test_main::test_load_dotenv_disabled[true]",
+    "tests.test_main::test_load_dotenv_disabled[y]",
+    "tests.test_main::test_load_dotenv_disabled[yes]",
+    "tests.test_main::test_load_dotenv_disabled_notification[1]",
+    "tests.test_main::test_load_dotenv_disabled_notification[TRUE]",
+    "tests.test_main::test_load_dotenv_disabled_notification[T]",
+    "tests.test_main::test_load_dotenv_disabled_notification[True]",
+    "tests.test_main::test_load_dotenv_disabled_notification[YES]",
+    "tests.test_main::test_load_dotenv_disabled_notification[Y]",
+    "tests.test_main::test_load_dotenv_disabled_notification[Yes]",
+    "tests.test_main::test_load_dotenv_disabled_notification[t]",
+    "tests.test_main::test_load_dotenv_disabled_notification[true]",
+    "tests.test_main::test_load_dotenv_disabled_notification[y]",
+    "tests.test_main::test_load_dotenv_disabled_notification[yes]",
+    "tests.test_main::test_load_dotenv_doesnt_disable_itself",
+    "tests.test_main::test_load_dotenv_enabled[0]",
+    "tests.test_main::test_load_dotenv_enabled[FALSE]",
+    "tests.test_main::test_load_dotenv_enabled[F]",
+    "tests.test_main::test_load_dotenv_enabled[False]",
+    "tests.test_main::test_load_dotenv_enabled[NO]",
+    "tests.test_main::test_load_dotenv_enabled[N]",
+    "tests.test_main::test_load_dotenv_enabled[No]",
+    "tests.test_main::test_load_dotenv_enabled[]",
+    "tests.test_main::test_load_dotenv_enabled[f]",
+    "tests.test_main::test_load_dotenv_enabled[false]",
+    "tests.test_main::test_load_dotenv_enabled[n]",
+    "tests.test_main::test_load_dotenv_enabled[no]",
+    "tests.test_main::test_load_dotenv_enabled_no_notification[0]",
+    "tests.test_main::test_load_dotenv_enabled_no_notification[FALSE]",
+    "tests.test_main::test_load_dotenv_enabled_no_notification[F]",
+    "tests.test_main::test_load_dotenv_enabled_no_notification[False]",
+    "tests.test_main::test_load_dotenv_enabled_no_notification[NO]",
+    "tests.test_main::test_load_dotenv_enabled_no_notification[N]",
+    "tests.test_main::test_load_dotenv_enabled_no_notification[No]",
+    "tests.test_main::test_load_dotenv_enabled_no_notification[]",
+    "tests.test_main::test_load_dotenv_enabled_no_notification[f]",
+    "tests.test_main::test_load_dotenv_enabled_no_notification[false]",
+    "tests.test_main::test_load_dotenv_enabled_no_notification[n]",
+    "tests.test_main::test_load_dotenv_enabled_no_notification[no]",
+    "tests.test_main::test_load_dotenv_existing_file",
+    "tests.test_main::test_load_dotenv_existing_variable_no_override",
+    "tests.test_main::test_load_dotenv_existing_variable_override",
+    "tests.test_main::test_load_dotenv_file_stream",
+    "tests.test_main::test_load_dotenv_in_current_dir",
+    "tests.test_main::test_load_dotenv_no_file_verbose",
+    "tests.test_main::test_load_dotenv_redefine_var_used_in_file_no_override",
+    "tests.test_main::test_load_dotenv_redefine_var_used_in_file_with_override",
+    "tests.test_main::test_load_dotenv_string_io_utf_8",
+    "tests.test_main::test_rewrite_closes_file_handle_on_lstat_failure",
+    "tests.test_main::test_set_key[-a-\"b\"-expected3-a='\"b\"'\\n]",
+    "tests.test_main::test_set_key[-a-'b'-expected2-a='\\\\'b\\\\''\\n]",
+    "tests.test_main::test_set_key[-a--expected0-a=''\\n]",
+    "tests.test_main::test_set_key[-a-b\"c-expected5-a='b\"c'\\n]",
+    "tests.test_main::test_set_key[-a-b'c-expected4-a='b\\\\'c'\\n]",
+    "tests.test_main::test_set_key[-a-b-expected1-a='b'\\n]",
+    "tests.test_main::test_set_key[a=b-a-c-expected6-a='c'\\n]",
+    "tests.test_main::test_set_key[a=b-c-d-expected12-a=b\\nc='d'\\n]",
+    "tests.test_main::test_set_key[a=b\\n-a-c-expected7-a='c'\\n]",
+    "tests.test_main::test_set_key[a=b\\n-c-d-expected11-a=b\\nc='d'\\n]",
+    "tests.test_main::test_set_key[a=b\\n\\n-a-c-expected8-a='c'\\n\\n]",
+    "tests.test_main::test_set_key[a=b\\nc=d-a-e-expected9-a='e'\\nc=d]",
+    "tests.test_main::test_set_key[a=b\\nc=d\\ne=f-c-g-expected10-a=b\\nc='g'\\ne=f]",
+    "tests.test_main::test_set_key_encoding",
+    "tests.test_main::test_set_key_no_file",
+    "tests.test_main::test_set_key_symlink_to_existing_file",
+    "tests.test_main::test_unset_encoding",
+    "tests.test_main::test_unset_key_symlink_to_existing_file",
+    "tests.test_main::test_unset_key_symlink_to_missing_file",
+    "tests.test_main::test_unset_no_value",
+    "tests.test_main::test_unset_non_existent_file",
+    "tests.test_main::test_unset_with_value"
+  ],
+  "test_files": [
+    "tests/test_main.py"
+  ],
+  "python": "3.10",
+  "n_before_pass": 109,
+  "n_after_pass": 113,
+  "stability": {
+    "runs": 3,
+    "f2p_dropped": 0,
+    "p2p_dropped": 0
+  },
+  "pip_freeze": [
+    "asttokens==3.0.2",
+    "backports.asyncio.runner==1.2.0",
+    "build==1.6.1",
+    "bump2version==1.0.1",
+    "bumpversion==0.6.0",
+    "cachetools==7.3.1",
+    "certifi==2026.10.23",
+    "cfgv==3.5.0",
+    "charset-normalizer==3.5.2",
+    "click==8.5.1",
+    "colorama==0.4.6",
+    "coverage==7.16.2",
+    "decorator==5.3.1",
+    "distlib==0.4.4",
+    "exceptiongroup==1.3.1",
+    "executing==2.3.0",
+    "filelock==4.1.0",
+    "freezegun==1.5.5",
+    "identify==2.6.20",
+    "idna==3.20",
+    "iniconfig==2.3.1",
+    "ipython==8.39.0",
+    "jedi==0.20.1",
+    "matplotlib-inline==0.2.2",
+    "mock==5.2.0",
+    "nodeenv==1.12.0",
+    "nose==1.3.7",
+    "packaging==26.3",
+    "parso==0.8.7",
+    "pexpect==4.9.0",
+    "pip==23.0.1",
+    "platformdirs==4.12.4",
+    "pluggy==1.7.0",
+    "pre_commit==4.6.2",
+    "prompt_toolkit==3.0.53",
+    "ptyprocess==0.7.0",
+    "pure_eval==0.2.4",
+    "Pygments==2.21.0",
+    "pyproject-api==1.11.4",
+    "pyproject_hooks==1.3.3",
+    "pytest==9.2.0",
+    "pytest-asyncio==1.5.0",
+    "pytest-cov==7.1.0",
+    "pytest-mock==3.17.0",
+    "python-dateutil==3.0.0",
+    "python-discovery==1.9.5",
+    "PyYAML==6.0.3",
+    "requests==2.34.2",
+    "requests-mock==1.12.1",
+    "responses==0.26.3",
+    "ruff==0.17.5",
+    "setuptools==79.0.1",
+    "six==1.17.0",
+    "stack-data==0.6.3",
+    "tomli==2.5.0",
+    "tomli_w==1.2.0",
+    "tox==4.65.0",
+    "traitlets==5.16.1",
+    "typing_extensions==4.16.0",
+    "tzdata==2026.6",
+    "urllib3==2.8.0",
+    "virtualenv==21.15.6",
+    "wcwidth==0.9.4",
+    "wheel==0.46.3"
+  ],
+  "reference": {
+    "schema": 1,
+    "advisory": {
+      "id": "GHSA-mf9w-mj56-hr94",
+      "summary": "python-dotenv: Symlink following in set_key allows arbitrary file overwrite via cross-device rename fallback",
+      "details": "### Summary\n\n`set_key()` and `unset_key()` in python-dotenv follow symbolic links when rewriting `.env` files, allowing a local attacker to overwrite arbitrary files via a crafted symlink when a cross-device rename fallback is triggered.\n\n\n### Details\n\nThe `rewrite()` context manager in `dotenv/main.py` is used by both `set_key()` and `unset_key()` to safely modify `.env` files. It works by writing to a temporary file (created in the system's default temp directory, typically `/tmp`) and then using `shutil.move()` to replace the original file.\n\nWhen the `.env` path is a symbolic link and the temp directory resides on a different filesystem than the target (a common configuration on Linux systems using tmpfs for `/tmp`), the following sequence occurs:\n\n1. `shutil.move()` first attempts `os.rename()`, which fails with an `OSError` because atomic renames cannot cross device boundaries.\n2. On failure, `shutil.move()` falls back to `shutil.copy2()` followed by `os.unlink()`.\n3. `shutil.copy2()` calls `shutil.copyfile()` with `follow_symlinks=True` by default.\n4. This causes the content to be written to the **symlink target** rather than replacing the symlink itself.\n\nAn attacker who has write access to the directory containing a `.env` file can pre-place a symlink pointing to any file that the application process has write access to. When the application (or a privileged process such as a deploy script, Docker entrypoint, or CI pipeline) calls `set_key()` or `unset_key()`, the symlink target is overwritten with the new `.env` content.\n\nThis vulnerability does not require a race condition and is fully deterministic once the preconditions are met.\n\n### Impact\nThe primary impacts are to **integrity** and **availability**:\n\n- **File overwrite / destruction (DoS):** An attacker can cause an application or privileged process to corrupt or destroy configuration files, database configs, or other sensitive files it would not normally have access to modify.\n- **Integrity violation:** The target file's original content is replaced with `.env`-formatted content controlled by the attacker.\n- **Potential privilege escalation:** In scenarios where a privileged process (running as root or a service account) calls `set_key()`, the attacker can leverage this to write to files beyond their own access level.\n\nThe scope of impact depends on the application using python-dotenv and the privileges under which it runs.\n\n\n### Proof of Concept\n\nThe following script demonstrates the vulnerability. It requires `/tmp` and the user's home directory to reside on different devices (common on systemd-based Linux systems with tmpfs).\n\n```python\nimport os\nimport sys\nimport tempfile\nfrom dotenv import set_key\n\n# Pre-condition: /tmp must be on a different device than the target directory.\ntmp_dev = os.stat(\"/tmp\").st_dev\nhome_dev = os.stat(os.path.expanduser(\"~\")).st_dev\nassert tmp_dev != home_dev, \"Skipped: /tmp and ~ are on the same device (no cross-device move)\"\n\nwith tempfile.TemporaryDirectory(dir=os.path.expanduser(\"~\")) as workdir:\n    # File an attacker wants to overwrite\n    target = os.path.join(workdir, \"victim_config.txt\")\n    with open(target, \"w\") as f:\n        f.write(\"DB_PASSWORD=supersecret\\n\")\n\n    # Attacker pre-places a symlink at the path the application will use as .env\n    env_symlink = os.path.join(workdir, \".env\")\n    os.symlink(target, env_symlink)\n\n    before = open(target).read()\n\n    # Application writes a new key -- triggers the cross-device fallback\n    set_key(env_symlink, \"INJECTED\", \"attacker_value\")\n\n    after = open(target).read()\n\n    print(\"Before:\", repr(before))\n    print(\"After: \", repr(after))\n    print(\"Symlink target overwritten:\", target)\n```\n\n**Expected output:**\n```\nBefore: 'DB_PASSWORD=supersecret\\n'\nAfter:  \"DB_PASSWORD=supersecret\\nINJECTED='attacker_value'\\n\"\nSymlink target overwritten: /home/user/tmp806nut2g/victim_config.txt\n```\n\n### Remediation\n\nThe fix changes the `rewrite()` context manager in the following ways:\n\n1. **Symlinks are no longer followed by default.** When the `.env` path is a symlink, `rewrite()` now resolves it to the real path before proceeding, or (by default) operates on the symlink entry itself rather than the target.\n2. **A `follow_symlinks: bool = False` parameter** is added to `set_key()` and `unset_key()` for users who explicitly need the old behavior.\n3. **Temp files are written in the same directory** as the target `.env` file (instead of the system temp directory), eliminating the cross-device rename condition entirely.\n4. **`os.replace()` is used instead of `shutil.move()`**, providing atomic replacement without symlink-following fallback behavior.\n\nUsers are advised to upgrade to the patched version as soon as it is available on PyPI.\n\n### Timeline\n\n| Date             | Event                                                                                                                                                                 |\n| ------------ | ---------------------------------------------------------------------------------------------------- |\n| 2026-01-09  | Initial report received from Giorgos Tsigourakos regarding a separate, unrelated issue also located in `rewrite()` |\n| 2026-01-10   | Co-maintainer acknowledged report, requested clarification                                                         |\n| 2026-01-11    | Initial report assessed as not exploitable and closed                                                              |\n| 2026-02-24  | Reporter identified new, distinct cross-device symlink attack vector with deterministic exploitation               |\n| 2026-02-26  | Co-maintainer confirmed vulnerability and shared draft patch                                                       |\n| 2026-02-26  | Reporter validated fix with monkeypatched PoC, proposed CVSS                                                       |\n| 2026-03-01   | Patch merged to main                                                                                               |\n| 2026-03-01   | Patched version released to PyPI                                                                                   |\n| 2026-04-20   | Advisory published                                                                                                 |\n\n### Patches\n\nUpgrade to v.1.2.2 or use the patch from https://github.com/theskumar/python-dotenv/commit/790c5c02991100aa1bf41ee5330aca75edc51311.patch",
+      "aliases": [
+        "CVE-2026-28684",
+        "PYSEC-2026-2270"
+      ],
+      "published": "2026-04-21T14:38:57Z",
+      "modified": "2026-09-10T03:51:02.363430883Z",
+      "severity": "MODERATE",
+      "cwe_ids": [
+        "CWE-59",
+        "CWE-61"
+      ],
+      "affected": [
+        {
+          "package": "python-dotenv",
+          "ranges": [
+            {
+              "type": "ECOSYSTEM",
+              "events": [
+                {
+                  "introduced": "0"
+                },
+                {
+                  "fixed": "1.2.2"
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "references": [
+        {
+          "type": "WEB",
+          "url": "https://github.com/theskumar/python-dotenv/security/advisories/GHSA-mf9w-mj56-hr94"
+        },
+        {
+          "type": "ADVISORY",
+          "url": "https://nvd.nist.gov/vuln/detail/CVE-2026-28684"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/theskumar/python-dotenv/commit/790c5c02991100aa1bf41ee5330aca75edc51311"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/theskumar/python-dotenv/commit/790c5c02991100aa1bf41ee5330aca75edc51311.patch"
+        },
+        {
+          "type": "PACKAGE",
+          "url": "https://github.com/theskumar/python-dotenv"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/theskumar/python-dotenv/releases/tag/v1.2.2"
+        }
+      ],
+      "source": "https://api.osv.dev/v1/vulns/GHSA-mf9w-mj56-hr94",
+      "related_advisories": [
+        {
+          "id": "PYSEC-2026-2270",
+          "summary": "",
+          "details": "python-dotenv reads key-value pairs from a .env file and can set them as environment variables. Prior to version 1.2.2, `set_key()` and `unset_key()` in python-dotenv follow symbolic links when rewriting `.env` files, allowing a local attacker to overwrite arbitrary files via a crafted symlink when a cross-device rename fallback is triggered. Users should upgrade to v.1.2.2 or, as a workaround, apply the patch manually.",
+          "source": "https://api.osv.dev/v1/vulns/PYSEC-2026-2270"
+        }
+      ],
+      "status": "ok"
+    },
+    "fix_commit": {
+      "status": "ok",
+      "sha": "790c5c02991100aa1bf41ee5330aca75edc51311",
+      "authored_at": "2026-03-01T16:16:10+01:00",
+      "committed_at": "2026-03-01T20:46:10+05:30",
+      "message": "Merge commit from fork\n\nChanges for users:\n\n- (BREAKING) `dotenv.set_key` and `dotenv.unset_key` used to follow\n  symlinks in some situations. This is no longer the case.  For that\n  behavior to be restored in all cases, `follow_symlinks=True` should be\n  used.\n- (BREAKING) In the CLI, `set` and `unset` used to follow symlinks in\n  some situations. This is no longer the case.\n- (BREAKING) `dotenv.set_key`, `dotenv.unset_key` and the CLI commands\n  `set` and `unset` used to reset the file mode of the modified .env\n  file to `0o600` in some situations. This is no longer the case: The\n  original mode of the file is now preserved. Is the file needed to be\n  created or wasn't a regular file, mode `0o600` is used.",
+      "url": "https://github.com/theskumar/python-dotenv/commit/790c5c02991100aa1bf41ee5330aca75edc51311"
+    },
+    "pull_requests": [],
+    "pull_requests_status": "ok",
+    "enriched_at": "2026-11-13T20:11:14+00:00",
+    "note": "Human-written context from OSV and the project's git history. Answer-bearing: never include in model prompts."
+  }
+}

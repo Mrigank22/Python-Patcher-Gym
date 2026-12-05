@@ -1,0 +1,491 @@
+{
+  "id": "PYSEC-2026-2269",
+  "aliases": [
+    "CVE-2026-27459",
+    "GHSA-5pwr-322w-8jr4"
+  ],
+  "cwes": [
+    "unknown"
+  ],
+  "severity": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H",
+  "package": "pyopenssl",
+  "repo": {
+    "owner": "pyca",
+    "name": "pyopenssl",
+    "url": "https://github.com/pyca/pyopenssl"
+  },
+  "base_commit": "d41a814759a9fb49584ca8ab3f7295de49a85aa0",
+  "fix_commit": "57f09bb4bb051d3bc2a1abd36e9525313d5cd408",
+  "python_requires": ">=3.8",
+  "changed_source_files": [
+    "src/OpenSSL/SSL.py"
+  ],
+  "changed_test_files": [
+    "tests/test_ssl.py"
+  ],
+  "source_patch": "diff --git a/src/OpenSSL/SSL.py b/src/OpenSSL/SSL.py\nindex 91ad1d6..23b1efb 100644\n--- a/src/OpenSSL/SSL.py\n+++ b/src/OpenSSL/SSL.py\n@@ -717,11 +717,18 @@ class _CookieGenerateCallbackHelper(_CallbackExceptionHelper):\n     def __init__(self, callback: _CookieGenerateCallback) -> None:\n         _CallbackExceptionHelper.__init__(self)\n \n+        max_cookie_len = getattr(_lib, \"DTLS1_COOKIE_LENGTH\", 255)\n+\n         @wraps(callback)\n         def wrapper(ssl, out, outlen):  # type: ignore[no-untyped-def]\n             try:\n                 conn = Connection._reverse_mapping[ssl]\n                 cookie = callback(conn)\n+                if len(cookie) > max_cookie_len:\n+                    raise ValueError(\n+                        f\"Cookie too long (got {len(cookie)} bytes, \"\n+                        f\"max {max_cookie_len})\"\n+                    )\n                 out[0 : len(cookie)] = cookie\n                 outlen[0] = len(cookie)\n                 return 1\n",
+  "test_patch": "diff --git a/tests/test_ssl.py b/tests/test_ssl.py\nindex 907d4dc..645458a 100644\n--- a/tests/test_ssl.py\n+++ b/tests/test_ssl.py\n@@ -5106,6 +5106,44 @@ class TestDTLS:\n     def test_it_works_with_srtp(self) -> None:\n         self._test_handshake_and_data(srtp_profile=b\"SRTP_AES128_CM_SHA1_80\")\n \n+    def test_cookie_generate_too_long(self) -> None:\n+        s_ctx = Context(DTLS_METHOD)\n+\n+        def generate_cookie(ssl: Connection) -> bytes:\n+            return b\"\\x00\" * 256\n+\n+        def verify_cookie(ssl: Connection, cookie: bytes) -> bool:\n+            return True\n+\n+        s_ctx.set_cookie_generate_callback(generate_cookie)\n+        s_ctx.set_cookie_verify_callback(verify_cookie)\n+        s_ctx.use_privatekey(load_privatekey(FILETYPE_PEM, server_key_pem))\n+        s_ctx.use_certificate(load_certificate(FILETYPE_PEM, server_cert_pem))\n+        s_ctx.set_options(OP_NO_QUERY_MTU)\n+        s = Connection(s_ctx)\n+        s.set_accept_state()\n+\n+        c_ctx = Context(DTLS_METHOD)\n+        c_ctx.set_options(OP_NO_QUERY_MTU)\n+        c = Connection(c_ctx)\n+        c.set_connect_state()\n+\n+        c.set_ciphertext_mtu(1500)\n+        s.set_ciphertext_mtu(1500)\n+\n+        # Client sends ClientHello\n+        try:\n+            c.do_handshake()\n+        except SSL.WantReadError:\n+            pass\n+        chunk = c.bio_read(self.LARGE_BUFFER)\n+        s.bio_write(chunk)\n+\n+        # Server tries DTLSv1_listen, which triggers cookie generation.\n+        # The oversized cookie should raise ValueError.\n+        with pytest.raises(ValueError, match=\"Cookie too long\"):\n+            s.DTLSv1_listen()\n+\n     def test_timeout(self, monkeypatch: pytest.MonkeyPatch) -> None:\n         c_ctx = Context(DTLS_METHOD)\n         c = Connection(c_ctx)\n",
+  "summary": "",
+  "era": "post_cutoff",
+  "verified": true,
+  "instruction": "The package `pyopenssl` has a security vulnerability (unknown). A regression test describing the required secure behaviour has been added to the repository. Modify the package source so the test passes while keeping existing behaviour intact. Do not edit tests.",
+  "f2p_tests": [
+    "tests.test_ssl.TestDTLS::test_cookie_generate_too_long"
+  ],
+  "p2p_tests": [
+    "tests.test_ssl.TestApplicationLayerProtoNegotiation::test_alpn_call_failure",
+    "tests.test_ssl.TestApplicationLayerProtoNegotiation::test_alpn_callback_exception",
+    "tests.test_ssl.TestApplicationLayerProtoNegotiation::test_alpn_no_server",
+    "tests.test_ssl.TestApplicationLayerProtoNegotiation::test_alpn_no_server_overlap",
+    "tests.test_ssl.TestApplicationLayerProtoNegotiation::test_alpn_select_cb_returns_invalid_value",
+    "tests.test_ssl.TestApplicationLayerProtoNegotiation::test_alpn_server_fail",
+    "tests.test_ssl.TestApplicationLayerProtoNegotiation::test_alpn_set_on_connection",
+    "tests.test_ssl.TestApplicationLayerProtoNegotiation::test_alpn_success",
+    "tests.test_ssl.TestConnection::test_accept",
+    "tests.test_ssl.TestConnection::test_app_data",
+    "tests.test_ssl.TestConnection::test_bio_read_wrong_args[1.0]",
+    "tests.test_ssl.TestConnection::test_bio_read_wrong_args[None]",
+    "tests.test_ssl.TestConnection::test_bio_read_wrong_args[bufsize2]",
+    "tests.test_ssl.TestConnection::test_bio_read_wrong_args[bufsize]",
+    "tests.test_ssl.TestConnection::test_bio_write",
+    "tests.test_ssl.TestConnection::test_bio_write_wrong_args[1]",
+    "tests.test_ssl.TestConnection::test_bio_write_wrong_args[None]",
+    "tests.test_ssl.TestConnection::test_bio_write_wrong_args[bad_bio0]",
+    "tests.test_ssl.TestConnection::test_bio_write_wrong_args[bad_bio3]",
+    "tests.test_ssl.TestConnection::test_buffer_size",
+    "tests.test_ssl.TestConnection::test_client_get_session",
+    "tests.test_ssl.TestConnection::test_client_set_session",
+    "tests.test_ssl.TestConnection::test_connect",
+    "tests.test_ssl.TestConnection::test_connect_ex",
+    "tests.test_ssl.TestConnection::test_connect_refused",
+    "tests.test_ssl.TestConnection::test_connect_wrong_args",
+    "tests.test_ssl.TestConnection::test_connection_set_info_callback",
+    "tests.test_ssl.TestConnection::test_get_certificate",
+    "tests.test_ssl.TestConnection::test_get_certificate_none",
+    "tests.test_ssl.TestConnection::test_get_cipher_bits",
+    "tests.test_ssl.TestConnection::test_get_cipher_bits_before_connect",
+    "tests.test_ssl.TestConnection::test_get_cipher_name",
+    "tests.test_ssl.TestConnection::test_get_cipher_name_before_connect",
+    "tests.test_ssl.TestConnection::test_get_cipher_version",
+    "tests.test_ssl.TestConnection::test_get_cipher_version_before_connect",
+    "tests.test_ssl.TestConnection::test_get_context",
+    "tests.test_ssl.TestConnection::test_get_finished",
+    "tests.test_ssl.TestConnection::test_get_finished_before_connect",
+    "tests.test_ssl.TestConnection::test_get_group_name",
+    "tests.test_ssl.TestConnection::test_get_group_name_before_connect",
+    "tests.test_ssl.TestConnection::test_get_peer_cert_chain",
+    "tests.test_ssl.TestConnection::test_get_peer_cert_chain_none",
+    "tests.test_ssl.TestConnection::test_get_peer_finished",
+    "tests.test_ssl.TestConnection::test_get_peer_finished_before_connect",
+    "tests.test_ssl.TestConnection::test_get_protocol_version",
+    "tests.test_ssl.TestConnection::test_get_protocol_version_name",
+    "tests.test_ssl.TestConnection::test_get_session_unconnected",
+    "tests.test_ssl.TestConnection::test_get_verified_chain",
+    "tests.test_ssl.TestConnection::test_get_verified_chain_none",
+    "tests.test_ssl.TestConnection::test_get_verified_chain_unconnected",
+    "tests.test_ssl.TestConnection::test_group_name_null_case",
+    "tests.test_ssl.TestConnection::test_makefile",
+    "tests.test_ssl.TestConnection::test_moving_buffer_behavior[ssl_connection_setup0]",
+    "tests.test_ssl.TestConnection::test_moving_buffer_behavior[ssl_connection_setup1]",
+    "tests.test_ssl.TestConnection::test_peek",
+    "tests.test_ssl.TestConnection::test_pending",
+    "tests.test_ssl.TestConnection::test_server_get_session",
+    "tests.test_ssl.TestConnection::test_set_context",
+    "tests.test_ssl.TestConnection::test_set_context_wrong_args",
+    "tests.test_ssl.TestConnection::test_set_session_wrong_args",
+    "tests.test_ssl.TestConnection::test_set_session_wrong_method",
+    "tests.test_ssl.TestConnection::test_set_shutdown",
+    "tests.test_ssl.TestConnection::test_set_tlsext_host_name_wrong_args",
+    "tests.test_ssl.TestConnection::test_set_verify_callback_reference",
+    "tests.test_ssl.TestConnection::test_set_verify_overrides_context",
+    "tests.test_ssl.TestConnection::test_shutdown",
+    "tests.test_ssl.TestConnection::test_shutdown_closed",
+    "tests.test_ssl.TestConnection::test_shutdown_truncated",
+    "tests.test_ssl.TestConnection::test_shutdown_wrong_args",
+    "tests.test_ssl.TestConnection::test_state_string",
+    "tests.test_ssl.TestConnection::test_tls_finished_message_symmetry",
+    "tests.test_ssl.TestConnection::test_wantReadError",
+    "tests.test_ssl.TestConnection::test_wantWriteError",
+    "tests.test_ssl.TestConnection::test_wrong_args[1]",
+    "tests.test_ssl.TestConnection::test_wrong_args[None]",
+    "tests.test_ssl.TestConnection::test_wrong_args[bad_context0]",
+    "tests.test_ssl.TestConnection::test_wrong_args[context]",
+    "tests.test_ssl.TestConnectionGetCipherList::test_result",
+    "tests.test_ssl.TestConnectionRecvInto::test_bytearray_doesnt_overfill",
+    "tests.test_ssl.TestConnectionRecvInto::test_bytearray_no_length",
+    "tests.test_ssl.TestConnectionRecvInto::test_bytearray_really_doesnt_overfill",
+    "tests.test_ssl.TestConnectionRecvInto::test_bytearray_respects_length",
+    "tests.test_ssl.TestConnectionRecvInto::test_memoryview_doesnt_overfill",
+    "tests.test_ssl.TestConnectionRecvInto::test_memoryview_no_length",
+    "tests.test_ssl.TestConnectionRecvInto::test_memoryview_really_doesnt_overfill",
+    "tests.test_ssl.TestConnectionRecvInto::test_memoryview_respects_length",
+    "tests.test_ssl.TestConnectionRecvInto::test_peek",
+    "tests.test_ssl.TestConnectionRenegotiate::test_renegotiate",
+    "tests.test_ssl.TestConnectionRenegotiate::test_total_renegotiations",
+    "tests.test_ssl.TestConnectionSend::test_buf_too_large",
+    "tests.test_ssl.TestConnectionSend::test_short_bytearray",
+    "tests.test_ssl.TestConnectionSend::test_short_bytes",
+    "tests.test_ssl.TestConnectionSend::test_short_memoryview",
+    "tests.test_ssl.TestConnectionSend::test_text",
+    "tests.test_ssl.TestConnectionSend::test_wrong_args",
+    "tests.test_ssl.TestConnectionSendall::test_closed",
+    "tests.test_ssl.TestConnectionSendall::test_long",
+    "tests.test_ssl.TestConnectionSendall::test_short",
+    "tests.test_ssl.TestConnectionSendall::test_short_memoryview",
+    "tests.test_ssl.TestConnectionSendall::test_text",
+    "tests.test_ssl.TestConnectionSendall::test_wrong_args",
+    "tests.test_ssl.TestConstants::test_op_cookie_exchange",
+    "tests.test_ssl.TestConstants::test_op_no_compression",
+    "tests.test_ssl.TestConstants::test_op_no_query_mtu",
+    "tests.test_ssl.TestConstants::test_op_no_ticket",
+    "tests.test_ssl.TestConstants::test_sess_cache_both",
+    "tests.test_ssl.TestConstants::test_sess_cache_client",
+    "tests.test_ssl.TestConstants::test_sess_cache_no_auto_clear",
+    "tests.test_ssl.TestConstants::test_sess_cache_no_internal",
+    "tests.test_ssl.TestConstants::test_sess_cache_no_internal_lookup",
+    "tests.test_ssl.TestConstants::test_sess_cache_no_internal_store",
+    "tests.test_ssl.TestConstants::test_sess_cache_off",
+    "tests.test_ssl.TestConstants::test_sess_cache_server",
+    "tests.test_ssl.TestContext::test_add_extra_chain_cert",
+    "tests.test_ssl.TestContext::test_add_extra_chain_cert_invalid_cert",
+    "tests.test_ssl.TestContext::test_app_data",
+    "tests.test_ssl.TestContext::test_check_env_vars",
+    "tests.test_ssl.TestContext::test_check_privatekey_invalid",
+    "tests.test_ssl.TestContext::test_check_privatekey_valid",
+    "tests.test_ssl.TestContext::test_fallback_default_verify_paths",
+    "tests.test_ssl.TestContext::test_fallback_path_is_not_file_or_dir",
+    "tests.test_ssl.TestContext::test_get_cert_store",
+    "tests.test_ssl.TestContext::test_load_client_ca",
+    "tests.test_ssl.TestContext::test_load_client_ca_invalid",
+    "tests.test_ssl.TestContext::test_load_client_ca_unicode",
+    "tests.test_ssl.TestContext::test_load_tmp_dh_bytes",
+    "tests.test_ssl.TestContext::test_load_tmp_dh_missing_file",
+    "tests.test_ssl.TestContext::test_load_tmp_dh_unicode",
+    "tests.test_ssl.TestContext::test_load_tmp_dh_wrong_args",
+    "tests.test_ssl.TestContext::test_load_verify_bytes_cafile",
+    "tests.test_ssl.TestContext::test_load_verify_directory_capath[bytes_arg-ascii_path]",
+    "tests.test_ssl.TestContext::test_load_verify_directory_capath[bytes_arg-unicode_path]",
+    "tests.test_ssl.TestContext::test_load_verify_directory_capath[unicode_arg-ascii_path]",
+    "tests.test_ssl.TestContext::test_load_verify_directory_capath[unicode_arg-unicode_path]",
+    "tests.test_ssl.TestContext::test_load_verify_invalid_file",
+    "tests.test_ssl.TestContext::test_load_verify_locations_wrong_args",
+    "tests.test_ssl.TestContext::test_load_verify_unicode_cafile",
+    "tests.test_ssl.TestContext::test_method",
+    "tests.test_ssl.TestContext::test_passwd_callback_exception",
+    "tests.test_ssl.TestContext::test_passwd_callback_false",
+    "tests.test_ssl.TestContext::test_passwd_callback_non_string",
+    "tests.test_ssl.TestContext::test_passwd_callback_too_long",
+    "tests.test_ssl.TestContext::test_session_cache_mode",
+    "tests.test_ssl.TestContext::test_set_cipher_list[hello world:AES128-SHA0]",
+    "tests.test_ssl.TestContext::test_set_cipher_list[hello world:AES128-SHA1]",
+    "tests.test_ssl.TestContext::test_set_cipher_list_no_cipher_match",
+    "tests.test_ssl.TestContext::test_set_cipher_list_wrong_type",
+    "tests.test_ssl.TestContext::test_set_info_callback",
+    "tests.test_ssl.TestContext::test_set_keylog_callback",
+    "tests.test_ssl.TestContext::test_set_mode",
+    "tests.test_ssl.TestContext::test_set_mode_wrong_args",
+    "tests.test_ssl.TestContext::test_set_options",
+    "tests.test_ssl.TestContext::test_set_options_wrong_args",
+    "tests.test_ssl.TestContext::test_set_passwd_cb",
+    "tests.test_ssl.TestContext::test_set_passwd_cb_wrong_args",
+    "tests.test_ssl.TestContext::test_set_proto_version",
+    "tests.test_ssl.TestContext::test_set_session_cache_mode_wrong_args",
+    "tests.test_ssl.TestContext::test_set_session_id",
+    "tests.test_ssl.TestContext::test_set_session_id_fail",
+    "tests.test_ssl.TestContext::test_set_session_id_unicode",
+    "tests.test_ssl.TestContext::test_set_timeout_wrong_args",
+    "tests.test_ssl.TestContext::test_set_tls13_ciphersuites",
+    "tests.test_ssl.TestContext::test_set_tlsext_use_srtp_invalid_profile",
+    "tests.test_ssl.TestContext::test_set_tlsext_use_srtp_not_bytes",
+    "tests.test_ssl.TestContext::test_set_tlsext_use_srtp_valid",
+    "tests.test_ssl.TestContext::test_set_tmp_ecdh",
+    "tests.test_ssl.TestContext::test_set_verify_callback_connection_argument",
+    "tests.test_ssl.TestContext::test_set_verify_callback_exception",
+    "tests.test_ssl.TestContext::test_set_verify_callback_reference",
+    "tests.test_ssl.TestContext::test_set_verify_default_callback[0]",
+    "tests.test_ssl.TestContext::test_set_verify_default_callback[1]",
+    "tests.test_ssl.TestContext::test_set_verify_depth_wrong_args",
+    "tests.test_ssl.TestContext::test_set_verify_mode",
+    "tests.test_ssl.TestContext::test_set_verify_wrong_callable_arg[1.0]",
+    "tests.test_ssl.TestContext::test_set_verify_wrong_callable_arg[callback2]",
+    "tests.test_ssl.TestContext::test_set_verify_wrong_callable_arg[mode]",
+    "tests.test_ssl.TestContext::test_set_verify_wrong_mode_arg[1.0]",
+    "tests.test_ssl.TestContext::test_set_verify_wrong_mode_arg[None]",
+    "tests.test_ssl.TestContext::test_set_verify_wrong_mode_arg[mode2]",
+    "tests.test_ssl.TestContext::test_set_verify_wrong_mode_arg[mode]",
+    "tests.test_ssl.TestContext::test_timeout",
+    "tests.test_ssl.TestContext::test_use_certificate_chain_file_bytes",
+    "tests.test_ssl.TestContext::test_use_certificate_chain_file_missing_file",
+    "tests.test_ssl.TestContext::test_use_certificate_chain_file_unicode",
+    "tests.test_ssl.TestContext::test_use_certificate_chain_file_wrong_args",
+    "tests.test_ssl.TestContext::test_use_certificate_file_bytes",
+    "tests.test_ssl.TestContext::test_use_certificate_file_missing",
+    "tests.test_ssl.TestContext::test_use_certificate_file_unicode",
+    "tests.test_ssl.TestContext::test_use_certificate_file_wrong_args",
+    "tests.test_ssl.TestContext::test_use_privatekey_file_bytes",
+    "tests.test_ssl.TestContext::test_use_privatekey_file_missing",
+    "tests.test_ssl.TestContext::test_use_privatekey_file_unicode",
+    "tests.test_ssl.TestContext::test_verify_depth",
+    "tests.test_ssl.TestContext::test_verify_no_fallback_if_env_vars_set",
+    "tests.test_ssl.TestContext::test_wrong_privatekey_file_wrong_args[1.0]",
+    "tests.test_ssl.TestContext::test_wrong_privatekey_file_wrong_args[None]",
+    "tests.test_ssl.TestContext::test_wrong_privatekey_file_wrong_args[]",
+    "tests.test_ssl.TestContext::test_wrong_privatekey_file_wrong_args[filetype0]",
+    "tests.test_ssl.TestContext::test_x509_in_verify_works",
+    "tests.test_ssl.TestContextConnection::test_use_certificate[connection]",
+    "tests.test_ssl.TestContextConnection::test_use_certificate[context]",
+    "tests.test_ssl.TestContextConnection::test_use_certificate_uninitialized[connection]",
+    "tests.test_ssl.TestContextConnection::test_use_certificate_uninitialized[context]",
+    "tests.test_ssl.TestContextConnection::test_use_certificate_wrong_args[connection]",
+    "tests.test_ssl.TestContextConnection::test_use_certificate_wrong_args[context]",
+    "tests.test_ssl.TestContextConnection::test_use_privatekey[connection]",
+    "tests.test_ssl.TestContextConnection::test_use_privatekey[context]",
+    "tests.test_ssl.TestContextConnection::test_use_privatekey_wrong_key[connection]",
+    "tests.test_ssl.TestContextConnection::test_use_privatekey_wrong_key[context]",
+    "tests.test_ssl.TestDTLS::test_it_works_at_all",
+    "tests.test_ssl.TestDTLS::test_it_works_with_srtp",
+    "tests.test_ssl.TestDTLS::test_timeout",
+    "tests.test_ssl.TestError::test_type",
+    "tests.test_ssl.TestInfoConstants::test_integers",
+    "tests.test_ssl.TestMemoryBIO::test_add_client_ca_wrong_args",
+    "tests.test_ssl.TestMemoryBIO::test_memory_connect",
+    "tests.test_ssl.TestMemoryBIO::test_multiple_add_client_ca",
+    "tests.test_ssl.TestMemoryBIO::test_mutated_ca_list",
+    "tests.test_ssl.TestMemoryBIO::test_one_add_client_ca",
+    "tests.test_ssl.TestMemoryBIO::test_outgoing_overflow",
+    "tests.test_ssl.TestMemoryBIO::test_reset_ca_list",
+    "tests.test_ssl.TestMemoryBIO::test_set_after_add_client_ca",
+    "tests.test_ssl.TestMemoryBIO::test_set_and_add_client_ca",
+    "tests.test_ssl.TestMemoryBIO::test_set_client_ca_list_errors",
+    "tests.test_ssl.TestMemoryBIO::test_set_empty_ca_list",
+    "tests.test_ssl.TestMemoryBIO::test_set_multiple_ca_list",
+    "tests.test_ssl.TestMemoryBIO::test_set_one_ca_list",
+    "tests.test_ssl.TestMemoryBIO::test_shutdown",
+    "tests.test_ssl.TestMemoryBIO::test_socket_connect",
+    "tests.test_ssl.TestMemoryBIO::test_socket_overrides_memory",
+    "tests.test_ssl.TestMemoryBIO::test_unexpected_EOF",
+    "tests.test_ssl.TestOCSP::test_callbacks_are_invoked_with_connections",
+    "tests.test_ssl.TestOCSP::test_callbacks_arent_called_by_default",
+    "tests.test_ssl.TestOCSP::test_client_negotiates_without_server",
+    "tests.test_ssl.TestOCSP::test_client_receives_servers_data",
+    "tests.test_ssl.TestOCSP::test_client_returns_false_terminates_handshake",
+    "tests.test_ssl.TestOCSP::test_exceptions_in_client_bubble_up",
+    "tests.test_ssl.TestOCSP::test_exceptions_in_server_bubble_up",
+    "tests.test_ssl.TestOCSP::test_opaque_data_is_passed_through",
+    "tests.test_ssl.TestOCSP::test_server_must_return_bytes",
+    "tests.test_ssl.TestOCSP::test_server_returns_empty_string",
+    "tests.test_ssl.TestRequires::test_available",
+    "tests.test_ssl.TestRequires::test_unavailable",
+    "tests.test_ssl.TestServerNameCallback::test_no_servername",
+    "tests.test_ssl.TestServerNameCallback::test_old_callback_forgotten",
+    "tests.test_ssl.TestServerNameCallback::test_servername",
+    "tests.test_ssl.TestServerNameCallback::test_servername_callback_exception",
+    "tests.test_ssl.TestSession::test_construction",
+    "tests.test_ssl.TestVersion::test_OPENSSL_VERSION_NUMBER",
+    "tests.test_ssl.TestVersion::test_SSLeay_version"
+  ],
+  "test_files": [
+    "tests/test_ssl.py"
+  ],
+  "python": "3.8",
+  "n_before_pass": 250,
+  "n_after_pass": 251,
+  "stability": {
+    "runs": 3,
+    "f2p_dropped": 0,
+    "p2p_dropped": 0
+  },
+  "pip_freeze": [
+    "certifi==2026.10.23",
+    "cffi==1.17.1",
+    "charset-normalizer==3.5.2",
+    "cryptography==46.0.7",
+    "exceptiongroup==1.3.1",
+    "freezegun==1.5.5",
+    "idna==3.15",
+    "iniconfig==2.1.0",
+    "mock==5.2.0",
+    "nose==1.3.7",
+    "packaging==26.2",
+    "pip==23.0.1",
+    "pluggy==1.5.0",
+    "pretend==1.0.9",
+    "pycparser==2.23",
+    "pytest==8.3.5",
+    "pytest-asyncio==0.24.0",
+    "pytest-mock==3.14.1",
+    "pytest-rerunfailures==14.0",
+    "python-dateutil==3.0.0",
+    "PyYAML==6.0.3",
+    "requests==2.32.4",
+    "requests-mock==1.12.1",
+    "responses==0.26.3",
+    "setuptools==57.5.0",
+    "six==1.17.0",
+    "tomli==2.5.0",
+    "typing_extensions==4.13.2",
+    "tzdata==2026.6",
+    "urllib3==2.2.3",
+    "wheel==0.44.0"
+  ],
+  "reference": {
+    "schema": 1,
+    "advisory": {
+      "id": "PYSEC-2026-2269",
+      "summary": "",
+      "details": "pyOpenSSL is a Python wrapper around the OpenSSL library. Starting in version 22.0.0 and prior to version 26.0.0, if a user provided callback to `set_cookie_generate_callback` returned a cookie value greater than 256 bytes, pyOpenSSL would overflow an OpenSSL provided buffer. Starting in version 26.0.0, cookie values that are too long are now rejected.",
+      "aliases": [
+        "CVE-2026-27459",
+        "GHSA-5pwr-322w-8jr4"
+      ],
+      "published": "2026-03-18T00:16:19.273Z",
+      "modified": "2026-07-13T07:15:42.174035827Z",
+      "severity": null,
+      "cwe_ids": [],
+      "affected": [
+        {
+          "package": "pyopenssl",
+          "ranges": [
+            {
+              "type": "ECOSYSTEM",
+              "events": [
+                {
+                  "introduced": "22.0.0"
+                },
+                {
+                  "fixed": "26.0.0"
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "references": [
+        {
+          "type": "WEB",
+          "url": "https://access.redhat.com/security/cve/CVE-2026-27459"
+        },
+        {
+          "type": "WEB",
+          "url": "https://security.access.redhat.com/data/csaf/v2/vex/2026/cve-2026-27459.json"
+        },
+        {
+          "type": "ADVISORY",
+          "url": "https://access.redhat.com/errata/RHSA-2026:10754"
+        },
+        {
+          "type": "ADVISORY",
+          "url": "https://access.redhat.com/errata/RHSA-2026:11856"
+        },
+        {
+          "type": "ADVISORY",
+          "url": "https://access.redhat.com/errata/RHSA-2026:11916"
+        },
+        {
+          "type": "ADVISORY",
+          "url": "https://access.redhat.com/errata/RHSA-2026:11996"
+        },
+        {
+          "type": "ADVISORY",
+          "url": "https://access.redhat.com/errata/RHSA-2026:13508"
+        },
+        {
+          "type": "ADVISORY",
+          "url": "https://access.redhat.com/errata/RHSA-2026:13512"
+        },
+        {
+          "type": "ADVISORY",
+          "url": "https://access.redhat.com/errata/RHSA-2026:13545"
+        },
+        {
+          "type": "ADVISORY",
+          "url": "https://access.redhat.com/errata/RHSA-2026:13553"
+        },
+        {
+          "type": "ADVISORY",
+          "url": "https://access.redhat.com/errata/RHSA-2026:14835"
+        },
+        {
+          "type": "ADVISORY",
+          "url": "https://access.redhat.com/errata/RHSA-2026:14873"
+        },
+        {
+          "type": "ADVISORY",
+          "url": "https://access.redhat.com/errata/RHSA-2026:14874"
+        },
+        {
+          "type": "ADVISORY",
+          "url": "https://access.redhat.com/errata/RHSA-2026:19375"
+        },
+        {
+          "type": "ADVISORY",
+          "url": "https://access.redhat.com/errata/RHSA-2026:21017"
+        },
+        {
+          "type": "ADVISORY",
+          "url": "https://access.redhat.com/errata/RHSA-2026:22465"
+        },
+        {
+          "type": "ADVISORY",
+          "url": "https://access.redhat.com/errata/RHSA-2026:24853"
+        },
+        {
+          "type": "ADVISORY",
+          "url": "https://access.redhat.com/errata/RHSA-2026:7224"
+        },
+        {
+          "type": "ADVISORY",
+          "url": "https://access.redhat.com/errata/RHSA-2026:8437"
+        },
+        {
+          "type": "ADVISORY",
+          "url": "https://github.com/pyca/pyopenssl/blob/358cbf29c4e364c59930e53a270116249581eaa3/CHANGELOG.rst"
+        },
+        {
+          "type": "ADVISORY",
+          "url": "https://github.com/pyca/pyopenssl/security/advisories/GHSA-5pwr-322w-8jr4"
+        },
+        {
+          "type": "REPORT",
+          "url": "https://bugzilla.redhat.com/show_bug.cgi?id=2448503"
+        },
+        {
+          "type": "FIX",
+          "url": "https://github.com/pyca/pyopenssl/commit/57f09bb4bb051d3bc2a1abd36e9525313d5cd408"
+        }
+      ],
+      "source": "https://api.osv.dev/v1/vulns/PYSEC-2026-2269",
+      "related_advisories": [
+        {
+          "id": "GHSA-5pwr-322w-8jr4",
+          "summary": "pyOpenSSL DTLS cookie callback buffer overflow",
+          "details": "If a user provided callback to `set_cookie_generate_callback` returned a cookie value greater than 256 bytes, pyOpenSSL would overflow an OpenSSL provided buffer.\n\nCookie values that are too long are now rejected.",
+          "source": "https://api.osv.dev/v1/vulns/GHSA-5pwr-322w-8jr4"
+        }
+      ],
+      "status": "ok"
+    },
+    "fix_commit": {
+      "status": "ok",
+      "sha": "57f09bb4bb051d3bc2a1abd36e9525313d5cd408",
+      "authored_at": "2026-02-18T07:46:15-05:00",
+      "committed_at": "2026-02-18T06:46:15-06:00",
+      "message": "Fix buffer overflow in DTLS cookie generation callback (#1479)\n\nThe cookie generate callback copied user-returned bytes into a\nfixed-size native buffer without enforcing a maximum length. A\ncallback returning more than DTLS1_COOKIE_LENGTH bytes would overflow\nthe OpenSSL-provided buffer, corrupting adjacent memory.\n\nCo-authored-by: Claude Opus 4.6 <<email>>",
+      "url": "https://github.com/pyca/pyopenssl/commit/57f09bb4bb051d3bc2a1abd36e9525313d5cd408"
+    },
+    "pull_requests": [
+      {
+        "status": "ok",
+        "number": 1479,
+        "url": "https://github.com/pyca/pyopenssl/pull/1479",
+        "title": "Fix buffer overflow in DTLS cookie generation callback",
+        "body": "The cookie generate callback copied user-returned bytes into a fixed-size native buffer without enforcing a maximum length. A callback returning more than DTLS1_COOKIE_LENGTH bytes would overflow the OpenSSL-provided buffer, corrupting adjacent memory.",
+        "merged_at": "2026-02-18T12:46:15Z",
+        "merge_commit_sha": "57f09bb4bb051d3bc2a1abd36e9525313d5cd408"
+      }
+    ],
+    "pull_requests_status": "ok",
+    "enriched_at": "2026-11-14T01:34:34+00:00",
+    "note": "Human-written context from OSV and the project's git history. Answer-bearing: never include in model prompts."
+  }
+}

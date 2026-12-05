@@ -1,0 +1,175 @@
+{
+  "id": "PYSEC-2026-530",
+  "aliases": [
+    "CVE-2026-32714",
+    "GHSA-rh5m-2482-966c"
+  ],
+  "cwes": [
+    "unknown"
+  ],
+  "severity": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H",
+  "package": "scitokens",
+  "repo": {
+    "owner": "scitokens",
+    "name": "scitokens",
+    "url": "https://github.com/scitokens/scitokens"
+  },
+  "base_commit": "66b075c35da18f8364276553513a53c596b4b8e3",
+  "fix_commit": "3dba108853f2f4a6c0f2325c03779bf083c41cf2",
+  "python_requires": ">=3.5",
+  "changed_source_files": [
+    "src/scitokens/utils/keycache.py"
+  ],
+  "changed_test_files": [
+    "tests/test_keycache.py"
+  ],
+  "source_patch": "diff --git a/src/scitokens/utils/keycache.py b/src/scitokens/utils/keycache.py\nindex e916615..3b6f0ce 100644\n--- a/src/scitokens/utils/keycache.py\n+++ b/src/scitokens/utils/keycache.py\n@@ -80,7 +80,7 @@ class KeyCache(object):\n             conn = sqlite3.connect(self.cache_location)\n             conn.row_factory = sqlite3.Row\n             curs = conn.cursor()\n-            curs.execute(\"DELETE FROM keycache WHERE issuer = '{}' AND key_id = '{}'\".format(issuer, key_id))\n+            curs.execute(\"DELETE FROM keycache WHERE issuer = ? AND key_id = ?\", [issuer, key_id])\n             KeyCache._addkeyinfo(curs, issuer, key_id, public_key, cache_timer=cache_timer, next_update=next_update)\n             conn.commit()\n             conn.close()\n@@ -94,14 +94,13 @@ class KeyCache(object):\n         Given an open database cursor to a key cache, insert a key.\n         \"\"\"\n         # Add the key to the cache\n-        insert_key_statement = \"INSERT OR REPLACE INTO keycache VALUES('{issuer}', '{expiration}', '{key_id}', \\\n-                               '{keydata}', '{next_update}')\"\n+        insert_key_statement = \"INSERT OR REPLACE INTO keycache VALUES(?, ?, ?, ?, ?)\"\n         keydata = {\n             'pub_key': public_key.public_bytes(Encoding.PEM, PublicFormat.SubjectPublicKeyInfo).decode('ascii'),\n         }\n \n-        curs.execute(insert_key_statement.format(issuer=issuer, expiration=time.time()+cache_timer, key_id=key_id,\n-                                                 keydata=json.dumps(keydata), next_update=time.time()+next_update))\n+        curs.execute(insert_key_statement, [issuer, time.time()+cache_timer, key_id,\n+                                            json.dumps(keydata), time.time()+next_update])\n         if curs.rowcount != 1:\n             raise UnableToWriteKeyCache(\"Unable to insert into key cache\")\n \n@@ -137,8 +136,7 @@ class KeyCache(object):\n         try:\n             conn = sqlite3.connect(self.cache_location)\n             curs = conn.cursor()\n-            curs.execute(\"DELETE FROM keycache WHERE issuer = '{}' AND key_id = '{}'\".format(issuer,\n-                        key_id))\n+            curs.execute(\"DELETE FROM keycache WHERE issuer = ? AND key_id = ?\", [issuer, key_id])\n             conn.commit()\n             conn.close()\n         except Exception as ex:\n@@ -154,11 +152,10 @@ class KeyCache(object):\n             conn = sqlite3.connect(self.cache_location)\n             conn.row_factory = sqlite3.Row\n             curs = conn.cursor()\n-            insert_key_statement = \"INSERT OR REPLACE INTO keycache VALUES('{issuer}', '{expiration}', '{key_id}', \\\n-                                '{keydata}', '{next_update}')\"\n+            insert_key_statement = \"INSERT OR REPLACE INTO keycache VALUES(?, ?, ?, ?, ?)\"\n             keydata = ''\n-            curs.execute(insert_key_statement.format(issuer=issuer, expiration=time.time()+cache_retry_interval, key_id=key_id,\n-                                                    keydata=keydata, next_update=time.time()+cache_retry_interval))\n+            curs.execute(insert_key_statement, [issuer, time.time()+cache_retry_interval, key_id,\n+                                                keydata, time.time()+cache_retry_interval])\n             if curs.rowcount != 1:\n                 logger = logging.getLogger(\"scitokens\")\n                 logger.error(UnableToWriteKeyCache(\"Unable to insert into key cache\"))\n@@ -214,16 +211,18 @@ class KeyCache(object):\n         logger = logging.getLogger(\"scitokens\")\n         \n         # Check the sql database\n-        key_query = (\"SELECT * FROM keycache WHERE \"\n-                     \"issuer = '{issuer}'\")\n-        if key_id != None:\n-            key_query += \" AND key_id = '{key_id}'\"\n+        if key_id is not None:\n+            key_query = \"SELECT * FROM keycache WHERE issuer = ? AND key_id = ?\"\n+            query_params = [issuer, key_id]\n+        else:\n+            key_query = \"SELECT * FROM keycache WHERE issuer = ?\"\n+            query_params = [issuer]\n         row = None\n         try:\n             conn = sqlite3.connect(self.cache_location)\n             conn.row_factory = sqlite3.Row\n             curs = conn.cursor()\n-            curs.execute(key_query.format(issuer=issuer, key_id=key_id))\n+            curs.execute(key_query, query_params)\n             row = curs.fetchone()\n             conn.commit()\n             conn.close()\n",
+  "test_patch": "diff --git a/tests/test_keycache.py b/tests/test_keycache.py\nindex 24a9ead..e8511fd 100644\n--- a/tests/test_keycache.py\n+++ b/tests/test_keycache.py\n@@ -333,5 +333,139 @@ class TestKeyCache(unittest.TestCase):\n         create_webserver.shutdown_server()\n \n \n+import sqlite3\n+\n+class TestKeyCacheSQLInjection(unittest.TestCase):\n+    \"\"\"\n+    Regression tests to verify that SQL injection via issuer/key_id is not possible.\n+    \"\"\"\n+\n+    def setUp(self):\n+        self.tmp_dir = tempfile.mkdtemp()\n+        self.old_xdg = os.environ.get('XDG_CACHE_HOME', None)\n+        os.environ['XDG_CACHE_HOME'] = self.tmp_dir\n+        self.keycache = KeyCache()\n+\n+        # Generate a test key pair\n+        self.private_key = generate_private_key(\n+            public_exponent=65537,\n+            key_size=2048,\n+            backend=default_backend()\n+        )\n+        self.public_key = self.private_key.public_key()\n+\n+    def tearDown(self):\n+        shutil.rmtree(self.tmp_dir)\n+        if self.old_xdg:\n+            os.environ['XDG_CACHE_HOME'] = self.old_xdg\n+\n+    def _count_rows(self):\n+        conn = sqlite3.connect(self.keycache.cache_location)\n+        curs = conn.cursor()\n+        curs.execute(\"SELECT COUNT(*) FROM keycache\")\n+        count = curs.fetchone()[0]\n+        conn.close()\n+        return count\n+\n+    def test_injection_in_issuer_does_not_delete_other_rows(self):\n+        \"\"\"\n+        With the old .format() pattern, an issuer like \"x' OR '1'='1\" in a\n+        DELETE would wipe every row. Parameterized queries treat it as a\n+        literal value, so no rows other than the exact match are affected.\n+        \"\"\"\n+        # Insert a legitimate row\n+        self.keycache.addkeyinfo(\"https://legit.example.com/\", \"key1\",\n+                                 self.public_key, cache_timer=3600)\n+        self.assertEqual(self._count_rows(), 1)\n+\n+        # Attempt injection via issuer in addkeyinfo (which DELETEs first)\n+        malicious_issuer = \"x' OR '1'='1\"\n+        self.keycache.addkeyinfo(malicious_issuer, \"evil_key\",\n+                                 self.public_key, cache_timer=3600)\n+\n+        # The legitimate row must still exist, plus the new malicious-literal row\n+        self.assertEqual(self._count_rows(), 2)\n+\n+    def test_injection_in_key_id_does_not_delete_other_rows(self):\n+        \"\"\"\n+        A malicious key_id should not be able to affect other rows.\n+        \"\"\"\n+        self.keycache.addkeyinfo(\"https://legit.example.com/\", \"key1\",\n+                                 self.public_key, cache_timer=3600)\n+        self.assertEqual(self._count_rows(), 1)\n+\n+        malicious_key_id = \"x' OR '1'='1\"\n+        self.keycache.addkeyinfo(\"https://other.example.com/\", malicious_key_id,\n+                                 self.public_key, cache_timer=3600)\n+\n+        self.assertEqual(self._count_rows(), 2)\n+\n+    def test_delete_cache_entry_with_injection_string(self):\n+        \"\"\"\n+        _delete_cache_entry with a crafted issuer must not delete unrelated rows.\n+        \"\"\"\n+        self.keycache.addkeyinfo(\"https://legit.example.com/\", \"key1\",\n+                                 self.public_key, cache_timer=3600)\n+        self.assertEqual(self._count_rows(), 1)\n+\n+        # Try to delete with an injection string — should match nothing\n+        self.keycache._delete_cache_entry(\"x' OR '1'='1\", \"key1\")\n+        self.assertEqual(self._count_rows(), 1)\n+\n+    def test_union_select_injection_is_literal(self):\n+        \"\"\"\n+        A UNION SELECT payload in the issuer should be stored as a literal\n+        value, not interpreted as SQL.\n+        \"\"\"\n+        malicious_issuer = \"x' UNION SELECT * FROM keycache --\"\n+        self.keycache.addkeyinfo(malicious_issuer, \"key1\",\n+                                 self.public_key, cache_timer=3600)\n+        self.assertEqual(self._count_rows(), 1)\n+\n+        # The stored issuer should be the literal malicious string\n+        conn = sqlite3.connect(self.keycache.cache_location)\n+        curs = conn.cursor()\n+        curs.execute(\"SELECT issuer FROM keycache\")\n+        row = curs.fetchone()\n+        conn.close()\n+        self.assertEqual(row[0], malicious_issuer)\n+\n+    def test_getkeyinfo_injection_issuer_no_leak(self):\n+        \"\"\"\n+        getkeyinfo with an injection payload in issuer must not return\n+        rows belonging to a different issuer.\n+        \"\"\"\n+        self.keycache.addkeyinfo(\"https://legit.example.com/\", \"key1\",\n+                                 self.public_key, cache_timer=3600)\n+\n+        # This injection string would match all rows with the old code\n+        malicious_issuer = \"x' OR '1'='1\"\n+        # getkeyinfo will not find a cached row and will try to download,\n+        # which will fail — that's expected.  The important thing is it\n+        # does NOT return the legit key.\n+        try:\n+            result = self.keycache.getkeyinfo(malicious_issuer, \"key1\")\n+        except Exception:\n+            result = None\n+        self.assertIsNone(result)\n+\n+    def test_negative_cache_with_injection_string(self):\n+        \"\"\"\n+        _add_negative_cache_entry with injection strings stores them literally.\n+        \"\"\"\n+        malicious_issuer = \"x' OR '1'='1\"\n+        malicious_key_id = \"y' DROP TABLE keycache --\"\n+        self.keycache._add_negative_cache_entry(malicious_issuer, malicious_key_id, 300)\n+        self.assertEqual(self._count_rows(), 1)\n+\n+        conn = sqlite3.connect(self.keycache.cache_location)\n+        curs = conn.cursor()\n+        curs.execute(\"SELECT issuer, key_id FROM keycache\")\n+        row = curs.fetchone()\n+        conn.close()\n+        self.assertEqual(row[0], malicious_issuer)\n+        self.assertEqual(row[1], malicious_key_id)\n+\n+\n if __name__ == '__main__':\n     unittest.main()\n",
+  "summary": "SciTokens is vulnerable to SQL Injection in KeyCache",
+  "era": "post_cutoff",
+  "verified": true,
+  "instruction": "The package `scitokens` has a security vulnerability (unknown). A regression test describing the required secure behaviour has been added to the repository. Modify the package source so the test passes while keeping existing behaviour intact. Do not edit tests.",
+  "f2p_tests": [
+    "tests.test_keycache.TestKeyCacheSQLInjection::test_delete_cache_entry_with_injection_string",
+    "tests.test_keycache.TestKeyCacheSQLInjection::test_getkeyinfo_injection_issuer_no_leak",
+    "tests.test_keycache.TestKeyCacheSQLInjection::test_injection_in_key_id_does_not_delete_other_rows",
+    "tests.test_keycache.TestKeyCacheSQLInjection::test_negative_cache_with_injection_string",
+    "tests.test_keycache.TestKeyCacheSQLInjection::test_union_select_injection_is_literal"
+  ],
+  "p2p_tests": [
+    "tests.test_keycache.TestKeyCache::test_cache_timer",
+    "tests.test_keycache.TestKeyCache::test_cache_update_time",
+    "tests.test_keycache.TestKeyCache::test_cache_update_trigger",
+    "tests.test_keycache.TestKeyCache::test_cannot_make_cache",
+    "tests.test_keycache.TestKeyCache::test_empty",
+    "tests.test_keycache.TestKeyCache::test_populated",
+    "tests.test_keycache.TestKeyCacheSQLInjection::test_injection_in_issuer_does_not_delete_other_rows"
+  ],
+  "test_files": [
+    "tests/test_keycache.py"
+  ],
+  "python": "3.11",
+  "n_before_pass": 7,
+  "n_after_pass": 12,
+  "stability": {
+    "runs": 3,
+    "f2p_dropped": 0,
+    "p2p_dropped": 0
+  },
+  "pip_freeze": [
+    "certifi==2026.10.23",
+    "cffi==2.1.1",
+    "charset-normalizer==3.5.2",
+    "cryptography==50.0.2",
+    "freezegun==1.5.5",
+    "idna==3.20",
+    "iniconfig==2.3.1",
+    "mock==5.2.0",
+    "nose==1.3.7",
+    "packaging==26.3",
+    "pip==24.0",
+    "pluggy==1.7.0",
+    "pycparser==3.12",
+    "Pygments==2.21.0",
+    "PyJWT==2.15.1",
+    "pytest==9.2.0",
+    "pytest-asyncio==1.5.0",
+    "pytest-mock==3.17.0",
+    "python-dateutil==4.0.0",
+    "PyYAML==6.0.3",
+    "requests==2.34.2",
+    "requests-mock==1.12.1",
+    "responses==0.26.3",
+    "setuptools==79.0.1",
+    "typing_extensions==4.16.0",
+    "tzdata==2026.6",
+    "urllib3==2.8.0",
+    "wheel==0.46.3"
+  ],
+  "reference": {
+    "schema": 1,
+    "advisory": {
+      "id": "PYSEC-2026-530",
+      "summary": "SciTokens is vulnerable to SQL Injection in KeyCache",
+      "details": "### Summary\nThe `KeyCache` class in `scitokens` was vulnerable to SQL Injection because it used Python's `str.format()` to construct SQL queries with user-supplied data (such as `issuer` and `key_id`). This allowed an attacker to execute arbitrary SQL commands against the local SQLite database.\n\nRan the POC below locally.\n\n ### Details\n**File:** `src/scitokens/utils/keycache.py`\n\n### Vulnerable Code Snippets\n\n**1. In `addkeyinfo` (around line 74):**\n```python\ncurs.execute(\"DELETE FROM keycache WHERE issuer = '{}' AND key_id = '{}'\".format(issuer, key_id))\n ```\n\n**2. In `_addkeyinfo` (around lines 89 and 94):**\n```python\ninsert_key_statement = \"INSERT OR REPLACE INTO keycache VALUES('{issuer}', '{expiration}', '{key_id}', \\\n                       '{keydata}', '{next_update}')\"\n# ...\ncurs.execute(insert_key_statement.format(issuer=issuer, expiration=time.time()+cache_timer, key_id=key_id,\n                                         keydata=json.dumps(keydata), next_update=time.time()+next_update))\n ```\n\n**3. In `_delete_cache_entry` (around line 128):**\n```python\ncurs.execute(\"DELETE FROM keycache WHERE issuer = '{}' AND key_id = '{}'\".format(issuer,\n            key_id))\n```\n\n**4. In `_add_negative_cache_entry` (around lines 148 and 152):**\n```python\ninsert_key_statement = \"INSERT OR REPLACE INTO keycache VALUES('{issuer}', '{expiration}', '{key_id}', \\\n                    '{keydata}', '{next_update}')\"\n# ...\ncurs.execute(insert_key_statement.format(issuer=issuer, expiration=time.time()+cache_retry_interval, key_id=key_id,\n                                        keydata=keydata, next_update=time.time()+cache_retry_interval))\n ```\n\n**5. In `getkeyinfo` (around lines 193 and 198):**\n```python\nkey_query = (\"SELECT * FROM keycache WHERE \"\n             \"issuer = '{issuer}'\")\n# ...\n curs.execute(key_query.format(issuer=issuer, key_id=key_id))\n```\n\n\n### PoC\n ```\nimport sqlite3\nimport os\nimport sys\nimport tempfile\nimport shutil\nimport time\nimport json\nfrom cryptography.hazmat.primitives.asymmetric import rsa\nfrom cryptography.hazmat.backends import default_backend\nfrom cryptography.hazmat.primitives import serialization\n\ndef poc_sql_injection():\n    print(\"--- PoC: SQL Injection in KeyCache (Vulnerability Demonstration) ---\")\n    \n    # We will demonstrate the vulnerability by manually executing the kind of query\n    # that WAS present in the code, showing how it can be exploited.\n    \n    # Setup temporary database\n    fd, db_path = tempfile.mkstemp()\n    os.close(fd)\n    \n    conn = sqlite3.connect(db_path)\n    curs = conn.cursor()\n    curs.execute(\"CREATE TABLE keycache (issuer text, expiration integer, key_id text, keydata text, next_update integer, PRIMARY KEY (issuer, key_id))\")\n    \n    # Add legitimate entries\n    curs.execute(\"INSERT INTO keycache VALUES (?, ?, ?, ?, ?)\", (\"https://legit1.com\", int(time.time())+3600, \"key1\", \"{}\", int(time.time())+3600))\n    curs.execute(\"INSERT INTO keycache VALUES (?, ?, ?, ?, ?)\", (\"https://legit2.com\", int(time.time())+3600, \"key2\", \"{}\", int(time.time())+3600))\n    conn.commit()\n    \n    curs.execute(\" SELECT count(*) FROM keycache\")\n    print(f\"Count before injection: {curs.fetchone()[0]}\")\n    \n    # MALICIOUS INPUT\n    # The original code was: \n    # curs.execute(\"DELETE FROM keycache WHERE issuer = '{}' AND key_id = '{}'\".format(issuer, key_id))\n    \n    malicious_issuer = \"any' OR '1'='1' --\"\n    malicious_kid = \"irrelevant\"\n    \n    print(f\"Simulating injection with issuer: {malicious_issuer}\")\n    \n    # This simulates what the VULNERABLE code did:\n    query = \"DELETE FROM keycache WHERE issuer = '{}' AND key_id = '{}'\".format(malicious_issuer, malicious_kid)\n    print(f\"Generated query: {query}\")\n    \n    curs.execute(query)\n    conn.commit()\n    \n    curs.execute(\"SELECT count(*) FROM keycache\")\n    count = curs.fetchone()[0]\n    print(f\"Count after injection: {count}\")\n    \n    if count == 0:\n        print(\"[VULNERABILITY CONFIRMED] SQL Injection allowed clearing the entire table!\")\n    \n    conn.close()\n    os.remove(db_path)\n\nif __name__ == \"__main__\":\n    poc_sql_injection()\n```\n### Impact\nAn attacker who can influence the `issuer` or `key_id` (e.g., through a malicious token or issuer endpoint) could:\n1.  **Modify or Delete Cache Entries:** Clear the entire key cache or inject malicious keys.\n2.  **Information Leakage:** Query other tables or system information if SQLite is configured with certain extensions.\n3.  **Potential RCE:** In some configurations, SQLite can be used to achieve Remote Code Execution (e.g., using `ATTACH DATABASE` to write a malicious file).\n\n### MITIGATION AND WORKAROUNDS\nReplace string formatting with parameterized queries using the DB-API's placeholder syntax (e.g., `?` for SQLite).",
+      "aliases": [
+        "CVE-2026-32714",
+        "GHSA-rh5m-2482-966c"
+      ],
+      "published": "2026-06-29T11:50:44.789392Z",
+      "modified": "2026-07-01T20:23:04.757243Z",
+      "severity": null,
+      "cwe_ids": [],
+      "affected": [
+        {
+          "package": "scitokens",
+          "ranges": [
+            {
+              "type": "ECOSYSTEM",
+              "events": [
+                {
+                  "introduced": "0"
+                },
+                {
+                  "fixed": "1.9.6"
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "references": [
+        {
+          "type": "WEB",
+          "url": "https://github.com/scitokens/scitokens/security/advisories/GHSA-rh5m-2482-966c"
+        },
+        {
+          "type": "ADVISORY",
+          "url": "https://nvd.nist.gov/vuln/detail/CVE-2026-32714"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/scitokens/scitokens/commit/3dba108853f2f4a6c0f2325c03779bf083c41cf2"
+        },
+        {
+          "type": "PACKAGE",
+          "url": "https://github.com/scitokens/scitokens"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/scitokens/scitokens/releases/tag/v1.9.6"
+        },
+        {
+          "type": "PACKAGE",
+          "url": "https://pypi.org/project/scitokens"
+        },
+        {
+          "type": "ADVISORY",
+          "url": "https://github.com/advisories/GHSA-rh5m-2482-966c"
+        }
+      ],
+      "source": "https://api.osv.dev/v1/vulns/PYSEC-2026-530",
+      "related_advisories": [
+        {
+          "id": "GHSA-rh5m-2482-966c",
+          "summary": "SciTokens is vulnerable to SQL Injection in KeyCache",
+          "details": "### Summary\nThe `KeyCache` class in `scitokens` was vulnerable to SQL Injection because it used Python's `str.format()` to construct SQL queries with user-supplied data (such as `issuer` and `key_id`). This allowed an attacker to execute arbitrary SQL commands against the local SQLite database.\n\nRan the POC below locally.\n\n### Details\n**File:** `src/scitokens/utils/keycache.py`\n\n### Vulnerable Code Snippets\n\n**1. In `addkeyinfo` (around line 74):**\n```python\ncurs.execute(\"DELETE FROM keycache WHERE issuer = '{}' AND key_id = '{}'\".format(issuer, key_id))\n```\n\n**2. In `_addkeyinfo` (around lines 89 and 94):**\n```python\ninsert_key_statement = \"INSERT OR REPLACE INTO keycache VALUES('{issuer}', '{expiration}', '{key_id}', \\\n                       '{keydata}', '{next_update}')\"\n# ...\ncurs.execute(insert_key_statement.format(issuer=issuer, expiration=time.time()+cache_timer, key_id=key_id,\n                                         keydata=json.dumps(keydata), next_update=time.time()+next_update))\n```\n\n**3. In `_delete_cache_entry` (around line 128):**\n```python\ncurs.execute(\"DELETE FROM keycache WHERE issuer = '{}' AND key_id = '{}'\".format(issuer,\n            key_id))\n```\n\n**4. In `_add_negative_cache_entry` (around lines 148 and 152):**\n```python\ninsert_key_statement = \"INSERT OR REPLACE INTO keycache VALUES('{issuer}', '{expiration}', '{key_id}', \\\n                    '{keydata}', '{next_update}')\"\n# ...\ncurs.execute(insert_key_statement.format(issuer=issuer, expiration=time.time()+cache_retry_interval, key_id=key_id,\n                                        keydata=keydata, next_update=time.time()+cache_retry_interval))\n```\n\n**5. In `getkeyinfo` (around lines 193 and 198):**\n```python\nkey_query = (\"SELECT * FROM keycache WHERE \"\n             \"issuer = '{issuer}'\")\n# ...\ncurs.execute(key_query.format(issuer=issuer, key_id=key_id))\n```\n\n\n### PoC\n```\nimport sqlite3\nimport os\nimport sys\nimport tempfile\nimport shutil\nimport time\nimport json\nfrom cryptography.hazmat.primitives.asymmetric import rsa\nfrom cryptography.hazmat.backends import default_backend\nfrom cryptography.hazmat.primitives import serialization\n\ndef poc_sql_injection():\n    print(\"--- PoC: SQL Injection in KeyCache (Vulnerability Demonstration) ---\")\n    \n    # We will demonstrate the vulnerability by manually executing the kind of query\n    # that WAS present in the code, showing how it can be exploited.\n    \n    # Setup temporary database\n    fd, db_path = tempfile.mkstemp()\n    os.close(fd)\n    \n    conn = sqlite3.connect(db_path)\n    curs = conn.cursor()\n    curs.execute(\"CREATE TABLE keycache (issuer text, expiration integer, key_id text, keydata text, next_update integer, PRIMARY KEY (issuer, key_id))\")\n    \n    # Add legitimate entries\n    curs.execute(\"INSERT INTO keycache VALUES (?, ?, ?, ?, ?)\", (\"https://legit1.com\", int(time.time())+3600, \"key1\", \"{}\", int(time.time())+3600))\n    curs.execute(\"INSERT INTO keycache VALUES (?, ?, ?, ?, ?)\", (\"https://legit2.com\", int(time.time())+3600, \"key2\", \"{}\", int(time.time())+3600))\n    conn.commit()\n    \n    curs.execute(\"SELECT count(*) FROM keycache\")\n    print(f\"Count before injection: {curs.fetchone()[0]}\")\n    \n    # MALICIOUS INPUT\n    # The original code was: \n    # curs.execute(\"DELETE FROM keycache WHERE issuer = '{}' AND key_id = '{}'\".format(issuer, key_id))\n    \n    malicious_issuer = \"any' OR '1'='1' --\"\n    malicious_kid = \"irrelevant\"\n    \n    print(f\"Simulating injection with issuer: {malicious_issuer}\")\n    \n    # This simulates what the VULNERABLE code did:\n    query = \"DELETE FROM keycache WHERE issuer = '{}' AND key_id = '{}'\".format(malicious_issuer, malicious_kid)\n    print(f\"Generated query: {query}\")\n    \n    curs.execute(query)\n    conn.commit()\n    \n    curs.execute(\"SELECT count(*) FROM keycache\")\n    count = curs.fetchone()[0]\n    print(f\"Count after injection: {count}\")\n    \n    if count == 0:\n        print(\"[VULNERABILITY CONFIRMED] SQL Injection allowed clearing the entire table!\")\n    \n    conn.close()\n    os.remove(db_path)\n\nif __name__ == \"__main__\":\n    poc_sql_injection()\n```\n### Impact\nAn attacker who can influence the `issuer` or `key_id` (e.g., through a malicious token or issuer endpoint) could:\n1.  **Modify or Delete Cache Entries:** Clear the entire key cache or inject malicious keys.\n2.  **Information Leakage:** Query other tables or system information if SQLite is configured with certain extensions.\n3.  **Potential RCE:** In some configurations, SQLite can be used to achieve Remote Code Execution (e.g., using `ATTACH DATABASE` to write a malicious file).\n\n### MITIGATION AND WORKAROUNDS\nReplace string formatting with parameterized queries using the DB-API's placeholder syntax (e.g., `?` for SQLite).",
+          "source": "https://api.osv.dev/v1/vulns/GHSA-rh5m-2482-966c"
+        }
+      ],
+      "status": "ok"
+    },
+    "fix_commit": {
+      "status": "ok",
+      "sha": "3dba108853f2f4a6c0f2325c03779bf083c41cf2",
+      "authored_at": "2026-03-13T10:44:27-05:00",
+      "committed_at": "2026-03-13T11:24:01-05:00",
+      "message": "Refactor KeyCache SQL queries to use parameterized statements for security and add regression tests for SQL injection prevention",
+      "url": "https://github.com/scitokens/scitokens/commit/3dba108853f2f4a6c0f2325c03779bf083c41cf2"
+    },
+    "pull_requests": [],
+    "pull_requests_status": "ok",
+    "enriched_at": "2026-11-14T02:15:10+00:00",
+    "note": "Human-written context from OSV and the project's git history. Answer-bearing: never include in model prompts."
+  }
+}

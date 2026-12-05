@@ -1,0 +1,286 @@
+{
+  "id": "PYSEC-2023-79",
+  "aliases": [
+    "CVE-2023-32059",
+    "GHSA-ph9x-4vc9-m39g"
+  ],
+  "cwes": [
+    "unknown"
+  ],
+  "severity": "",
+  "package": "vyper",
+  "repo": {
+    "owner": "vyperlang",
+    "name": "vyper",
+    "url": "https://github.com/vyperlang/vyper"
+  },
+  "base_commit": "3de1415ee77a9244eb04bdb695e249d3ec9ed868",
+  "fix_commit": "c3e68c302aa6e1429946473769dd1232145822ac",
+  "python_requires": ">=3.10,<4",
+  "changed_source_files": [
+    "vyper/codegen/context.py"
+  ],
+  "changed_test_files": [
+    "tests/parser/features/test_internal_call.py"
+  ],
+  "source_patch": "diff --git a/vyper/codegen/context.py b/vyper/codegen/context.py\nindex cc9f974..9902cd0 100644\n--- a/vyper/codegen/context.py\n+++ b/vyper/codegen/context.py\n@@ -267,10 +267,8 @@ class Context:\n         # _check(all(l.typ == r.typ for (l, r) in zip(args_ir, sig.args))\n \n         num_provided_kwargs = len(args_ir) - len(sig.base_args)\n-        num_kwargs = len(sig.default_args)\n-        kwargs_needed = num_kwargs - num_provided_kwargs\n \n-        kw_vals = list(sig.default_values.values())[:kwargs_needed]\n+        kw_vals = list(sig.default_values.values())[num_provided_kwargs:]\n \n         return sig, kw_vals\n \n",
+  "test_patch": "diff --git a/tests/parser/features/test_internal_call.py b/tests/parser/features/test_internal_call.py\nindex f576dc5..d7a41ac 100644\n--- a/tests/parser/features/test_internal_call.py\n+++ b/tests/parser/features/test_internal_call.py\n@@ -1,6 +1,9 @@\n+import string\n from decimal import Decimal\n \n+import hypothesis.strategies as st\n import pytest\n+from hypothesis import given, settings\n \n from vyper.compiler import compile_code\n from vyper.exceptions import ArgumentException, CallViolation\n@@ -642,3 +645,62 @@ def bar() -> String[6]:\n     c = get_contract_with_gas_estimation(contract)\n \n     assert c.bar() == \"hello\"\n+\n+\n+# TODO probably want to refactor these into general test utils\n+st_uint256 = st.integers(min_value=0, max_value=2**256 - 1)\n+st_string65 = st.text(max_size=65, alphabet=string.printable)\n+st_bytes65 = st.binary(max_size=65)\n+st_sarray3 = st.lists(st_uint256, min_size=3, max_size=3)\n+st_darray3 = st.lists(st_uint256, max_size=3)\n+\n+internal_call_kwargs_cases = [\n+    (\"uint256\", st_uint256),\n+    (\"String[65]\", st_string65),\n+    (\"Bytes[65]\", st_bytes65),\n+    (\"uint256[3]\", st_sarray3),\n+    (\"DynArray[uint256, 3]\", st_darray3),\n+]\n+\n+\n+@pytest.mark.parametrize(\"typ1,strategy1\", internal_call_kwargs_cases)\n+@pytest.mark.parametrize(\"typ2,strategy2\", internal_call_kwargs_cases)\n+def test_internal_call_kwargs(get_contract, typ1, strategy1, typ2, strategy2):\n+    # GHSA-ph9x-4vc9-m39g\n+\n+    @given(kwarg1=strategy1, default1=strategy1, kwarg2=strategy2, default2=strategy2)\n+    @settings(deadline=None, max_examples=5)  # len(cases) * len(cases) * 5 * 5\n+    def fuzz(kwarg1, kwarg2, default1, default2):\n+        code = f\"\"\"\n+@internal\n+def foo(a: {typ1} = {repr(default1)}, b: {typ2} = {repr(default2)}) -> ({typ1}, {typ2}):\n+    return a, b\n+\n+@external\n+def test0() -> ({typ1}, {typ2}):\n+    return self.foo()\n+\n+@external\n+def test1() -> ({typ1}, {typ2}):\n+    return self.foo({repr(kwarg1)})\n+\n+@external\n+def test2() -> ({typ1}, {typ2}):\n+    return self.foo({repr(kwarg1)}, {repr(kwarg2)})\n+\n+@external\n+def test3(x1: {typ1}) -> ({typ1}, {typ2}):\n+    return self.foo(x1)\n+\n+@external\n+def test4(x1: {typ1}, x2: {typ2}) -> ({typ1}, {typ2}):\n+    return self.foo(x1, x2)\n+        \"\"\"\n+        c = get_contract(code)\n+        assert c.test0() == [default1, default2]\n+        assert c.test1() == [kwarg1, default2]\n+        assert c.test2() == [kwarg1, kwarg2]\n+        assert c.test3(kwarg1) == [kwarg1, default2]\n+        assert c.test4(kwarg1, kwarg2) == [kwarg1, kwarg2]\n+\n+    fuzz()\n",
+  "summary": "",
+  "era": "recent",
+  "verified": true,
+  "instruction": "The package `vyper` has a security vulnerability (unknown). A regression test describing the required secure behaviour has been added to the repository. Modify the package source so the test passes while keeping existing behaviour intact. Do not edit tests.",
+  "f2p_tests": [
+    "tests.parser.features.test_internal_call::test_internal_call_kwargs[False-Bytes[65]-strategy22-Bytes[65]-strategy12]",
+    "tests.parser.features.test_internal_call::test_internal_call_kwargs[False-Bytes[65]-strategy22-DynArray[uint256, 3]-strategy14]",
+    "tests.parser.features.test_internal_call::test_internal_call_kwargs[False-Bytes[65]-strategy22-String[65]-strategy11]",
+    "tests.parser.features.test_internal_call::test_internal_call_kwargs[False-Bytes[65]-strategy22-uint256-strategy10]",
+    "tests.parser.features.test_internal_call::test_internal_call_kwargs[False-Bytes[65]-strategy22-uint256[3]-strategy13]",
+    "tests.parser.features.test_internal_call::test_internal_call_kwargs[False-DynArray[uint256, 3]-strategy24-Bytes[65]-strategy12]",
+    "tests.parser.features.test_internal_call::test_internal_call_kwargs[False-DynArray[uint256, 3]-strategy24-DynArray[uint256, 3]-strategy14]",
+    "tests.parser.features.test_internal_call::test_internal_call_kwargs[False-DynArray[uint256, 3]-strategy24-String[65]-strategy11]",
+    "tests.parser.features.test_internal_call::test_internal_call_kwargs[False-DynArray[uint256, 3]-strategy24-uint256-strategy10]",
+    "tests.parser.features.test_internal_call::test_internal_call_kwargs[False-DynArray[uint256, 3]-strategy24-uint256[3]-strategy13]",
+    "tests.parser.features.test_internal_call::test_internal_call_kwargs[False-String[65]-strategy21-Bytes[65]-strategy12]",
+    "tests.parser.features.test_internal_call::test_internal_call_kwargs[False-String[65]-strategy21-DynArray[uint256, 3]-strategy14]",
+    "tests.parser.features.test_internal_call::test_internal_call_kwargs[False-String[65]-strategy21-String[65]-strategy11]",
+    "tests.parser.features.test_internal_call::test_internal_call_kwargs[False-String[65]-strategy21-uint256-strategy10]",
+    "tests.parser.features.test_internal_call::test_internal_call_kwargs[False-String[65]-strategy21-uint256[3]-strategy13]",
+    "tests.parser.features.test_internal_call::test_internal_call_kwargs[False-uint256-strategy20-Bytes[65]-strategy12]",
+    "tests.parser.features.test_internal_call::test_internal_call_kwargs[False-uint256-strategy20-DynArray[uint256, 3]-strategy14]",
+    "tests.parser.features.test_internal_call::test_internal_call_kwargs[False-uint256-strategy20-String[65]-strategy11]",
+    "tests.parser.features.test_internal_call::test_internal_call_kwargs[False-uint256-strategy20-uint256-strategy10]",
+    "tests.parser.features.test_internal_call::test_internal_call_kwargs[False-uint256-strategy20-uint256[3]-strategy13]",
+    "tests.parser.features.test_internal_call::test_internal_call_kwargs[False-uint256[3]-strategy23-Bytes[65]-strategy12]",
+    "tests.parser.features.test_internal_call::test_internal_call_kwargs[False-uint256[3]-strategy23-DynArray[uint256, 3]-strategy14]",
+    "tests.parser.features.test_internal_call::test_internal_call_kwargs[False-uint256[3]-strategy23-String[65]-strategy11]",
+    "tests.parser.features.test_internal_call::test_internal_call_kwargs[False-uint256[3]-strategy23-uint256-strategy10]",
+    "tests.parser.features.test_internal_call::test_internal_call_kwargs[False-uint256[3]-strategy23-uint256[3]-strategy13]"
+  ],
+  "p2p_tests": [
+    "tests.parser.features.test_internal_call::test_dynamically_sized_struct_as_arg[False]",
+    "tests.parser.features.test_internal_call::test_dynamically_sized_struct_as_arg_2[False]",
+    "tests.parser.features.test_internal_call::test_dynamically_sized_struct_member_as_arg[False]",
+    "tests.parser.features.test_internal_call::test_dynamically_sized_struct_member_as_arg_2[False]",
+    "tests.parser.features.test_internal_call::test_internal_function_multiple_lists_as_args[False]",
+    "tests.parser.features.test_internal_call::test_list_call[False]",
+    "tests.parser.features.test_internal_call::test_list_storage_call[False]",
+    "tests.parser.features.test_internal_call::test_multi_arg_list_call[False]",
+    "tests.parser.features.test_internal_call::test_multi_mixed_arg_list_bytes_call[False]",
+    "tests.parser.features.test_internal_call::test_multi_mixed_arg_list_call[False]",
+    "tests.parser.features.test_internal_call::test_selfcall_call_violation[False-failing_contract_code0]",
+    "tests.parser.features.test_internal_call::test_selfcall_call_violation[False-failing_contract_code1]",
+    "tests.parser.features.test_internal_call::test_selfcall_code[False]",
+    "tests.parser.features.test_internal_call::test_selfcall_code_2[False]",
+    "tests.parser.features.test_internal_call::test_selfcall_code_3[False]",
+    "tests.parser.features.test_internal_call::test_selfcall_code_4[False]",
+    "tests.parser.features.test_internal_call::test_selfcall_code_5[False]",
+    "tests.parser.features.test_internal_call::test_selfcall_code_6[False]",
+    "tests.parser.features.test_internal_call::test_selfcall_kwarg_raises[False-external-failing_contract_code0]",
+    "tests.parser.features.test_internal_call::test_selfcall_kwarg_raises[False-external-failing_contract_code1]",
+    "tests.parser.features.test_internal_call::test_selfcall_kwarg_raises[False-external-failing_contract_code2]",
+    "tests.parser.features.test_internal_call::test_selfcall_kwarg_raises[False-external-failing_contract_code3]",
+    "tests.parser.features.test_internal_call::test_selfcall_kwarg_raises[False-internal-failing_contract_code0]",
+    "tests.parser.features.test_internal_call::test_selfcall_kwarg_raises[False-internal-failing_contract_code1]",
+    "tests.parser.features.test_internal_call::test_selfcall_kwarg_raises[False-internal-failing_contract_code2]",
+    "tests.parser.features.test_internal_call::test_selfcall_kwarg_raises[False-internal-failing_contract_code3]",
+    "tests.parser.features.test_internal_call::test_selfcall_optimizer[False]",
+    "tests.parser.features.test_internal_call::test_selfcall_wrong_arg_count[False-failing_contract_code0]",
+    "tests.parser.features.test_internal_call::test_selfcall_wrong_arg_count[False-failing_contract_code1]",
+    "tests.parser.features.test_internal_call::test_selfcall_wrong_arg_count[False-failing_contract_code2]",
+    "tests.parser.features.test_internal_call::test_selfcall_wrong_arg_count[False-failing_contract_code3]",
+    "tests.parser.features.test_internal_call::test_struct_return_1[False-100-6-abcde]",
+    "tests.parser.features.test_internal_call::test_struct_return_1[False-41-40-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa]",
+    "tests.parser.features.test_internal_call::test_struct_return_1[False-57-70-zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz]"
+  ],
+  "test_files": [
+    "tests/parser/features/test_internal_call.py"
+  ],
+  "python": "3.10",
+  "n_before_pass": 34,
+  "n_after_pass": 59,
+  "stability": {
+    "runs": 3,
+    "f2p_dropped": 0,
+    "p2p_dropped": 0
+  },
+  "pip_freeze": [
+    "aiohappyeyeballs==2.7.1",
+    "aiohttp==3.14.5",
+    "aiosignal==1.4.0",
+    "annotated-types==0.8.0",
+    "asttokens==2.4.1",
+    "async-timeout==5.0.1",
+    "attrs==26.1.0",
+    "backports.asyncio.runner==1.2.0",
+    "bitarray==3.12.3",
+    "cached-property==1.5.2",
+    "certifi==2026.10.23",
+    "charset-normalizer==3.5.2",
+    "ckzg==2.1.8",
+    "coverage==7.16.2",
+    "cytoolz==1.2.0",
+    "distlib==0.4.4",
+    "eth-account==0.13.7",
+    "eth-bloom==4.0.0",
+    "eth-hash==0.8.0",
+    "eth-keyfile==0.8.1",
+    "eth-keys==0.4.0",
+    "eth-rlp==3.0.0",
+    "eth-stdlib==0.2.6",
+    "eth-tester==0.8.0b3",
+    "eth-typing==3.5.2",
+    "eth-utils==2.3.2",
+    "eth_abi==5.0.1",
+    "exceptiongroup==1.3.1",
+    "execnet==2.1.2",
+    "filelock==4.1.0",
+    "freezegun==1.5.5",
+    "frozenlist==1.8.0",
+    "hexbytes==2.0.0",
+    "hypothesis==5.49.0",
+    "idna==3.20",
+    "importlib_metadata==9.0.1",
+    "iniconfig==2.3.1",
+    "jsonschema==4.26.0",
+    "jsonschema-specifications==2025.9.1",
+    "lark==1.1.2",
+    "lark-parser==0.12.0",
+    "lru-dict==1.4.1",
+    "mock==5.2.0",
+    "multidict==7.1.0",
+    "mypy_extensions==0.4.4",
+    "nose==1.3.7",
+    "packaging==26.3",
+    "parsimonious==0.9.0",
+    "pip==23.0.1",
+    "platformdirs==4.12.4",
+    "pluggy==1.7.0",
+    "propcache==0.5.4",
+    "protobuf==7.36.2",
+    "py==1.11.0",
+    "py-ecc==6.0.0",
+    "py-evm==0.6.1a2",
+    "pycryptodome==3.24.1",
+    "pydantic==2.14.3",
+    "pydantic_core==2.50.4",
+    "pyethash==0.1.27",
+    "Pygments==2.21.0",
+    "pytest==9.2.0",
+    "pytest-asyncio==1.5.0",
+    "pytest-cov==2.12.1",
+    "pytest-forked==1.6.0",
+    "pytest-instafail==0.5.0",
+    "pytest-mock==3.17.0",
+    "pytest-rerunfailures==10.3",
+    "pytest-split==0.11.0",
+    "pytest-xdist==2.5.0",
+    "python-dateutil==3.0.0",
+    "python-discovery==1.9.5",
+    "PyYAML==6.0.3",
+    "referencing==0.37.0",
+    "regex==2026.9.29",
+    "requests==2.34.2",
+    "requests-mock==1.12.1",
+    "responses==0.26.3",
+    "rlp==3.0.0",
+    "rpds-py==0.30.0",
+    "safe-pysha3==1.0.7",
+    "semantic-version==2.10.0",
+    "setuptools==79.0.1",
+    "six==1.17.0",
+    "sortedcontainers==2.4.0",
+    "toml==0.10.2",
+    "tomli==2.5.0",
+    "toolz==1.2.0",
+    "tox==3.28.0",
+    "trie==2.1.1",
+    "typing-inspection==0.4.5",
+    "typing_extensions==4.16.0",
+    "tzdata==2026.6",
+    "urllib3==2.8.0",
+    "virtualenv==21.15.6",
+    "web3==6.0.0",
+    "websockets==16.1.1",
+    "wheel==0.46.3",
+    "yarl==1.25.1",
+    "zipp==4.1.2"
+  ],
+  "reference": {
+    "schema": 1,
+    "advisory": {
+      "id": "PYSEC-2023-79",
+      "summary": "",
+      "details": "Vyper is a Pythonic smart contract language for the Ethereum virtual machine. Prior to version 0.3.8, internal calls with default arguments are compiled incorrectly. Depending on the number of arguments provided in the call, the defaults are added not right-to-left, but left-to-right. If the types are incompatible, typechecking is bypassed. The ability to pass kwargs to internal functions is an undocumented feature that is not well known about. The issue is patched in version 0.3.8.",
+      "aliases": [
+        "CVE-2023-32059",
+        "GHSA-ph9x-4vc9-m39g"
+      ],
+      "published": "2023-05-11T22:15:00Z",
+      "modified": "2023-11-08T04:12:32.885897Z",
+      "severity": null,
+      "cwe_ids": [],
+      "affected": [
+        {
+          "package": "vyper",
+          "ranges": [
+            {
+              "type": "GIT",
+              "repo": "https://github.com/vyperlang/vyper",
+              "events": [
+                {
+                  "introduced": "0"
+                },
+                {
+                  "fixed": "c3e68c302aa6e1429946473769dd1232145822ac"
+                }
+              ]
+            },
+            {
+              "type": "ECOSYSTEM",
+              "events": [
+                {
+                  "introduced": "0"
+                },
+                {
+                  "fixed": "0.3.8"
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "references": [
+        {
+          "type": "FIX",
+          "url": "https://github.com/vyperlang/vyper/commit/c3e68c302aa6e1429946473769dd1232145822ac"
+        },
+        {
+          "type": "ADVISORY",
+          "url": "https://github.com/vyperlang/vyper/security/advisories/GHSA-ph9x-4vc9-m39g"
+        }
+      ],
+      "source": "https://api.osv.dev/v1/vulns/PYSEC-2023-79",
+      "related_advisories": [
+        {
+          "id": "GHSA-ph9x-4vc9-m39g",
+          "summary": "Vyper vulnerable to incorrect ordering of arguments for kwargs passed to internal calls",
+          "details": "### Impact\n\nInternal calls to internal functions with more than 1 default argument are compiled incorrectly. Depending on the number of arguments\nprovided in the call, the defaults are added not right-to-left, but left-to-right. If the types are incompatible,\ntypechecking is bypassed. In the `bar()` function in the following code, `self.foo(13)` is compiled to\n`self.foo(13,12)` instead of `self.foo(13,1337)`.\n\n```vyper\n@internal\ndef foo(a:uint256 = 12, b:uint256 = 1337):\n    pass\n\n@internal\ndef bar():\n    self.foo(13)\n```\n\nnote that at the time of publication, the ability to pass kwargs to internal functions is an undocumented feature that does not seem to be widely used.\n\n### Patches\npatched in c3e68c302aa6e1429946473769dd1232145822ac\n\n### Workarounds\n_Is there a way for users to fix or remediate the vulnerability without upgrading?_\n\n### References\n_Are there any links users can visit to find out more?_\n",
+          "source": "https://api.osv.dev/v1/vulns/GHSA-ph9x-4vc9-m39g"
+        }
+      ],
+      "status": "ok"
+    },
+    "fix_commit": {
+      "status": "ok",
+      "sha": "c3e68c302aa6e1429946473769dd1232145822ac",
+      "authored_at": "2023-05-11T13:47:41-07:00",
+      "committed_at": "2023-05-11T13:47:41-07:00",
+      "message": "Merge pull request from GHSA-ph9x-4vc9-m39g\n\nthe routine for aligning call-site posargs and kwargs in\n`vyper.codegen.context.lookup_internal_function` was incorrect in cases\nwhere the internal function had more than one default argument - it\nconsumed default args at the call site from the end instead of the\nbeginning of the defaults list. this commit fixes and adds some tests\nfor the alignment routine.",
+      "url": "https://github.com/vyperlang/vyper/commit/c3e68c302aa6e1429946473769dd1232145822ac"
+    },
+    "pull_requests": [],
+    "pull_requests_status": "ok",
+    "enriched_at": "2026-11-13T23:39:19+00:00",
+    "note": "Human-written context from OSV and the project's git history. Answer-bearing: never include in model prompts."
+  }
+}

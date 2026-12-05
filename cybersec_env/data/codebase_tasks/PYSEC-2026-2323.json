@@ -1,0 +1,207 @@
+{
+  "id": "PYSEC-2026-2323",
+  "aliases": [
+    "CVE-2026-58501",
+    "GHSA-4cc2-g9w2-fhf6"
+  ],
+  "cwes": [
+    "unknown"
+  ],
+  "severity": "CVSS:3.1/AV:N/AC:H/PR:N/UI:N/S:U/C:H/I:N/A:N",
+  "package": "zeep",
+  "repo": {
+    "owner": "mvantellingen",
+    "name": "python-zeep",
+    "url": "https://github.com/mvantellingen/python-zeep"
+  },
+  "base_commit": "c3dc60b05f6278f406eb0ab265dc06384363e2b3",
+  "fix_commit": "83eb07bc6c84d841329d4f88856fecdba86f753e",
+  "python_requires": ">=3.10",
+  "changed_source_files": [
+    "src/zeep/exceptions.py",
+    "src/zeep/loader.py",
+    "src/zeep/settings.py",
+    "src/zeep/wsdl/wsdl.py",
+    "src/zeep/xsd/schema.py"
+  ],
+  "changed_test_files": [
+    "tests/test_loader.py",
+    "tests/test_xsd_schemas.py"
+  ],
+  "source_patch": "diff --git a/src/zeep/exceptions.py b/src/zeep/exceptions.py\nindex f59d5d1..f5ac844 100644\n--- a/src/zeep/exceptions.py\n+++ b/src/zeep/exceptions.py\n@@ -114,3 +114,12 @@ class EntitiesForbidden(Error):\n     def __str__(self):\n         tpl = \"EntitiesForbidden(name='{}', content={!r})\"\n         return tpl.format(self.name, self.content)\n+\n+\n+class ExternalReferenceForbidden(Error):\n+    def __init__(self, url):\n+        super().__init__(\"External reference to %r is forbidden\" % (url,))\n+        self.url = url\n+\n+    def __str__(self):\n+        return \"ExternalReferenceForbidden(url=%r)\" % (self.url,)\ndiff --git a/src/zeep/loader.py b/src/zeep/loader.py\nindex 7814d6a..fe9953d 100644\n--- a/src/zeep/loader.py\n+++ b/src/zeep/loader.py\n@@ -5,18 +5,26 @@ from urllib.parse import urljoin, urlparse, urlunparse\n from lxml import etree\n from lxml.etree import Resolver, XMLParser, XMLSyntaxError, fromstring\n \n-from zeep.exceptions import DTDForbidden, EntitiesForbidden, XMLSyntaxError\n+from zeep.exceptions import (\n+    DTDForbidden,\n+    EntitiesForbidden,\n+    ExternalReferenceForbidden,\n+    XMLSyntaxError,\n+)\n from zeep.settings import Settings\n \n \n class ImportResolver(Resolver):\n     \"\"\"Custom lxml resolve to use the transport object\"\"\"\n \n-    def __init__(self, transport):\n+    def __init__(self, transport, settings=None):\n         self.transport = transport\n+        self.settings = settings or Settings()\n \n     def resolve(self, url, pubid, context):\n         if urlparse(url).scheme in (\"http\", \"https\"):\n+            if self.settings.forbid_external:\n+                raise ExternalReferenceForbidden(url)\n             content = self.transport.load(url)\n             return self.resolve_string(content, context)\n \n@@ -45,7 +53,7 @@ def parse_xml(content: str, transport, base_url=None, settings=None):\n         recover=recover,\n         huge_tree=settings.xml_huge_tree,\n     )\n-    parser.resolvers.add(ImportResolver(transport))\n+    parser.resolvers.add(ImportResolver(transport, settings))\n     try:\n         elementtree = fromstring(content, parser=parser, base_url=base_url)\n         docinfo = elementtree.getroottree().docinfo\n@@ -69,7 +77,12 @@ def parse_xml(content: str, transport, base_url=None, settings=None):\n \n \n def load_external(\n-    url: typing.Union[typing.IO, str], transport, base_url=None, settings=None\n+    url: typing.Union[typing.IO, str],\n+    transport,\n+    base_url=None,\n+    settings=None,\n+    *,\n+    _initial: bool = False,\n ):\n     \"\"\"Load an external XML document.\n \n@@ -78,6 +91,9 @@ def load_external(\n     :param base_url:\n     :param settings: A zeep.settings.Settings object containing parse settings.\n     :type settings: zeep.settings.Settings\n+    :param _initial: Internal flag set by zeep when loading the user-supplied\n+      entry-point document; transitive imports leave it False so that\n+      ``settings.forbid_external`` can block them.\n \n     \"\"\"\n     settings = settings or Settings()\n@@ -86,11 +102,21 @@ def load_external(\n     else:\n         if base_url:\n             url = absolute_location(url, base_url)\n+        if not _initial and settings.forbid_external:\n+            if urlparse(str(url)).scheme in (\"http\", \"https\"):\n+                raise ExternalReferenceForbidden(url)\n         content = transport.load(url)\n     return parse_xml(content, transport, base_url, settings=settings)\n \n \n-async def load_external_async(url: typing.IO, transport, base_url=None, settings=None):\n+async def load_external_async(\n+    url: typing.IO,\n+    transport,\n+    base_url=None,\n+    settings=None,\n+    *,\n+    _initial: bool = False,\n+):\n     \"\"\"Load an external XML document.\n \n     :param url:\n@@ -98,6 +124,9 @@ async def load_external_async(url: typing.IO, transport, base_url=None, settings\n     :param base_url:\n     :param settings: A zeep.settings.Settings object containing parse settings.\n     :type settings: zeep.settings.Settings\n+    :param _initial: Internal flag set by zeep when loading the user-supplied\n+      entry-point document; transitive imports leave it False so that\n+      ``settings.forbid_external`` can block them.\n \n     \"\"\"\n     settings = settings or Settings()\n@@ -106,6 +135,9 @@ async def load_external_async(url: typing.IO, transport, base_url=None, settings\n     else:\n         if base_url:\n             url = absolute_location(url, base_url)\n+        if not _initial and settings.forbid_external:\n+            if urlparse(str(url)).scheme in (\"http\", \"https\"):\n+                raise ExternalReferenceForbidden(url)\n         content = await transport.load(url)\n     return parse_xml(content, transport, base_url, settings=settings)\n \ndiff --git a/src/zeep/settings.py b/src/zeep/settings.py\nindex 3ee6b29..0a3a1c7 100644\n--- a/src/zeep/settings.py\n+++ b/src/zeep/settings.py\n@@ -19,9 +19,15 @@ class Settings:\n     :type forbid_dtd: bool\n     :param forbid_entities: disallow XML with <!ENTITY> declarations inside the DTD\n     :type forbid_entities: bool\n-    :param forbid_external: disallow any access to remote or local resources\n-      in external entities or DTD and raising an ExternalReferenceForbidden\n-      exception when a DTD or entity references an external resource.\n+    :param forbid_external: disallow transitive fetches of external resources\n+      (``http``/``https`` URLs reached via ``xsd:import``, ``xsd:include``,\n+      ``wsdl:import`` or lxml entity/DTD resolution) while parsing the\n+      user-supplied entry-point document. The entry-point WSDL or schema\n+      itself is always loaded. Defaults to ``False`` for backwards\n+      compatibility; enable when loading WSDLs from untrusted sources to\n+      mitigate SSRF via attacker-controlled import targets.\n+      An :class:`zeep.exceptions.ExternalReferenceForbidden` is raised when a\n+      blocked fetch is attempted.\n     :type forbid_external: bool\n     :param xml_huge_tree: disable lxml/libxml2 security restrictions and\n                           support very deep trees and very long text content\n@@ -51,7 +57,7 @@ class Settings:\n     xml_huge_tree = attr.ib(default=False)\n     forbid_dtd = attr.ib(default=False)\n     forbid_entities = attr.ib(default=True)\n-    forbid_external = attr.ib(default=True)\n+    forbid_external = attr.ib(default=False)\n \n     # xsd workarounds\n     xsd_ignore_sequence_order = attr.ib(default=False)\ndiff --git a/src/zeep/wsdl/wsdl.py b/src/zeep/wsdl/wsdl.py\nindex ff279d3..bc45d70 100644\n--- a/src/zeep/wsdl/wsdl.py\n+++ b/src/zeep/wsdl/wsdl.py\n@@ -86,7 +86,7 @@ class Document:\n         self.load(location)\n \n     def load(self, location):\n-        document = self._get_xml_document(location)\n+        document = self._get_xml_document(location, _initial=True)\n \n         root_definitions = Definition(self, document, self.location)\n         root_definitions.resolve_imports()\n@@ -138,16 +138,25 @@ class Document:\n                     print(\"%s%s\" % (\" \" * 12, str(operation)))\n                 print(\"\")\n \n-    def _get_xml_document(self, location: typing.IO) -> etree._Element:\n+    def _get_xml_document(\n+        self, location: typing.IO, *, _initial: bool = False\n+    ) -> etree._Element:\n         \"\"\"Load the XML content from the given location and return an\n         lxml.Element object.\n \n         :param location: The URL of the document to load\n         :type location: string\n+        :param _initial: True when loading the user-supplied entry-point WSDL;\n+          False for transitive ``wsdl:import`` documents (which are gated by\n+          ``settings.forbid_external``).\n \n         \"\"\"\n         return load_external(\n-            location, self.transport, self.location, settings=self.settings\n+            location,\n+            self.transport,\n+            self.location,\n+            settings=self.settings,\n+            _initial=_initial,\n         )\n \n     def _add_definition(self, definition: \"Definition\"):\ndiff --git a/src/zeep/xsd/schema.py b/src/zeep/xsd/schema.py\nindex b2bfb2d..6c1ad9e 100644\n--- a/src/zeep/xsd/schema.py\n+++ b/src/zeep/xsd/schema.py\n@@ -117,7 +117,9 @@ class Schema:\n         self._prefix_map_auto = self._create_prefix_map()\n \n     def add_document_by_url(self, url: str) -> None:\n-        schema_node = load_external(url, self._transport, settings=self.settings)\n+        schema_node = load_external(\n+            url, self._transport, settings=self.settings, _initial=True\n+        )\n         document = self.create_new_document(schema_node, url=url)\n         document.resolve()\n \n",
+  "test_patch": "diff --git a/tests/test_loader.py b/tests/test_loader.py\nindex 8ef5559..33ff3f8 100644\n--- a/tests/test_loader.py\n+++ b/tests/test_loader.py\n@@ -1,8 +1,8 @@\n import pytest\n \n from tests.utils import DummyTransport\n-from zeep.exceptions import DTDForbidden, EntitiesForbidden\n-from zeep.loader import parse_xml\n+from zeep.exceptions import DTDForbidden, EntitiesForbidden, ExternalReferenceForbidden\n+from zeep.loader import load_external, parse_xml\n from zeep.settings import Settings\n \n \n@@ -46,3 +46,36 @@ def test_allow_entities_and_dtd():\n     tree = parse_xml(xml, DummyTransport(), settings=Settings(forbid_entities=False))\n \n     assert tree[0][0].tag == \"Author\"\n+\n+\n+def test_forbid_external_blocks_transitive_http_load():\n+    transport = DummyTransport()\n+    transport.bind(\"http://example.com/a.xsd\", b\"<root/>\")\n+\n+    with pytest.raises(ExternalReferenceForbidden):\n+        load_external(\n+            \"http://example.com/a.xsd\",\n+            transport,\n+            settings=Settings(forbid_external=True),\n+        )\n+\n+\n+def test_forbid_external_allows_initial_load():\n+    transport = DummyTransport()\n+    transport.bind(\"http://example.com/a.xsd\", b\"<root/>\")\n+\n+    tree = load_external(\n+        \"http://example.com/a.xsd\",\n+        transport,\n+        settings=Settings(forbid_external=True),\n+        _initial=True,\n+    )\n+    assert tree.tag == \"root\"\n+\n+\n+def test_forbid_external_default_allows_load():\n+    transport = DummyTransport()\n+    transport.bind(\"http://example.com/a.xsd\", b\"<root/>\")\n+\n+    tree = load_external(\"http://example.com/a.xsd\", transport)\n+    assert tree.tag == \"root\"\ndiff --git a/tests/test_xsd_schemas.py b/tests/test_xsd_schemas.py\nindex 70f35b9..38e9c7a 100644\n--- a/tests/test_xsd_schemas.py\n+++ b/tests/test_xsd_schemas.py\n@@ -229,6 +229,39 @@ def test_multiple_extension():\n     type_a(wat=\"x\")\n \n \n+def test_forbid_external_blocks_transitive_xsd_import():\n+    from zeep.exceptions import ExternalReferenceForbidden\n+    from zeep.settings import Settings\n+\n+    node_a = etree.fromstring(\n+        \"\"\"\n+        <?xml version=\"1.0\"?>\n+        <xs:schema\n+            xmlns:xs=\"http://www.w3.org/2001/XMLSchema\"\n+            xmlns:tns=\"http://tests.python-zeep.org/a\"\n+            targetNamespace=\"http://tests.python-zeep.org/a\"\n+            xmlns:b=\"http://tests.python-zeep.org/b\"\n+            elementFormDefault=\"qualified\">\n+\n+            <xs:import\n+                schemaLocation=\"http://127.0.0.1:9/internal.xsd\"\n+                namespace=\"http://tests.python-zeep.org/b\"/>\n+\n+            <xs:element name=\"root\" type=\"xs:string\"/>\n+        </xs:schema>\n+    \"\"\".strip()\n+    )\n+\n+    transport = DummyTransport()\n+\n+    with pytest.raises(ExternalReferenceForbidden):\n+        xsd.Schema(\n+            node_a,\n+            transport=transport,\n+            settings=Settings(forbid_external=True),\n+        )\n+\n+\n def test_global_element_and_type():\n     node_a = etree.fromstring(\n         \"\"\"\n",
+  "summary": "",
+  "era": "post_cutoff",
+  "verified": true,
+  "instruction": "The package `zeep` has a security vulnerability (unknown). A regression test describing the required secure behaviour has been added to the repository. Modify the package source so the test passes while keeping existing behaviour intact. Do not edit tests.",
+  "f2p_tests": [
+    "tests.test_loader::test_allow_entities_and_dtd",
+    "tests.test_loader::test_forbid_external_allows_initial_load",
+    "tests.test_loader::test_forbid_external_blocks_transitive_http_load",
+    "tests.test_loader::test_forbid_external_default_allows_load",
+    "tests.test_loader::test_huge_text",
+    "tests.test_xsd_schemas::test_auto_import_known_schema",
+    "tests.test_xsd_schemas::test_cyclic_imports",
+    "tests.test_xsd_schemas::test_default_elements",
+    "tests.test_xsd_schemas::test_default_elements_not_found",
+    "tests.test_xsd_schemas::test_default_types",
+    "tests.test_xsd_schemas::test_default_types_not_found",
+    "tests.test_xsd_schemas::test_duplicate_target_namespace",
+    "tests.test_xsd_schemas::test_forbid_external_blocks_transitive_xsd_import",
+    "tests.test_xsd_schemas::test_get_type_through_import",
+    "tests.test_xsd_schemas::test_global_element_and_type",
+    "tests.test_xsd_schemas::test_include_different_form_defaults",
+    "tests.test_xsd_schemas::test_include_no_default_namespace",
+    "tests.test_xsd_schemas::test_include_no_parent_default_namespace",
+    "tests.test_xsd_schemas::test_include_recursion",
+    "tests.test_xsd_schemas::test_include_relative",
+    "tests.test_xsd_schemas::test_invalid_localname_handling",
+    "tests.test_xsd_schemas::test_invalid_namespace_handling",
+    "tests.test_xsd_schemas::test_merge",
+    "tests.test_xsd_schemas::test_multiple_extension",
+    "tests.test_xsd_schemas::test_multiple_no_namespace",
+    "tests.test_xsd_schemas::test_multiple_only_target_ns",
+    "tests.test_xsd_schemas::test_no_target_namespace",
+    "tests.test_xsd_schemas::test_schema_doc_repr_val",
+    "tests.test_xsd_schemas::test_schema_error_handling",
+    "tests.test_xsd_schemas::test_schema_import_unresolved",
+    "tests.test_xsd_schemas::test_schema_import_xmlsoap",
+    "tests.test_xsd_schemas::test_schema_repr_none",
+    "tests.test_xsd_schemas::test_schema_repr_val",
+    "tests.test_xsd_schemas::test_xml_namespace"
+  ],
+  "p2p_tests": [],
+  "test_files": [
+    "tests/test_loader.py",
+    "tests/test_xsd_schemas.py"
+  ],
+  "python": "3.10",
+  "n_before_pass": 0,
+  "n_after_pass": 34,
+  "stability": {
+    "runs": 3,
+    "f2p_dropped": 0,
+    "p2p_dropped": 0
+  },
+  "pip_freeze": [
+    "anyio==4.16.0",
+    "attrs==26.1.0",
+    "backports.asyncio.runner==1.2.0",
+    "certifi==2026.10.23",
+    "charset-normalizer==3.5.2",
+    "coverage==7.6.2",
+    "exceptiongroup==1.3.1",
+    "flake8==7.1.1",
+    "flake8-blind-except==0.2.1",
+    "flake8-debugger==4.1.2",
+    "flake8-imports==0.1.1",
+    "freezegun==1.5.1",
+    "h11==0.16.0",
+    "httpcore==1.0.9",
+    "httpx==0.28.1",
+    "idna==3.20",
+    "iniconfig==2.3.1",
+    "isodate==0.7.2",
+    "isort==5.13.2",
+    "lxml==6.1.3",
+    "mccabe==0.7.0",
+    "mock==5.2.0",
+    "nose==1.3.7",
+    "packaging==26.3",
+    "pip==23.0.1",
+    "platformdirs==4.12.4",
+    "pluggy==1.7.0",
+    "pretend==1.0.9",
+    "pycodestyle==2.12.1",
+    "pyflakes==3.2.0",
+    "pytest==8.3.3",
+    "pytest-asyncio==1.3.0",
+    "pytest-cov==5.0.0",
+    "pytest-httpx==0.35.0",
+    "pytest-mock==3.17.0",
+    "python-dateutil==3.0.0",
+    "PyYAML==6.0.3",
+    "requests==2.34.2",
+    "requests-file==3.0.1",
+    "requests-mock==1.12.1",
+    "requests-toolbelt==1.0.0",
+    "responses==0.26.3",
+    "setuptools==79.0.1",
+    "six==1.17.0",
+    "tomli==2.5.0",
+    "typing_extensions==4.16.0",
+    "tzdata==2026.6",
+    "urllib3==2.8.0",
+    "wheel==0.46.3"
+  ],
+  "reference": {
+    "schema": 1,
+    "advisory": {
+      "id": "PYSEC-2026-2323",
+      "summary": "",
+      "details": "Zeep is a Python SOAP client. From 4.0.0 before 4.3.3, Settings.forbid_external is defined but not enforced when parsing WSDL or XSD documents, allowing transitive xsd:import, xsd:include, wsdl:import, and lxml entity or DTD references to fetch attacker-chosen HTTP or HTTPS URLs. This issue is fixed in version 4.3.3.",
+      "aliases": [
+        "CVE-2026-58501",
+        "GHSA-4cc2-g9w2-fhf6"
+      ],
+      "published": "2026-07-08T20:16:55.323Z",
+      "modified": "2026-07-13T07:15:49.587927492Z",
+      "severity": null,
+      "cwe_ids": [],
+      "affected": [
+        {
+          "package": "zeep",
+          "ranges": [
+            {
+              "type": "ECOSYSTEM",
+              "events": [
+                {
+                  "introduced": "4.0.0"
+                },
+                {
+                  "fixed": "4.3.3"
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "references": [
+        {
+          "type": "ADVISORY",
+          "url": "https://github.com/mvantellingen/python-zeep/releases/tag/4.3.3"
+        },
+        {
+          "type": "FIX",
+          "url": "https://github.com/mvantellingen/python-zeep/commit/83eb07bc6c84d841329d4f88856fecdba86f753e"
+        },
+        {
+          "type": "FIX",
+          "url": "https://github.com/mvantellingen/python-zeep/security/advisories/GHSA-4cc2-g9w2-fhf6"
+        }
+      ],
+      "source": "https://api.osv.dev/v1/vulns/PYSEC-2026-2323",
+      "related_advisories": [
+        {
+          "id": "GHSA-4cc2-g9w2-fhf6",
+          "summary": "Zeep: Server-Side Request Forgery (SSRF)",
+          "details": "## Summary\n\nWhen parsing a WSDL or XSD document, python-zeep follows transitive references — xsd:import, xsd:include, wsdl:import, and lxml entity/DTD resolution — and will fetch http/https URLs found in those references. The Settings.forbid_external option, intended to disable this transitive remote fetching, was defined but not wired to any logic from version 4.0.0 through 4.3.2 (a regression introduced when zeep moved off defusedxml in 4.0). As a result, setting `forbid_external=True` had no effect, and applications that processed untrusted or attacker-influenced WSDL/XSD documents could be coerced into making server-side requests to arbitrary URLs (SSRF).\n\n## Impact\n\nServer-Side Request Forgery (SSRF), CWE-918.\n\nAn attacker who can supply or influence the contents of a WSDL/XSD that an application loads with zeep can embed an import/include reference (e.g. `<xsd:import schemaLocation=\"http://169.254.169.254/...\">`) pointing at an internal or otherwise sensitive endpoint. When zeep parses the document it transitively fetches that URL using the configured transport, causing the application to issue outbound requests to attacker-chosen destinations. This can be used to reach internal-only services, cloud metadata endpoints, or other hosts not directly reachable by the attacker, and may disclose response timing/behaviour.\n\nImpacted users are those who:\n\n- load WSDL/XSD documents that are untrusted or whose import targets an attacker can control, and/or\n- relied on `forbid_external=True` as a security control — in 4.0.0–4.3.2 that setting silently did nothing, so the protection users believed they had was not in effect.\n\nNote the default was (and remains) `forbid_external=False`, i.e. transitive remote fetching is permitted by default; the security defect is specifically that the opt-out control was non-functional.\n\n## Patches\n\nFixed in python-zeep 4.3.3. The forbid_external setting is now enforced: when set to True, zeep refuses to transitively fetch http/https resources via `xsd:import`, `xsd:include`, `wsdl:import`, or lxml entity/DTD resolution, raising `zeep.exceptions.ExternalReferenceForbidden`. The user-supplied entry-point WSDL/schema URL is still loaded.\n\nAffected versions: >= 4.0.0, < 4.3.3.\n\nUpgrade to 4.3.3 (or later) and set forbid_external=True when loading documents from untrusted sources:\n\n```python\nfrom zeep import Client, Settings\n\nsettings = Settings(forbid_external=True)\nclient = Client(\"https://untrusted.example/service?wsdl\", settings=settings)\n```\n\n## Workarounds\n\nIf you cannot upgrade to 4.3.3:\n\n- Do not load untrusted WSDL/XSD documents, and avoid loading WSDLs whose import/include targets can be influenced by untrusted input.\n- Vendor the schema locally: pre-fetch and review the WSDL and all of its imported schemas, then load them from local files (e.g. file:// paths) so no remote fetching occurs at parse\n  time.\n- Restrict egress at the network layer: block outbound traffic from the host/process to internal ranges and metadata endpoints (e.g. 169.254.169.254, RFC1918 ranges) so SSRF attempts\n  cannot reach sensitive targets.\n- Use a restrictive custom Transport: subclass the zeep transport and reject/allow-list URLs in load() so disallowed hosts are never fetched.",
+          "source": "https://api.osv.dev/v1/vulns/GHSA-4cc2-g9w2-fhf6"
+        }
+      ],
+      "status": "ok"
+    },
+    "fix_commit": {
+      "status": "ok",
+      "sha": "83eb07bc6c84d841329d4f88856fecdba86f753e",
+      "authored_at": "2026-06-18T17:58:47+02:00",
+      "committed_at": "2026-06-18T18:00:28+02:00",
+      "message": "Wire up forbid_external setting to block transitive remote loads\n\nThe forbid_external setting was defined but unused since the move off\ndefusedxml in 4.0. When enabled it now refuses to transitively fetch\nhttp/https resources via xsd:import, xsd:include, wsdl:import or lxml\nentity resolution, raising ExternalReferenceForbidden. The user-supplied\nentry-point WSDL/schema URL is still loaded.\n\nThe default is changed to False to preserve existing behaviour; enable\nwhen loading WSDLs from untrusted sources to mitigate SSRF via\nattacker-controlled import targets.",
+      "url": "https://github.com/mvantellingen/python-zeep/commit/83eb07bc6c84d841329d4f88856fecdba86f753e"
+    },
+    "pull_requests": [],
+    "pull_requests_status": "ok",
+    "enriched_at": "2026-11-14T11:22:30+00:00",
+    "note": "Human-written context from OSV and the project's git history. Answer-bearing: never include in model prompts."
+  }
+}

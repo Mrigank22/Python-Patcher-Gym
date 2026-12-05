@@ -1,0 +1,223 @@
+{
+  "id": "GHSA-gw7g-qr8w-3448",
+  "aliases": [
+    "CVE-2023-47163",
+    "PYSEC-2023-236"
+  ],
+  "cwes": [
+    "CWE-400",
+    "CWE-674"
+  ],
+  "severity": "HIGH",
+  "package": "remarshal",
+  "repo": {
+    "owner": "remarshal-project",
+    "name": "remarshal",
+    "url": "https://github.com/remarshal-project/remarshal"
+  },
+  "base_commit": "d95a1846b9e54efeb570ce80f93f24ab13db9976",
+  "fix_commit": "fd6ac799a02f533c3fc243b49cdd6d21aa7ee494",
+  "python_requires": "",
+  "changed_source_files": [
+    "remarshal.py"
+  ],
+  "changed_test_files": [
+    "tests/lol.yml",
+    "tests/test_remarshal.py"
+  ],
+  "source_patch": "diff --git a/remarshal.py b/remarshal.py\nindex 91cde12..2e29634 100755\n--- a/remarshal.py\n+++ b/remarshal.py\n@@ -24,8 +24,9 @@ import yaml\n import yaml.parser\n import yaml.scanner\n \n-__version__ = \"0.17.0\"\n+__version__ = \"0.17.1\"\n \n+DEFAULT_MAX_NODES = 100000\n FORMATS = [\"cbor\", \"json\", \"msgpack\", \"toml\", \"yaml\"]\n \n \n@@ -142,6 +143,15 @@ def parse_command_line(argv: List[str]) -> argparse.Namespace:  # noqa: C901.\n             ),\n         )\n \n+    parser.add_argument(\n+        \"--max-nodes\",\n+        dest=\"max_nodes\",\n+        metavar=\"n\",\n+        type=int,\n+        default=DEFAULT_MAX_NODES,\n+        help=\"maximum number of nodes in input data (default %(default)s)\",\n+    )\n+\n     output_group = parser.add_mutually_exclusive_group()\n     output_group.add_argument(\"output\", nargs=\"?\", default=\"-\", help=\"output file\")\n     output_group.add_argument(\n@@ -431,6 +441,27 @@ def decode(input_format: str, input_data: bytes) -> Document:\n     return decoder[input_format](input_data)\n \n \n+class TooManyNodesError(BaseException):\n+    def __init__(self, msg: str = \"document has too many nodes\", *args, **kwargs):\n+        super().__init__(msg, *args, **kwargs)\n+\n+\n+def validate_node_count(doc: Document, *, limit: int) -> None:\n+    count = 0\n+\n+    def count_callback(x: Any) -> Any:\n+        nonlocal count\n+        nonlocal limit\n+\n+        count += 1\n+        if count > limit:\n+            raise TooManyNodesError\n+\n+        return x\n+\n+    traverse(doc, instance_callbacks={(object, count_callback)})\n+\n+\n def reject_special_keys(key: Any) -> Any:\n     if isinstance(key, bool):\n         msg = \"boolean key\"\n@@ -627,6 +658,7 @@ def run(argv: List[str]) -> None:\n         args.input_format,\n         args.output_format,\n         json_indent=args.json_indent,\n+        max_nodes=args.max_nodes,\n         ordered=args.ordered,\n         stringify=args.stringify,\n         unwrap=args.unwrap,\n@@ -642,6 +674,7 @@ def remarshal(\n     output_format: str,\n     *,\n     json_indent: Union[int, None] = None,\n+    max_nodes: int = DEFAULT_MAX_NODES,\n     ordered: bool = True,\n     stringify: bool = False,\n     transform: Union[Callable[[Document], Document], None] = None,\n@@ -663,6 +696,8 @@ def remarshal(\n \n         parsed = decode(input_format, input_data)\n \n+        validate_node_count(parsed, limit=max_nodes)\n+\n         if unwrap is not None:\n             if not isinstance(parsed, Mapping):\n                 msg = (\n@@ -701,7 +736,7 @@ def main() -> None:\n         run(sys.argv)\n     except KeyboardInterrupt:\n         pass\n-    except (OSError, TypeError, ValueError) as e:\n+    except (OSError, TooManyNodesError, TypeError, ValueError) as e:\n         print(f\"Error: {e}\", file=sys.stderr)  # noqa: T201\n         sys.exit(1)\n \n",
+  "test_patch": "diff --git a/tests/lol.yml b/tests/lol.yml\nnew file mode 100644\nindex 0000000..1885633\n--- /dev/null\n+++ b/tests/lol.yml\n@@ -0,0 +1,10 @@\n+lol1: &lol1 \"lol\" \n+lol2: &lol2 [*lol1,*lol1,*lol1,*lol1,*lol1,*lol1,*lol1,*lol1,*lol1] \n+lol3: &lol3 [*lol2,*lol2,*lol2,*lol2,*lol2,*lol2,*lol2,*lol2,*lol2]\n+lol4: &lol4 [*lol3,*lol3,*lol3,*lol3,*lol3,*lol3,*lol3,*lol3,*lol3]\n+lol5: &lol5 [*lol4,*lol4,*lol4,*lol4,*lol4,*lol4,*lol4,*lol4,*lol4]\n+lol6: &lol6 [*lol5,*lol5,*lol5,*lol5,*lol5,*lol5,*lol5,*lol5,*lol5]\n+lol7: &lol7 [*lol6,*lol6,*lol6,*lol6,*lol6,*lol6,*lol6,*lol6,*lol6]\n+lol8: &lol8 [*lol7,*lol7,*lol7,*lol7,*lol7,*lol7,*lol7,*lol7,*lol7]\n+lol9: &lol9 [*lol8,*lol8,*lol8,*lol8,*lol8,*lol8,*lol8,*lol8,*lol8]\n+lol10: &lol10 [*lol9,*lol9,*lol9,*lol9,*lol9,*lol9,*lol9,*lol9,*lol9]\ndiff --git a/tests/test_remarshal.py b/tests/test_remarshal.py\nindex 804e61e..6bf0c2a 100755\n--- a/tests/test_remarshal.py\n+++ b/tests/test_remarshal.py\n@@ -601,3 +601,7 @@ class TestRemarshal(unittest.TestCase):\n         )\n         reference = read_file(\"numeric-key-null-value.toml\")\n         assert output == reference\n+\n+    def test_yaml_billion_laughs(self) -> None:\n+        with pytest.raises(remarshal.TooManyNodesError):\n+            self.convert_and_read(\"lol.yml\", \"yaml\", \"json\")\n",
+  "summary": "Remarshal expands YAML alias nodes unlimitedly, hence Remarshal is vulnerable to Billion Laughs Attack",
+  "era": "recent",
+  "verified": true,
+  "instruction": "The package `remarshal` has a security vulnerability (CWE-400, CWE-674). A regression test describing the required secure behaviour has been added to the repository. Modify the package source so the test passes while keeping existing behaviour intact. Do not edit tests.",
+  "f2p_tests": [
+    "tests.test_remarshal.TestRemarshal::test_yaml_billion_laughs"
+  ],
+  "p2p_tests": [
+    "tests.test_remarshal.TestRemarshal::test_argv0_to_format",
+    "tests.test_remarshal.TestRemarshal::test_binary_to_cbor",
+    "tests.test_remarshal.TestRemarshal::test_binary_to_json",
+    "tests.test_remarshal.TestRemarshal::test_binary_to_msgpack",
+    "tests.test_remarshal.TestRemarshal::test_binary_to_toml",
+    "tests.test_remarshal.TestRemarshal::test_binary_to_yaml",
+    "tests.test_remarshal.TestRemarshal::test_cbor2cbor",
+    "tests.test_remarshal.TestRemarshal::test_cbor2json",
+    "tests.test_remarshal.TestRemarshal::test_cbor2msgpack",
+    "tests.test_remarshal.TestRemarshal::test_cbor2toml",
+    "tests.test_remarshal.TestRemarshal::test_cbor2yaml",
+    "tests.test_remarshal.TestRemarshal::test_format_detection",
+    "tests.test_remarshal.TestRemarshal::test_format_detection_failure_input_stdin",
+    "tests.test_remarshal.TestRemarshal::test_format_detection_failure_input_txt",
+    "tests.test_remarshal.TestRemarshal::test_format_detection_failure_output_txt",
+    "tests.test_remarshal.TestRemarshal::test_json2cbor",
+    "tests.test_remarshal.TestRemarshal::test_json2json",
+    "tests.test_remarshal.TestRemarshal::test_json2msgpack",
+    "tests.test_remarshal.TestRemarshal::test_json2toml",
+    "tests.test_remarshal.TestRemarshal::test_json2yaml",
+    "tests.test_remarshal.TestRemarshal::test_malformed_json",
+    "tests.test_remarshal.TestRemarshal::test_malformed_toml",
+    "tests.test_remarshal.TestRemarshal::test_malformed_yaml",
+    "tests.test_remarshal.TestRemarshal::test_missing_wrap",
+    "tests.test_remarshal.TestRemarshal::test_msgpack2cbor",
+    "tests.test_remarshal.TestRemarshal::test_msgpack2json",
+    "tests.test_remarshal.TestRemarshal::test_msgpack2msgpack",
+    "tests.test_remarshal.TestRemarshal::test_msgpack2toml",
+    "tests.test_remarshal.TestRemarshal::test_msgpack2yaml",
+    "tests.test_remarshal.TestRemarshal::test_ordered_simple",
+    "tests.test_remarshal.TestRemarshal::test_ordered_yaml2yaml",
+    "tests.test_remarshal.TestRemarshal::test_run_help",
+    "tests.test_remarshal.TestRemarshal::test_run_no_args",
+    "tests.test_remarshal.TestRemarshal::test_run_no_input_file",
+    "tests.test_remarshal.TestRemarshal::test_run_no_output_dir",
+    "tests.test_remarshal.TestRemarshal::test_run_no_output_format",
+    "tests.test_remarshal.TestRemarshal::test_run_short_commands",
+    "tests.test_remarshal.TestRemarshal::test_toml2cbor",
+    "tests.test_remarshal.TestRemarshal::test_toml2json",
+    "tests.test_remarshal.TestRemarshal::test_toml2msgpack",
+    "tests.test_remarshal.TestRemarshal::test_toml2toml",
+    "tests.test_remarshal.TestRemarshal::test_toml2yaml",
+    "tests.test_remarshal.TestRemarshal::test_unwrap",
+    "tests.test_remarshal.TestRemarshal::test_wrap",
+    "tests.test_remarshal.TestRemarshal::test_yaml2cbor",
+    "tests.test_remarshal.TestRemarshal::test_yaml2json",
+    "tests.test_remarshal.TestRemarshal::test_yaml2json_bool_null_key",
+    "tests.test_remarshal.TestRemarshal::test_yaml2msgpack",
+    "tests.test_remarshal.TestRemarshal::test_yaml2toml",
+    "tests.test_remarshal.TestRemarshal::test_yaml2toml_bool_null_key",
+    "tests.test_remarshal.TestRemarshal::test_yaml2toml_empty_mapping",
+    "tests.test_remarshal.TestRemarshal::test_yaml2toml_empty_mapping_stringify",
+    "tests.test_remarshal.TestRemarshal::test_yaml2toml_numeric_key_null_value",
+    "tests.test_remarshal.TestRemarshal::test_yaml2toml_numeric_key_null_value_stringify",
+    "tests.test_remarshal.TestRemarshal::test_yaml2toml_timestamp_key",
+    "tests.test_remarshal.TestRemarshal::test_yaml2yaml",
+    "tests.test_remarshal.TestRemarshal::test_yaml_ident_5",
+    "tests.test_remarshal.TestRemarshal::test_yaml_style_default",
+    "tests.test_remarshal.TestRemarshal::test_yaml_style_double_quote",
+    "tests.test_remarshal.TestRemarshal::test_yaml_style_gt",
+    "tests.test_remarshal.TestRemarshal::test_yaml_style_pipe",
+    "tests.test_remarshal.TestRemarshal::test_yaml_style_single_quote",
+    "tests.test_remarshal.TestRemarshal::test_yaml_width_120",
+    "tests.test_remarshal.TestRemarshal::test_yaml_width_30",
+    "tests.test_remarshal.TestRemarshal::test_yaml_width_default"
+  ],
+  "test_files": [
+    "tests/lol.yml",
+    "tests/test_remarshal.py"
+  ],
+  "python": "3.11",
+  "n_before_pass": 65,
+  "n_after_pass": 66,
+  "stability": {
+    "runs": 3,
+    "f2p_dropped": 0,
+    "p2p_dropped": 0
+  },
+  "pip_freeze": [
+    "cbor2==5.9.0",
+    "certifi==2026.10.23",
+    "charset-normalizer==3.5.2",
+    "freezegun==1.5.5",
+    "idna==3.20",
+    "iniconfig==2.3.1",
+    "mock==5.2.0",
+    "nose==1.3.7",
+    "packaging==26.3",
+    "pip==24.0",
+    "pluggy==1.7.0",
+    "Pygments==2.21.0",
+    "pytest==9.2.0",
+    "pytest-asyncio==1.5.0",
+    "pytest-mock==3.17.0",
+    "python-dateutil==2.9.0.post0",
+    "PyYAML==6.0.3",
+    "requests==2.34.2",
+    "requests-mock==1.12.1",
+    "responses==0.26.3",
+    "setuptools==79.0.1",
+    "six==1.17.0",
+    "tomlkit==0.12.5",
+    "typing_extensions==4.16.0",
+    "u-msgpack-python==2.9.0",
+    "urllib3==2.8.0",
+    "wheel==0.46.3"
+  ],
+  "reference": {
+    "schema": 1,
+    "advisory": {
+      "id": "GHSA-gw7g-qr8w-3448",
+      "summary": "Remarshal expands YAML alias nodes unlimitedly, hence Remarshal is vulnerable to Billion Laughs Attack",
+      "details": "Remarshal prior to v0.17.1 expands YAML alias nodes unlimitedly, hence Remarshal is vulnerable to Billion Laughs Attack. Processing untrusted YAML files may cause a denial-of-service (DoS) condition.",
+      "aliases": [
+        "CVE-2023-47163",
+        "PYSEC-2023-236"
+      ],
+      "published": "2023-11-13T03:30:37Z",
+      "modified": "2024-10-26T18:50:36.268136Z",
+      "severity": "HIGH",
+      "cwe_ids": [
+        "CWE-400",
+        "CWE-674"
+      ],
+      "affected": [
+        {
+          "package": "remarshal",
+          "ranges": [
+            {
+              "type": "ECOSYSTEM",
+              "events": [
+                {
+                  "introduced": "0"
+                },
+                {
+                  "fixed": "0.17.1"
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "references": [
+        {
+          "type": "ADVISORY",
+          "url": "https://nvd.nist.gov/vuln/detail/CVE-2023-47163"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/remarshal-project/remarshal/commit/fd6ac799a02f533c3fc243b49cdd6d21aa7ee494"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/pypa/advisory-database/tree/main/vulns/remarshal/PYSEC-2023-236.yaml"
+        },
+        {
+          "type": "PACKAGE",
+          "url": "https://github.com/remarshal-project/remarshal"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/remarshal-project/remarshal/releases/tag/v0.17.1"
+        },
+        {
+          "type": "WEB",
+          "url": "https://jvn.jp/en/jp/JVN86156389"
+        }
+      ],
+      "source": "https://api.osv.dev/v1/vulns/GHSA-gw7g-qr8w-3448",
+      "related_advisories": [],
+      "status": "ok"
+    },
+    "fix_commit": {
+      "status": "ok",
+      "sha": "fd6ac799a02f533c3fc243b49cdd6d21aa7ee494",
+      "authored_at": "2023-09-05T12:10:06Z",
+      "committed_at": "2023-09-05T13:14:32Z",
+      "message": "fix(yaml): limit maximum nodes\n\nPrevent a billion laughs attack carried out with YAML anchors.\n\nThanks to Taichi Kotake of Akatsuki Inc. for finding this vulnerability\nand to JPCERT/CC for reporting it.\n\nJVN#86156389",
+      "url": "https://github.com/remarshal-project/remarshal/commit/fd6ac799a02f533c3fc243b49cdd6d21aa7ee494"
+    },
+    "pull_requests": [],
+    "pull_requests_status": "ok",
+    "enriched_at": "2026-11-13T20:52:04+00:00",
+    "note": "Human-written context from OSV and the project's git history. Answer-bearing: never include in model prompts."
+  }
+}

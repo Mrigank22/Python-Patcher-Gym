@@ -1,0 +1,271 @@
+{
+  "id": "PYSEC-2026-2461",
+  "aliases": [
+    "CVE-2026-27194",
+    "GHSA-c87c-78rc-vmv2"
+  ],
+  "cwes": [
+    "unknown"
+  ],
+  "severity": "CVSS:4.0/AV:N/AC:L/AT:N/PR:N/UI:N/VC:H/VI:H/VA:H/SC:N/SI:N/SA:N/E:U",
+  "package": "dtale",
+  "repo": {
+    "owner": "man-group",
+    "name": "dtale",
+    "url": "https://github.com/man-group/dtale"
+  },
+  "base_commit": "83fce4380848d9ae026b34f5dfd7bd56c52e7b02",
+  "fix_commit": "431c6148d3c799de20e1dec86c4432f48e3d0746",
+  "python_requires": "",
+  "changed_source_files": [
+    "dtale/column_filters.py",
+    "dtale/query.py"
+  ],
+  "changed_test_files": [
+    "tests/dtale/test_column_filters.py"
+  ],
+  "source_patch": "diff --git a/dtale/column_filters.py b/dtale/column_filters.py\nindex d9749f1..1602e24 100644\n--- a/dtale/column_filters.py\n+++ b/dtale/column_filters.py\n@@ -1,11 +1,121 @@\n import json\n+import re\n+\n import numpy as np\n import pandas as pd\n+from six import string_types\n \n import dtale.global_state as global_state\n from dtale.utils import classify_type, find_dtype, format_data, make_list\n from dtale.query import build_col_key\n \n+# Patterns that could enable code execution via pandas.DataFrame.query()\n+_DANGEROUS_PATTERNS = re.compile(\n+    r\"(__\\w+__\"  # dunder attributes (__import__, __class__, etc.)\n+    r\"|(?<!\\w)import\\s*\\(\"  # import() calls\n+    r\"|(?<!\\w)exec\\s*\\(\"  # exec() calls\n+    r\"|(?<!\\w)eval\\s*\\(\"  # eval() calls\n+    r\"|(?<!\\w)compile\\s*\\(\"  # compile() calls\n+    r\"|(?<!\\w)open\\s*\\(\"  # open() calls\n+    r\"|(?<!\\w)getattr\\s*\\(\"  # getattr() calls\n+    r\"|(?<!\\w)setattr\\s*\\(\"  # setattr() calls\n+    r\"|(?<!\\w)delattr\\s*\\(\"  # delattr() calls\n+    r\"|(?<!\\w)globals\\s*\\(\"  # globals() calls\n+    r\"|(?<!\\w)locals\\s*\\(\"  # locals() calls\n+    r\"|(?<!\\w)vars\\s*\\(\"  # vars() calls\n+    r\"|(?<!\\w)dir\\s*\\(\"  # dir() calls\n+    r\"|(?<!\\w)type\\s*\\(\"  # type() calls\n+    r\"|(?<!\\w)os\\.\"  # os module access\n+    r\"|(?<!\\w)sys\\.\"  # sys module access\n+    r\"|(?<!\\w)subprocess\"  # subprocess module access\n+    r\"|(?<!\\w)shutil\\.\"  # shutil module access\n+    r\"|@\\w+\"  # @ references to local variables in query scope\n+    r\")\",\n+    re.IGNORECASE,\n+)\n+\n+\n+class ColumnFilterSecurity(object):\n+    \"\"\"Validation helpers to guard against code injection via DataFrame.query().\"\"\"\n+\n+    @staticmethod\n+    def validate_string_value(val):\n+        \"\"\"Validate a string value used in filter queries.\"\"\"\n+        if not isinstance(val, string_types):\n+            val = str(val)\n+        if _DANGEROUS_PATTERNS.search(val):\n+            raise ValueError(\n+                \"Filter value contains potentially unsafe content: {}\".format(repr(val))\n+            )\n+        return val\n+\n+    @staticmethod\n+    def validate_numeric_value(val):\n+        \"\"\"Validate that a value is actually numeric. Returns the original value if valid.\"\"\"\n+        if val is None:\n+            return val\n+        if isinstance(val, (int, float, np.integer, np.floating)):\n+            return val\n+        # Try to parse string as a number (validation only, return original value)\n+        try:\n+            if isinstance(val, string_types):\n+                stripped = val.strip()\n+                if _DANGEROUS_PATTERNS.search(stripped):\n+                    raise ValueError(\n+                        \"Numeric filter value contains potentially unsafe content: {}\".format(\n+                            repr(val)\n+                        )\n+                    )\n+                float(stripped)  # validate it parses as a number\n+                return val  # return original to preserve existing query format\n+        except (ValueError, TypeError):\n+            pass\n+        raise ValueError(\"Expected numeric value, got: {}\".format(repr(val)))\n+\n+    @staticmethod\n+    def validate_date_value(val):\n+        \"\"\"Validate that a value is a safe date string.\"\"\"\n+        if val is None:\n+            return val\n+        if not isinstance(val, string_types):\n+            val = str(val)\n+        # Date values should only contain digits, dashes, colons, T, Z, dots, spaces, +\n+        if not re.match(r\"^[\\d\\-/:T Z.+]+$\", val):\n+            raise ValueError(\n+                \"Date filter value contains invalid characters: {}\".format(repr(val))\n+            )\n+        if _DANGEROUS_PATTERNS.search(val):\n+            raise ValueError(\n+                \"Date filter value contains potentially unsafe content: {}\".format(\n+                    repr(val)\n+                )\n+            )\n+        return val\n+\n+    @staticmethod\n+    def validate_operand(operand, allowed):\n+        \"\"\"Validate that the operand is in the allowed set.\"\"\"\n+        if operand not in allowed:\n+            raise ValueError(\n+                \"Invalid operand: {}. Allowed: {}\".format(repr(operand), allowed)\n+            )\n+        return operand\n+\n+    @staticmethod\n+    def validate_outlier_query(query):\n+        \"\"\"Validate an outlier filter query string.\"\"\"\n+        if query is None:\n+            return query\n+        if not isinstance(query, string_types):\n+            raise ValueError(\"Outlier query must be a string\")\n+        if _DANGEROUS_PATTERNS.search(query):\n+            raise ValueError(\n+                \"Outlier filter query contains potentially unsafe content: {}\".format(\n+                    repr(query)\n+                )\n+            )\n+        return query\n+\n \n class ArcticDBColumnFilter(object):\n     def __init__(self, saved_filter):\n@@ -76,6 +186,7 @@ class OutlierFilter(object):\n     def build_filter(self):\n         if self.cfg.get(\"query\") is None:\n             return None\n+        ColumnFilterSecurity.validate_outlier_query(self.cfg.get(\"query\"))\n         return self.cfg\n \n \n@@ -144,6 +255,16 @@ class StringFilter(MissingOrPopulatedFilter):\n             return super(StringFilter, self).handle_missing_or_populated(None)\n \n         action = self.cfg.get(\"action\", \"equals\")\n+        # Validate action\n+        if action not in (\n+            \"equals\",\n+            \"startswith\",\n+            \"endswith\",\n+            \"contains\",\n+            \"regex\",\n+            \"length\",\n+        ):\n+            raise ValueError(\"Invalid string filter action: {}\".format(repr(action)))\n         if action == \"equals\" and not len(self.cfg.get(\"value\", [])):\n             return super(StringFilter, self).handle_missing_or_populated(None)\n         elif action != \"equals\" and not self.cfg.get(\"raw\"):\n@@ -153,6 +274,14 @@ class StringFilter(MissingOrPopulatedFilter):\n         case_sensitive = self.cfg.get(\"caseSensitive\", False)\n         operand = self.cfg.get(\"operand\", \"=\")\n         raw = self.cfg.get(\"raw\")\n+\n+        # Validate inputs\n+        ColumnFilterSecurity.validate_operand(operand, {\"=\", \"ne\"})\n+        if raw is not None:\n+            ColumnFilterSecurity.validate_string_value(raw)\n+        for v in state:\n+            ColumnFilterSecurity.validate_string_value(v)\n+\n         fltr = dict(\n             value=state,\n             operand=operand,\n@@ -199,12 +328,16 @@ class StringFilter(MissingOrPopulatedFilter):\n             )\n             fltr[\"query\"] = handle_ne(fltr[\"query\"], operand)\n         elif action == \"length\":\n+            # Validate length values are numeric\n             if \",\" in raw:\n                 start, end = raw.split(\",\")\n+                ColumnFilterSecurity.validate_numeric_value(start.strip())\n+                ColumnFilterSecurity.validate_numeric_value(end.strip())\n                 fltr[\"query\"] = \"{start} <= {col}.str.len() <= {end}\".format(\n                     col=build_col_key(self.column), start=start, end=end\n                 )\n             else:\n+                ColumnFilterSecurity.validate_numeric_value(raw.strip())\n                 fltr[\"query\"] = \"{}.str.len() == {}\".format(\n                     build_col_key(self.column), raw\n                 )\n@@ -272,6 +405,12 @@ class NumericFilter(MissingOrPopulatedFilter):\n             self.cfg.get(p) for p in [\"value\", \"operand\", \"min\", \"max\"]\n         )\n \n+        # Validate operand (allow None for missing/populated-only filters)\n+        if cfg_operand is not None:\n+            ColumnFilterSecurity.validate_operand(\n+                cfg_operand, {\"=\", \"ne\", \"<\", \">\", \"<=\", \">=\", \"[]\", \"()\"}\n+            )\n+\n         base_fltr = dict(\n             operand=cfg_operand,\n             meta={\n@@ -284,6 +423,8 @@ class NumericFilter(MissingOrPopulatedFilter):\n             state = make_list(cfg_val or [])\n             if not len(state):\n                 return super(NumericFilter, self).handle_missing_or_populated(None)\n+            # Validate all values are numeric\n+            state = [ColumnFilterSecurity.validate_numeric_value(v) for v in state]\n             fltr = dict(value=cfg_val, **base_fltr)\n             if len(state) == 1:\n                 fltr[\"query\"] = \"{} {} {}\".format(\n@@ -301,6 +442,7 @@ class NumericFilter(MissingOrPopulatedFilter):\n         if cfg_operand in [\"<\", \">\", \"<=\", \">=\"]:\n             if cfg_val is None:\n                 return super(NumericFilter, self).handle_missing_or_populated(None)\n+            cfg_val = ColumnFilterSecurity.validate_numeric_value(cfg_val)\n             fltr = dict(\n                 value=cfg_val,\n                 query=\"{} {} {}\".format(\n@@ -313,6 +455,7 @@ class NumericFilter(MissingOrPopulatedFilter):\n             fltr = dict(**base_fltr)\n             queries = []\n             if cfg_min is not None:\n+                cfg_min = ColumnFilterSecurity.validate_numeric_value(cfg_min)\n                 fltr[\"min\"] = cfg_min\n                 queries.append(\n                     \"{} >{} {}\".format(\n@@ -322,6 +465,7 @@ class NumericFilter(MissingOrPopulatedFilter):\n                     )\n                 )\n             if cfg_max is not None:\n+                cfg_max = ColumnFilterSecurity.validate_numeric_value(cfg_max)\n                 fltr[\"max\"] = cfg_max\n                 queries.append(\n                     \"{} <{} {}\".format(\n@@ -403,6 +547,11 @@ class DateFilter(MissingOrPopulatedFilter):\n             return super(DateFilter, self).handle_missing_or_populated(None)\n \n         start, end = (self.cfg.get(p) for p in [\"start\", \"end\"])\n+        # Validate date values\n+        if start:\n+            ColumnFilterSecurity.validate_date_value(start)\n+        if end:\n+            ColumnFilterSecurity.validate_date_value(end)\n         fltr = dict(\n             start=start,\n             end=end,\ndiff --git a/dtale/query.py b/dtale/query.py\nindex e5541cb..62cc9a5 100644\n--- a/dtale/query.py\n+++ b/dtale/query.py\n@@ -1,3 +1,5 @@\n+import re\n+\n import pandas as pd\n \n import dtale.global_state as global_state\n@@ -5,6 +7,45 @@ import dtale.global_state as global_state\n from dtale.pandas_util import check_pandas_version, is_pandas3\n from dtale.utils import format_data, get_bool_arg\n \n+# Patterns that could enable code execution via pandas.DataFrame.query()\n+_DANGEROUS_QUERY_PATTERNS = re.compile(\n+    r\"(__\\w+__\"  # dunder attributes (__import__, __class__, etc.)\n+    r\"|(?<!\\w)import\\s*\\(\"  # import() calls\n+    r\"|(?<!\\w)exec\\s*\\(\"  # exec() calls\n+    r\"|(?<!\\w)eval\\s*\\(\"  # eval() calls\n+    r\"|(?<!\\w)compile\\s*\\(\"  # compile() calls\n+    r\"|(?<!\\w)open\\s*\\(\"  # open() calls\n+    r\"|(?<!\\w)getattr\\s*\\(\"  # getattr() calls\n+    r\"|(?<!\\w)setattr\\s*\\(\"  # setattr() calls\n+    r\"|(?<!\\w)delattr\\s*\\(\"  # delattr() calls\n+    r\"|(?<!\\w)globals\\s*\\(\"  # globals() calls\n+    r\"|(?<!\\w)locals\\s*\\(\"  # locals() calls\n+    r\"|(?<!\\w)vars\\s*\\(\"  # vars() calls\n+    r\"|(?<!\\w)dir\\s*\\(\"  # dir() calls\n+    r\"|(?<!\\w)os\\.\"  # os module access\n+    r\"|(?<!\\w)sys\\.\"  # sys module access\n+    r\"|(?<!\\w)subprocess\"  # subprocess module access\n+    r\"|(?<!\\w)shutil\\.\"  # shutil module access\n+    r\")\",\n+    re.IGNORECASE,\n+)\n+\n+\n+def validate_query_safety(query):\n+    \"\"\"Defense-in-depth validation of query strings before passing to DataFrame.query().\n+\n+    This catches dangerous patterns that could enable code execution, even if\n+    upstream filter construction is compromised.\n+    \"\"\"\n+    if not query:\n+        return\n+    if _DANGEROUS_QUERY_PATTERNS.search(query):\n+        raise ValueError(\n+            \"Query contains potentially unsafe content and has been blocked: {}\".format(\n+                repr(query[:200])\n+            )\n+        )\n+\n \n def build_col_key(col):\n     # Use backticks for pandas >= 0.25 to handle column names with spaces or protected words\n@@ -149,6 +190,8 @@ def run_query(\n             return _load_pct(df), []\n         return _load_pct(df)\n \n+    validate_query_safety(query)\n+\n     is_pandas25 = check_pandas_version(\"0.25.0\")\n     curr_app_settings = global_state.get_app_settings()\n     engine = curr_app_settings.get(\"query_engine\", \"python\")\n",
+  "test_patch": "diff --git a/tests/dtale/test_column_filters.py b/tests/dtale/test_column_filters.py\nindex 0379fd8..0156e58 100644\n--- a/tests/dtale/test_column_filters.py\n+++ b/tests/dtale/test_column_filters.py\n@@ -15,7 +15,7 @@ from dtale.column_filters import (\n     handle_ne,\n )\n from dtale.pandas_util import check_pandas_version\n-from dtale.query import run_query\n+from dtale.query import run_query, validate_query_safety\n \n \n @pytest.mark.unit\n@@ -232,10 +232,10 @@ def test_numeric_filter_operators():\n     assert \"==\" in fltr[\"query\"]\n     assert len(run_query(df, fltr[\"query\"])) == 1\n \n-    # Test unknown operand\n+    # Test unknown operand raises ValueError\n     cfg = dict(operand=\"unknown\", type=\"int\")\n-    fltr = NumericFilter(\"foo\", \"I\", cfg).build_filter()\n-    assert fltr is None\n+    with pytest.raises(ValueError, match=\"Invalid operand\"):\n+        NumericFilter(\"foo\", \"I\", cfg).build_filter()\n \n \n @pytest.mark.unit\n@@ -375,3 +375,164 @@ def test_numeric_filter_missing_and_populated():\n     fltr = NumericFilter(\"foo\", \"I\", cfg).build_filter()\n     assert fltr is not None\n     assert \"~\" in fltr[\"query\"]\n+\n+\n+@pytest.mark.unit\n+def test_security_string_filter_injection():\n+    \"\"\"Test that code injection attempts via string filters are blocked.\"\"\"\n+    # __import__ in value\n+    cfg = dict(\n+        action=\"equals\",\n+        operand=\"=\",\n+        value=[\"__import__('os').system('rm -rf /')\"],\n+        type=\"string\",\n+    )\n+    with pytest.raises(ValueError, match=\"potentially unsafe\"):\n+        StringFilter(\"foo\", \"S\", cfg).build_filter()\n+\n+    # exec() in raw\n+    cfg = dict(action=\"startswith\", operand=\"=\", raw=\"exec('malicious')\", type=\"string\")\n+    with pytest.raises(ValueError, match=\"potentially unsafe\"):\n+        StringFilter(\"foo\", \"S\", cfg).build_filter()\n+\n+    # eval() in raw\n+    cfg = dict(action=\"contains\", operand=\"=\", raw=\"eval('bad')\", type=\"string\")\n+    with pytest.raises(ValueError, match=\"potentially unsafe\"):\n+        StringFilter(\"foo\", \"S\", cfg).build_filter()\n+\n+    # @ reference in raw (can access local variables in query scope)\n+    cfg = dict(action=\"contains\", operand=\"=\", raw=\"@var\", type=\"string\")\n+    with pytest.raises(ValueError, match=\"potentially unsafe\"):\n+        StringFilter(\"foo\", \"S\", cfg).build_filter()\n+\n+    # os module access\n+    cfg = dict(action=\"equals\", operand=\"=\", value=[\"os.system('ls')\"], type=\"string\")\n+    with pytest.raises(ValueError, match=\"potentially unsafe\"):\n+        StringFilter(\"foo\", \"S\", cfg).build_filter()\n+\n+    # Invalid action\n+    cfg = dict(action=\"__import__\", operand=\"=\", raw=\"test\", type=\"string\")\n+    with pytest.raises(ValueError, match=\"Invalid string filter action\"):\n+        StringFilter(\"foo\", \"S\", cfg).build_filter()\n+\n+    # Invalid operand\n+    cfg = dict(\n+        action=\"equals\", operand=\"__import__('os')\", value=[\"test\"], type=\"string\"\n+    )\n+    with pytest.raises(ValueError, match=\"Invalid operand\"):\n+        StringFilter(\"foo\", \"S\", cfg).build_filter()\n+\n+\n+@pytest.mark.unit\n+def test_security_numeric_filter_injection():\n+    \"\"\"Test that code injection attempts via numeric filters are blocked.\"\"\"\n+    # Non-numeric value\n+    cfg = dict(operand=\"=\", value=[\"__import__('os')\"], type=\"int\")\n+    with pytest.raises(ValueError):\n+        NumericFilter(\"foo\", \"I\", cfg).build_filter()\n+\n+    # Non-numeric comparison value\n+    cfg = dict(operand=\">\", value=\"exec('bad')\", type=\"int\")\n+    with pytest.raises(ValueError):\n+        NumericFilter(\"foo\", \"I\", cfg).build_filter()\n+\n+    # Non-numeric min/max\n+    cfg = dict(operand=\"[]\", min=\"__import__('os')\", max=10, type=\"int\")\n+    with pytest.raises(ValueError):\n+        NumericFilter(\"foo\", \"I\", cfg).build_filter()\n+\n+\n+@pytest.mark.unit\n+def test_security_date_filter_injection():\n+    \"\"\"Test that code injection attempts via date filters are blocked.\"\"\"\n+    cfg = dict(start=\"__import__('os').system('ls')\", type=\"date\")\n+    with pytest.raises(ValueError, match=\"invalid characters\"):\n+        DateFilter(\"date_col\", \"D\", cfg).build_filter()\n+\n+    cfg = dict(end=\"'); os.system('ls\", type=\"date\")\n+    with pytest.raises(ValueError, match=\"invalid characters\"):\n+        DateFilter(\"date_col\", \"D\", cfg).build_filter()\n+\n+\n+@pytest.mark.unit\n+def test_security_outlier_filter_injection():\n+    \"\"\"Test that code injection attempts via outlier filters are blocked.\"\"\"\n+    cfg = dict(query=\"__import__('os').system('rm -rf /')\", type=\"outliers\")\n+    with pytest.raises(ValueError, match=\"potentially unsafe\"):\n+        OutlierFilter(\"foo\", \"I\", cfg).build_filter()\n+\n+    cfg = dict(query=\"exec('bad_code')\", type=\"outliers\")\n+    with pytest.raises(ValueError, match=\"potentially unsafe\"):\n+        OutlierFilter(\"foo\", \"I\", cfg).build_filter()\n+\n+\n+@pytest.mark.unit\n+def test_security_length_filter_injection():\n+    \"\"\"Test that length filter validates numeric inputs.\"\"\"\n+    # Non-numeric length value\n+    cfg = dict(action=\"length\", operand=\"=\", raw=\"exec('bad')\", type=\"string\")\n+    with pytest.raises(ValueError):\n+        StringFilter(\"foo\", \"S\", cfg).build_filter()\n+\n+    # Non-numeric range values\n+    cfg = dict(action=\"length\", operand=\"=\", raw=\"1,exec('bad')\", type=\"string\")\n+    with pytest.raises(ValueError):\n+        StringFilter(\"foo\", \"S\", cfg).build_filter()\n+\n+    # Valid length values should still work\n+    cfg = dict(action=\"length\", operand=\"=\", raw=\"3\", type=\"string\")\n+    fltr = StringFilter(\"foo\", \"S\", cfg).build_filter()\n+    assert fltr is not None\n+\n+    cfg = dict(action=\"length\", operand=\"=\", raw=\"1,3\", type=\"string\")\n+    fltr = StringFilter(\"foo\", \"S\", cfg).build_filter()\n+    assert fltr is not None\n+\n+\n+@pytest.mark.unit\n+def test_security_validate_query_safety():\n+    \"\"\"Test the defense-in-depth query validation in run_query.\"\"\"\n+    # These should raise ValueError\n+    with pytest.raises(ValueError, match=\"potentially unsafe\"):\n+        validate_query_safety(\"__import__('os').system('ls')\")\n+\n+    with pytest.raises(ValueError, match=\"potentially unsafe\"):\n+        validate_query_safety(\"`col` == 1 and exec('bad')\")\n+\n+    with pytest.raises(ValueError, match=\"potentially unsafe\"):\n+        validate_query_safety(\"eval('malicious_code')\")\n+\n+    with pytest.raises(ValueError, match=\"potentially unsafe\"):\n+        validate_query_safety(\"os.system('rm -rf /')\")\n+\n+    # These should pass (legitimate queries)\n+    validate_query_safety(\"`foo` == 1\")\n+    validate_query_safety(\"`foo` in (1, 2, 3)\")\n+    validate_query_safety(\n+        \"`foo`.str.contains('bar', na=False, case=False, regex=False)\"\n+    )\n+    validate_query_safety(\"`foo` >= '20200101' and `foo` <= '20200201'\")\n+    validate_query_safety(None)\n+    validate_query_safety(\"\")\n+\n+\n+@pytest.mark.unit\n+def test_security_valid_filters_still_work():\n+    \"\"\"Ensure that legitimate filter operations are not blocked by security checks.\"\"\"\n+    df = pd.DataFrame(dict(foo=[\"AAA\", \"BBB\", \"CCC\"], bar=[1, 2, 3]))\n+\n+    # String equals\n+    cfg = dict(action=\"equals\", operand=\"=\", value=[\"AAA\"], type=\"string\")\n+    fltr = StringFilter(\"foo\", \"S\", cfg).build_filter()\n+    assert len(run_query(df, fltr[\"query\"])) == 1\n+\n+    # Numeric range\n+    cfg = dict(operand=\"[]\", min=1, max=2, type=\"int\")\n+    fltr = NumericFilter(\"bar\", \"I\", cfg).build_filter()\n+    assert len(run_query(df, fltr[\"query\"])) == 2\n+\n+    # Date filter\n+    cfg = dict(start=\"20200101\", end=\"20200201\", type=\"date\")\n+    fltr = DateFilter(\"date_col\", \"D\", cfg).build_filter()\n+    assert fltr is not None\n+    assert \"query\" in fltr\n",
+  "summary": "D-Tale affected by Remote Code Execution through the /save-column-filter endpoint",
+  "era": "post_cutoff",
+  "verified": true,
+  "instruction": "The package `dtale` has a security vulnerability (unknown). A regression test describing the required secure behaviour has been added to the repository. Modify the package source so the test passes while keeping existing behaviour intact. Do not edit tests.",
+  "f2p_tests": [
+    "tests.dtale.test_column_filters::test_column_filter_date",
+    "tests.dtale.test_column_filters::test_column_filter_with_data",
+    "tests.dtale.test_column_filters::test_date",
+    "tests.dtale.test_column_filters::test_date_filter_build",
+    "tests.dtale.test_column_filters::test_handle_ne",
+    "tests.dtale.test_column_filters::test_missing_or_populated_filter",
+    "tests.dtale.test_column_filters::test_numeric",
+    "tests.dtale.test_column_filters::test_numeric_filter_missing_and_populated",
+    "tests.dtale.test_column_filters::test_numeric_filter_operators",
+    "tests.dtale.test_column_filters::test_outlier_filter",
+    "tests.dtale.test_column_filters::test_security_date_filter_injection",
+    "tests.dtale.test_column_filters::test_security_length_filter_injection",
+    "tests.dtale.test_column_filters::test_security_numeric_filter_injection",
+    "tests.dtale.test_column_filters::test_security_outlier_filter_injection",
+    "tests.dtale.test_column_filters::test_security_string_filter_injection",
+    "tests.dtale.test_column_filters::test_security_valid_filters_still_work",
+    "tests.dtale.test_column_filters::test_security_validate_query_safety",
+    "tests.dtale.test_column_filters::test_string",
+    "tests.dtale.test_column_filters::test_string_filter_missing_and_populated"
+  ],
+  "p2p_tests": [],
+  "test_files": [
+    "tests/dtale/test_column_filters.py"
+  ],
+  "python": "3.11",
+  "n_before_pass": 0,
+  "n_after_pass": 19,
+  "stability": {
+    "runs": 3,
+    "f2p_dropped": 0,
+    "p2p_dropped": 0
+  },
+  "pip_freeze": [
+    "attrs==26.1.0",
+    "backcall==0.2.0",
+    "backports.zstd==1.8.0",
+    "beautifulsoup4==4.15.0",
+    "bleach==6.4.0",
+    "blinker==1.9.0",
+    "brotli==1.2.1",
+    "certifi==2026.10.23",
+    "charset-normalizer==3.5.2",
+    "choreographer==1.4.0",
+    "click==8.5.1",
+    "cloudpickle==3.1.2",
+    "contourpy==1.3.3",
+    "coverage==7.17.3",
+    "cycler==0.12.1",
+    "dash==2.18.2",
+    "dash-bootstrap-components==1.7.1",
+    "dash-core-components==2.0.0",
+    "dash-html-components==2.0.0",
+    "dash-table==5.0.0",
+    "dash_daq==0.5.0",
+    "decorator==5.3.1",
+    "defusedxml==0.7.1",
+    "et_xmlfile==2.0.0",
+    "execnet==2.1.2",
+    "fastjsonschema==2.22.3",
+    "Flask==3.0.3",
+    "Flask-Compress==1.26",
+    "fonttools==4.68.0",
+    "formulaic==1.2.2",
+    "freezegun==1.5.5",
+    "future==1.0.0",
+    "idna==3.20",
+    "importlib_metadata==10.2.0",
+    "iniconfig==2.3.1",
+    "interface_meta==2.0.1",
+    "ipython==7.34.0",
+    "itsdangerous==2.2.0",
+    "jedi==0.20.1",
+    "Jinja2==3.1.6",
+    "joblib==1.6.0",
+    "jsonschema==4.26.0",
+    "jsonschema-specifications==2025.9.1",
+    "jupyter_client==8.10.0",
+    "jupyter_core==5.9.1",
+    "jupyterlab_pygments==0.3.0",
+    "kaleido==1.5.1",
+    "kiwisolver==1.5.1",
+    "lazy-importer==0.1.0",
+    "logistro==2.0.1",
+    "lz4==4.4.5",
+    "MarkupSafe==3.0.4",
+    "matplotlib==3.11.2",
+    "matplotlib-inline==0.2.2",
+    "missingno==0.5.2",
+    "mistune==3.4.0",
+    "mock==5.2.0",
+    "narwhals==2.28.0",
+    "nbclient==0.11.0",
+    "nbconvert==7.17.2",
+    "nbformat==5.11.1",
+    "nest-asyncio==1.6.0",
+    "networkx==3.6.1",
+    "nose==1.3.7",
+    "numpy==2.4.6",
+    "openpyxl==3.1.5",
+    "packaging==26.3",
+    "pandas==3.1.1",
+    "pandocfilters==1.5.1",
+    "parso==0.8.7",
+    "patsy==1.0.3",
+    "pexpect==4.9.0",
+    "pickleshare==0.7.5",
+    "pillow==13.0.0",
+    "pip==24.0",
+    "pkginfo==2.0",
+    "platformdirs==4.14.5",
+    "plotly==7.1.0",
+    "pluggy==1.7.0",
+    "prompt_toolkit==3.0.53",
+    "psutil==7.2.2",
+    "ptyprocess==0.7.0",
+    "py==1.11.0",
+    "Pygments==2.21.0",
+    "pyparsing==3.3.3",
+    "pytest==9.2.0",
+    "pytest-asyncio==1.5.0",
+    "pytest-cov==7.1.0",
+    "pytest-fixture-config==1.8.0",
+    "pytest-mock==3.17.0",
+    "pytest-server-fixtures==1.8.1",
+    "pytest-shutil==1.8.1",
+    "python-dateutil==4.0.0",
+    "PyYAML==6.0.3",
+    "pyzmq==27.3.0",
+    "referencing==0.37.0",
+    "requests==2.34.2",
+    "requests-mock==1.12.1",
+    "responses==0.26.3",
+    "retry==0.9.2",
+    "retrying==1.4.2",
+    "rpds-py==2026.9.1",
+    "scikit-learn==1.9.1",
+    "scipy==1.15.3",
+    "seaborn==0.13.2",
+    "setuptools==79.0.1",
+    "simplejson==4.3.0",
+    "six==1.17.0",
+    "soupsieve==4.1",
+    "squarify==0.4.5",
+    "statsmodels==0.15.0",
+    "strsimpy==0.4.1",
+    "termcolor==3.3.0",
+    "threadpoolctl==3.8.0",
+    "tinycss2==1.5.1",
+    "tornado==6.6.1",
+    "traitlets==5.16.1",
+    "typing_extensions==4.16.0",
+    "tzdata==2026.6",
+    "urllib3==2.8.0",
+    "wcwidth==0.9.4",
+    "webencodings==0.6.1",
+    "Werkzeug==3.0.6",
+    "wheel==0.46.3",
+    "wrapt==2.5.2",
+    "xarray==2026.9.0",
+    "xlrd==2.0.2",
+    "zipp==4.1.2"
+  ],
+  "reference": {
+    "schema": 1,
+    "advisory": {
+      "id": "PYSEC-2026-2461",
+      "summary": "D-Tale affected by Remote Code Execution through the /save-column-filter endpoint",
+      "details": "### Impact\nUsers hosting D-Tale publicly can be vulnerable to remote code execution allowing attackers to run malicious code on the server.\n\n### Patches\nUsers should upgrade to version 3.20.0.\n\n### Workarounds\nThere are no workarounds for versions < 3.20.0",
+      "aliases": [
+        "CVE-2026-27194",
+        "GHSA-c87c-78rc-vmv2"
+      ],
+      "published": "2026-07-13T14:36:37.098601Z",
+      "modified": "2026-07-13T16:31:45.110633388Z",
+      "severity": null,
+      "cwe_ids": [],
+      "affected": [
+        {
+          "package": "dtale",
+          "ranges": [
+            {
+              "type": "ECOSYSTEM",
+              "events": [
+                {
+                  "introduced": "0"
+                },
+                {
+                  "fixed": "3.20.0"
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "references": [
+        {
+          "type": "WEB",
+          "url": "https://github.com/man-group/dtale/security/advisories/GHSA-c87c-78rc-vmv2"
+        },
+        {
+          "type": "ADVISORY",
+          "url": "https://nvd.nist.gov/vuln/detail/CVE-2026-27194"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/man-group/dtale/commit/431c6148d3c799de20e1dec86c4432f48e3d0746"
+        },
+        {
+          "type": "PACKAGE",
+          "url": "https://github.com/man-group/dtale"
+        },
+        {
+          "type": "PACKAGE",
+          "url": "https://pypi.org/project/dtale"
+        },
+        {
+          "type": "ADVISORY",
+          "url": "https://github.com/advisories/GHSA-c87c-78rc-vmv2"
+        }
+      ],
+      "source": "https://api.osv.dev/v1/vulns/PYSEC-2026-2461",
+      "related_advisories": [],
+      "status": "ok"
+    },
+    "fix_commit": {
+      "status": "ok",
+      "sha": "431c6148d3c799de20e1dec86c4432f48e3d0746",
+      "authored_at": "2026-02-18T11:24:20-05:00",
+      "committed_at": "2026-02-18T15:07:47-05:00",
+      "message": "Add input validation to guard against code injection via DataFrame.query()\n\nColumn filters construct query strings from user input that are passed to\npandas DataFrame.query(), which can execute arbitrary Python code. This adds\nvalidation at two layers:\n\n1. Filter-level: Each filter type (String, Numeric, Date, Outlier) validates\n   its inputs before interpolating them into query strings - blocking dangerous\n   patterns like __import__, exec(), eval(), @references, os.*, etc.\n\n2. Query-level: A defense-in-depth check in run_query() catches dangerous\n   patterns right before DataFrame.query() is called, even if upstream\n   validation is bypassed.",
+      "url": "https://github.com/man-group/dtale/commit/431c6148d3c799de20e1dec86c4432f48e3d0746"
+    },
+    "pull_requests": [],
+    "pull_requests_status": "ok",
+    "enriched_at": "2026-11-14T11:42:52+00:00",
+    "note": "Human-written context from OSV and the project's git history. Answer-bearing: never include in model prompts."
+  }
+}

@@ -1,0 +1,219 @@
+{
+  "id": "PYSEC-2026-888",
+  "aliases": [
+    "CVE-2022-25304",
+    "GHSA-mfpj-3qhm-976m",
+    "PYSEC-2026-2385"
+  ],
+  "cwes": [
+    "unknown"
+  ],
+  "severity": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:N/I:N/A:H",
+  "package": "opcua",
+  "repo": {
+    "owner": "FreeOpcUa",
+    "name": "opcua-asyncio",
+    "url": "https://github.com/FreeOpcUa/opcua-asyncio"
+  },
+  "base_commit": "c66f34cf583b141067faa5b3d6303f636c352e3f",
+  "fix_commit": "01c7acf047887b62d979cd4373d370e72a4b9057",
+  "python_requires": "",
+  "changed_source_files": [
+    "asyncua/client/ua_client.py",
+    "asyncua/common/connection.py",
+    "asyncua/server/binary_server_asyncio.py",
+    "asyncua/server/uaprocessor.py"
+  ],
+  "changed_test_files": [
+    "tests/test_server.py"
+  ],
+  "source_patch": "diff --git a/asyncua/client/ua_client.py b/asyncua/client/ua_client.py\nindex cd13331..9abf000 100644\n--- a/asyncua/client/ua_client.py\n+++ b/asyncua/client/ua_client.py\n@@ -2,13 +2,14 @@\n Low level binary client\n \"\"\"\n import asyncio\n+import copy\n import logging\n from typing import Awaitable, Callable, Dict, List, Optional, Union\n \n from asyncua import ua\n from ..ua.ua_binary import struct_from_binary, uatcp_to_binary, struct_to_binary, nodeid_from_binary, header_from_binary\n from ..ua.uaerrors import BadTimeout, BadNoSubscription, BadSessionClosed, BadUserAccessDenied, UaStructParsingError\n-from ..common.connection import SecureConnection\n+from ..common.connection import SecureConnection, TransportLimits\n \n \n class UASocketProtocol(asyncio.Protocol):\n@@ -20,7 +21,7 @@ class UASocketProtocol(asyncio.Protocol):\n     OPEN = 'open'\n     CLOSED = 'closed'\n \n-    def __init__(self, timeout: float = 1, security_policy: ua.SecurityPolicy = ua.SecurityPolicy()):\n+    def __init__(self, timeout: float = 1, security_policy: ua.SecurityPolicy = ua.SecurityPolicy(), limits: TransportLimits = None):\n         \"\"\"\n         :param timeout: Timeout in seconds\n         :param security_policy: Security policy (optional)\n@@ -34,7 +35,12 @@ class UASocketProtocol(asyncio.Protocol):\n         self._request_id = 0\n         self._request_handle = 0\n         self._callbackmap: Dict[int, asyncio.Future] = {}\n-        self._connection = SecureConnection(security_policy)\n+        if limits is None:\n+            limits = TransportLimits(65535, 65535, 0, 0)\n+        else:\n+            limits = copy.deep_copy(limits)  # Make a copy because the limits can change in the session\n+        self._connection = SecureConnection(security_policy, limits)\n+\n         self.state = self.INITIALIZED\n         self.closed: bool = False\n         # needed to pass params from asynchronous request to synchronous data receive callback, as well as\n@@ -103,7 +109,7 @@ class UASocketProtocol(asyncio.Protocol):\n             self._call_callback(0, msg)\n         elif isinstance(msg, ua.ErrorMessage):\n             self.logger.fatal(\"Received an error: %r\", msg)\n-            self._call_callback(0, ua.UaStatusCodeError(msg.Error.value))\n+            self.disconnect_socket()\n         else:\n             raise ua.UaError(f\"Unsupported message type: {msg}\")\n \ndiff --git a/asyncua/common/connection.py b/asyncua/common/connection.py\nindex 3ac0337..119e151 100644\n--- a/asyncua/common/connection.py\n+++ b/asyncua/common/connection.py\n@@ -1,3 +1,4 @@\n+from dataclasses import dataclass\n import hashlib\n from datetime import datetime, timedelta\n import logging\n@@ -15,6 +16,56 @@ except ImportError:\n logger = logging.getLogger('asyncua.uaprotocol')\n \n \n+@dataclass\n+class TransportLimits:\n+    '''\n+        Limits of the tcp transport layer to prevent excessive resource usage\n+    '''\n+    max_recv_buffer: int = 65535\n+    max_send_buffer: int = 65535\n+    max_chunk_count: int = ((100 * 1024 * 1024) // 65535) + 1 #  max_message_size / max_recv_buffer \n+    max_message_size: int = 100 * 1024 * 1024  # 100mb\n+\n+    @staticmethod\n+    def _select_limit(hint: ua.UInt32, limit: int) -> ua.UInt32:\n+        if limit <= 0:\n+            return hint\n+        elif limit < hint:\n+            return hint\n+        return ua.UInt32(limit)\n+\n+    def check_max_msg_size(self, sz: int) -> bool:\n+        if self.max_message_size == 0:\n+            return True\n+        return self.max_message_size <= sz\n+\n+    def check_max_chunk_count(self, sz: int) -> bool:\n+        if self.max_chunk_count == 0:\n+            return True\n+        return self.max_chunk_count <= sz\n+\n+    def create_acknowledge_limits(self, msg: ua.Hello) -> ua.Acknowledge:\n+        ack = ua.Acknowledge()\n+        ack.ReceiveBufferSize = min(msg.ReceiveBufferSize, self.max_recv_buffer)\n+        ack.SendBufferSize = min(msg.SendBufferSize, self.max_send_buffer)\n+        ack.MaxChunkCount = self._select_limit(msg.MaxChunkCount, self.max_chunk_count)\n+        ack.MaxMessageSize = self._select_limit(msg.MaxMessageSize, self.max_message_size)\n+        self.update_limits(ack)\n+        return ack\n+\n+    def create_hello_limits(self, msg: ua.Hello) -> ua.Hello:\n+        msg.ReceiveBufferSize = self.max_recv_buffer\n+        msg.SendBufferSize = self.max_send_buffer\n+        msg.MaxChunkCount = self.max_chunk_count\n+        msg.MaxMessageSize = self.max_chunk_count\n+\n+    def update_limits(self, msg: ua.Acknowledge) -> None:\n+        self.max_chunk_count = msg.MaxChunkCount\n+        self.max_recv_buffer = msg.ReceiveBufferSize\n+        self.max_send_buffer = msg.SendBufferSize\n+        self.max_message_size = msg.MaxMessageSize\n+\n+\n class MessageChunk:\n     \"\"\"\n     Message Chunk, as described in OPC UA specs Part 6, 6.7.2.\n@@ -139,7 +190,7 @@ class SecureConnection:\n     \"\"\"\n     Common logic for client and server\n     \"\"\"\n-    def __init__(self, security_policy):\n+    def __init__(self, security_policy, limits: TransportLimits):\n         self._sequence_number = 0\n         self._peer_sequence_number = None\n         self._incoming_parts = []\n@@ -152,7 +203,7 @@ class SecureConnection:\n         self.local_nonce = 0\n         self.remote_nonce = 0\n         self._allow_prev_token = False\n-        self._max_chunk_size = 65536\n+        self._limits = limits\n \n     def set_channel(self, params, request_type, client_nonce):\n         \"\"\"\n@@ -257,7 +308,7 @@ class SecureConnection:\n         chunks = MessageChunk.message_to_chunks(\n             self.security_policy,\n             message,\n-            self._max_chunk_size,\n+            self._limits.max_send_buffer,\n             message_type=message_type,\n             channel_id=self.security_token.ChannelId,\n             request_id=request_id,\n@@ -353,11 +404,10 @@ class SecureConnection:\n             return self._receive(chunk)\n         if header.MessageType == ua.MessageType.Hello:\n             msg = struct_from_binary(ua.Hello, body)\n-            self._max_chunk_size = msg.ReceiveBufferSize\n             return msg\n         if header.MessageType == ua.MessageType.Acknowledge:\n             msg = struct_from_binary(ua.Acknowledge, body)\n-            self._max_chunk_size = msg.SendBufferSize\n+            self._limits.update_limits(msg)\n             return msg\n         if header.MessageType == ua.MessageType.Error:\n             msg = struct_from_binary(ua.ErrorMessage, body)\n@@ -366,8 +416,14 @@ class SecureConnection:\n         raise ua.UaError(f\"Unsupported message type {header.MessageType}\")\n \n     def _receive(self, msg):\n+        if msg.MessageHeader.packet_size > self._limits.max_recv_buffer:\n+            self._incoming_parts = []\n+            raise ua.UaStatusCodeError(ua.StatusCodes.BadRequestTooLarge)\n         self._check_incoming_chunk(msg)\n         self._incoming_parts.append(msg)\n+        if not self._limits.check_max_chunk_count(len(self._incoming_parts)):\n+            self._incoming_parts = []\n+            raise ua.UaStatusCodeError(ua.StatusCodes.BadRequestTooLarge)\n         if msg.MessageHeader.ChunkType == ua.ChunkType.Intermediate:\n             return None\n         if msg.MessageHeader.ChunkType == ua.ChunkType.Abort:\ndiff --git a/asyncua/server/binary_server_asyncio.py b/asyncua/server/binary_server_asyncio.py\nindex c1d434c..e98b57f 100644\n--- a/asyncua/server/binary_server_asyncio.py\n+++ b/asyncua/server/binary_server_asyncio.py\n@@ -3,8 +3,10 @@ Socket server forwarding request to internal server\n \"\"\"\n import logging\n import asyncio\n+import math\n from typing import Optional\n \n+from ..common.connection import TransportLimits\n from ..ua.ua_binary import header_from_binary\n from ..common.utils import Buffer, NotEnoughData\n from .uaprocessor import UaProcessor\n@@ -18,7 +20,7 @@ class OPCUAProtocol(asyncio.Protocol):\n     Instantiated for every connection.\n     \"\"\"\n \n-    def __init__(self, iserver: InternalServer, policies, clients, closing_tasks):\n+    def __init__(self, iserver: InternalServer, policies, clients, closing_tasks, limits: TransportLimits):\n         self.peer_name = None\n         self.transport = None\n         self.processor = None\n@@ -28,6 +30,7 @@ class OPCUAProtocol(asyncio.Protocol):\n         self.clients = clients\n         self.closing_tasks = closing_tasks\n         self.messages = asyncio.Queue()\n+        self.limits = limits\n         self._task = None\n \n     def __str__(self):\n@@ -39,7 +42,7 @@ class OPCUAProtocol(asyncio.Protocol):\n         self.peer_name = transport.get_extra_info('peername')\n         logger.info('New connection from %s', self.peer_name)\n         self.transport = transport\n-        self.processor = UaProcessor(self.iserver, self.transport)\n+        self.processor = UaProcessor(self.iserver, self.transport, self.limits)\n         self.processor.set_policies(self.policies)\n         self.iserver.asyncio_transports.append(transport)\n         self.clients.append(self)\n@@ -119,6 +122,15 @@ class BinaryServer:\n         self.clients = []\n         self.closing_tasks = []\n         self.cleanup_task = None\n+        # Use accectable limits\n+        buffer_sz = 65535\n+        max_msg_sz = 16 * 1024 * 1024  # 16mb simular to the opc ua c stack so this is a good default\n+        self.limits = TransportLimits(\n+            max_recv_buffer=buffer_sz,\n+            max_send_buffer=buffer_sz,\n+            max_chunk_count=math.ceil(buffer_sz / max_msg_sz),  # Round up to allow max msg size\n+            max_message_size=max_msg_sz\n+        )\n \n     def set_policies(self, policies):\n         self._policies = policies\n@@ -130,6 +142,7 @@ class BinaryServer:\n             policies=self._policies,\n             clients=self.clients,\n             closing_tasks=self.closing_tasks,\n+            limits=self.limits\n         )\n \n     async def start(self):\ndiff --git a/asyncua/server/uaprocessor.py b/asyncua/server/uaprocessor.py\nindex 4e64da3..490aa27 100644\n--- a/asyncua/server/uaprocessor.py\n+++ b/asyncua/server/uaprocessor.py\n@@ -1,3 +1,4 @@\n+import copy\n import time\n import logging\n from typing import Deque, Optional\n@@ -6,7 +7,7 @@ from collections import deque\n from asyncua import ua\n from ..ua.ua_binary import nodeid_from_binary, struct_from_binary, struct_to_binary, uatcp_to_binary\n from .internal_server import InternalServer, InternalSession\n-from ..common.connection import SecureConnection\n+from ..common.connection import SecureConnection, TransportLimits\n from ..common.utils import ServiceError\n \n _logger = logging.getLogger(__name__)\n@@ -25,7 +26,7 @@ class UaProcessor:\n     Processor for OPC UA messages. Implements the OPC UA protocol for the server side.\n     \"\"\"\n \n-    def __init__(self, internal_server: InternalServer, transport):\n+    def __init__(self, internal_server: InternalServer, transport, limits: TransportLimits):\n         self.iserver: InternalServer = internal_server\n         self.name = transport.get_extra_info('peername')\n         self.sockname = transport.get_extra_info('sockname')\n@@ -35,7 +36,8 @@ class UaProcessor:\n         self._publish_requests: Deque[PublishRequestData] = deque()\n         # used when we need to wait for PublishRequest\n         self._publish_results: Deque[ua.PublishResult] = deque()\n-        self._connection = SecureConnection(ua.SecurityPolicy())\n+        self._limits = copy.deepcopy(limits)  # Copy limits because they get overriden\n+        self._connection = SecureConnection(ua.SecurityPolicy(), self._limits)\n \n     def set_policies(self, policies):\n         self._connection.set_policy_factories(policies)\n@@ -89,6 +91,12 @@ class UaProcessor:\n     async def process(self, header, body):\n         try:\n             msg = self._connection.receive_from_header_and_body(header, body)\n+        except ua.uaerrors.BadRequestTooLarge as e:\n+            _logger.warning(\"Recived request that exceed the transport limits\")\n+            err = ua.ErrorMessage(ua.StatusCode(e.code), str(e))\n+            data = uatcp_to_binary(ua.MessageType.Error, err)\n+            self._transport.write(data)\n+            return True\n         except ua.uaerrors.BadUserAccessDenied:\n             _logger.warning(\"Unauthenticated user attempted to connect\")\n             return False\n@@ -101,9 +109,7 @@ class UaProcessor:\n             elif header.MessageType == ua.MessageType.SecureMessage:\n                 return await self.process_message(msg.SequenceHeader(), msg.body())\n         elif isinstance(msg, ua.Hello):\n-            ack = ua.Acknowledge()\n-            ack.ReceiveBufferSize = msg.ReceiveBufferSize\n-            ack.SendBufferSize = msg.SendBufferSize\n+            ack = self._limits.create_acknowledge_limits(msg)\n             data = uatcp_to_binary(ua.MessageType.Acknowledge, ack)\n             self._transport.write(data)\n         elif isinstance(msg, ua.ErrorMessage):\n",
+  "test_patch": "diff --git a/tests/test_server.py b/tests/test_server.py\nindex 62a485c..24cd951 100644\n--- a/tests/test_server.py\n+++ b/tests/test_server.py\n@@ -665,6 +665,30 @@ async def test_server_read_write_attribute_value(server: Server):\n     assert dv.Value.Value == 5\n     await server.delete_nodes([node])\n \n+\n+@pytest.fixture(scope=\"function\")\n+def restore_transport_limits_server(server: Server):\n+    # Restore limits after test\n+    max_recv = server.bserver.limits.max_recv_buffer\n+    max_chunk_count = server.bserver.limits.max_chunk_count\n+    yield server\n+    server.bserver.limits.max_recv_buffer = max_recv\n+    server.bserver.limits.max_chunk_count = max_chunk_count\n+\n+\n+async def test_message_limits(restore_transport_limits_server: Server):\n+    server = restore_transport_limits_server\n+    server.bserver.limits.max_recv_buffer = 1024\n+    server.bserver.limits.max_chunk_count = 10\n+    client = Client(server.endpoint.geturl())\n+    # This should trigger a timeout error because the message is to large\n+    with pytest.raises(asyncio.TimeoutError):\n+        async with client:\n+            test_string = 'a' * (1024 * 1024 * 1024)\n+            n = client.get_node(ua.NodeId())\n+            await n.write_value(test_string, ua.VariantType.String)\n+\n+\n \"\"\"\n class TestServerCaching(unittest.TestCase):\n     def runTest(self):\n",
+  "summary": "Uncontrolled Resource Consumption in asyncua and opcua",
+  "era": "post_cutoff",
+  "verified": true,
+  "instruction": "The package `opcua` has a security vulnerability (unknown). A regression test describing the required secure behaviour has been added to the repository. Modify the package source so the test passes while keeping existing behaviour intact. Do not edit tests.",
+  "f2p_tests": [
+    "tests.test_server::test_message_limits"
+  ],
+  "p2p_tests": [
+    "tests.test_server::test_context_manager",
+    "tests.test_server::test_create_custom_data_type_object_id",
+    "tests.test_server::test_create_custom_event_type_node",
+    "tests.test_server::test_create_custom_event_type_node_id",
+    "tests.test_server::test_create_custom_event_type_object_id",
+    "tests.test_server::test_create_custom_object_type_object_id",
+    "tests.test_server::test_create_custom_variable_type_object_id",
+    "tests.test_server::test_eventgenerator_BaseEvent_Identifier",
+    "tests.test_server::test_eventgenerator_BaseEvent_Node",
+    "tests.test_server::test_eventgenerator_BaseEvent_NodeId",
+    "tests.test_server::test_eventgenerator_BaseEvent_ObjectIds",
+    "tests.test_server::test_eventgenerator_BaseEvent_object",
+    "tests.test_server::test_eventgenerator_custom_event",
+    "tests.test_server::test_eventgenerator_custom_event_my_object",
+    "tests.test_server::test_eventgenerator_custom_event_with_variables",
+    "tests.test_server::test_eventgenerator_default",
+    "tests.test_server::test_eventgenerator_double_custom_event",
+    "tests.test_server::test_eventgenerator_inherited_event",
+    "tests.test_server::test_eventgenerator_multi_inherited_event",
+    "tests.test_server::test_eventgenerator_sourceMyObject",
+    "tests.test_server::test_eventgenerator_sourceServer_Node",
+    "tests.test_server::test_eventgenerator_sourceServer_NodeId",
+    "tests.test_server::test_eventgenerator_sourceServer_ObjectIds",
+    "tests.test_server::test_eventgenerator_source_collision",
+    "tests.test_server::test_get_event_from_type_node_BaseEvent",
+    "tests.test_server::test_get_event_from_type_node_Inhereted_AuditEvent",
+    "tests.test_server::test_get_event_from_type_node_MultiInhereted_AuditOpenSecureChannelEvent",
+    "tests.test_server::test_get_event_from_type_node_custom_event",
+    "tests.test_server::test_get_node_by_ns",
+    "tests.test_server::test_historize_events",
+    "tests.test_server::test_historize_variable",
+    "tests.test_server::test_load_enum_strings",
+    "tests.test_server::test_load_enum_values",
+    "tests.test_server::test_references_for_added_nodes_method",
+    "tests.test_server::test_register_existing_namespace",
+    "tests.test_server::test_register_namespace",
+    "tests.test_server::test_register_use_namespace",
+    "tests.test_server::test_server_method",
+    "tests.test_server::test_server_read_write_attribute_value"
+  ],
+  "test_files": [
+    "tests/test_server.py"
+  ],
+  "python": "3.11",
+  "n_before_pass": 39,
+  "n_after_pass": 40,
+  "stability": {
+    "runs": 3,
+    "f2p_dropped": 0,
+    "p2p_dropped": 0
+  },
+  "pip_freeze": [
+    "aiofiles==25.1.0",
+    "aiosqlite==0.22.1",
+    "asyncua @ file:///app",
+    "certifi==2026.10.23",
+    "cffi==2.1.1",
+    "charset-normalizer==3.5.2",
+    "cryptography==50.0.2",
+    "freezegun==1.5.5",
+    "idna==3.20",
+    "iniconfig==2.3.1",
+    "mock==5.2.0",
+    "nose==1.3.7",
+    "packaging==26.3",
+    "pip==24.0",
+    "pluggy==1.7.0",
+    "pycparser==3.12",
+    "Pygments==2.21.0",
+    "pytest==9.2.0",
+    "pytest-asyncio==1.5.0",
+    "pytest-mock==3.17.0",
+    "python-dateutil==4.0.0",
+    "pytz==2026.6",
+    "PyYAML==6.0.3",
+    "requests==2.34.2",
+    "requests-mock==1.12.1",
+    "responses==0.26.3",
+    "setuptools==79.0.1",
+    "sortedcontainers==2.4.0",
+    "typing_extensions==4.16.0",
+    "tzdata==2026.6",
+    "urllib3==2.8.0",
+    "wheel==0.46.3"
+  ],
+  "reference": {
+    "schema": 1,
+    "advisory": {
+      "id": "PYSEC-2026-888",
+      "summary": "Uncontrolled Resource Consumption in asyncua and opcua",
+      "details": "All versions of package opcua; all versions of package asyncua are vulnerable to Denial of Service (DoS) due to a missing limitation on the number of received chunks - per single session or in total for all concurrent sessions. An attacker can exploit this vulnerability by sending an unlimited number of huge chunks (e.g. 2GB each) without sending the Final closing chunk.",
+      "aliases": [
+        "CVE-2022-25304",
+        "GHSA-mfpj-3qhm-976m",
+        "PYSEC-2026-2385"
+      ],
+      "published": "2026-07-06T08:03:32.159974Z",
+      "modified": "2026-07-13T16:43:51.406907239Z",
+      "severity": null,
+      "cwe_ids": [],
+      "affected": [
+        {
+          "package": "opcua",
+          "ranges": [
+            {
+              "type": "ECOSYSTEM",
+              "events": [
+                {
+                  "introduced": "0"
+                },
+                {
+                  "last_affected": "0.98.13"
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "references": [
+        {
+          "type": "ADVISORY",
+          "url": "https://nvd.nist.gov/vuln/detail/CVE-2022-25304"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/FreeOpcUa/python-opcua/issues/1466"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/FreeOpcUa/opcua-asyncio/commit/01c7acf047887b62d979cd4373d370e72a4b9057"
+        },
+        {
+          "type": "PACKAGE",
+          "url": "https://github.com/FreeOpcUa/opcua-asyncio"
+        },
+        {
+          "type": "WEB",
+          "url": "https://security.snyk.io/vuln/SNYK-PYTHON-ASYNCUA-2988731"
+        },
+        {
+          "type": "WEB",
+          "url": "https://security.snyk.io/vuln/SNYK-PYTHON-OPCUA-2988730"
+        },
+        {
+          "type": "PACKAGE",
+          "url": "https://pypi.org/project/opcua"
+        },
+        {
+          "type": "ADVISORY",
+          "url": "https://github.com/advisories/GHSA-mfpj-3qhm-976m"
+        }
+      ],
+      "source": "https://api.osv.dev/v1/vulns/PYSEC-2026-888",
+      "related_advisories": [],
+      "status": "ok"
+    },
+    "fix_commit": {
+      "status": "ok",
+      "sha": "01c7acf047887b62d979cd4373d370e72a4b9057",
+      "authored_at": "2022-09-20T14:53:58+02:00",
+      "committed_at": "2022-09-20T14:53:58+02:00",
+      "message": "Check limits of messages (CVE-2022-25304) (#1040)\n\n* check message limits on recv\n\n* add ErrorMessage handling\n\n* add to large chunk test\n\n* client disconnect on ErrorMessage\n\n* change default transport limits",
+      "url": "https://github.com/FreeOpcUa/opcua-asyncio/commit/01c7acf047887b62d979cd4373d370e72a4b9057"
+    },
+    "pull_requests": [
+      {
+        "status": "ok",
+        "number": 1040,
+        "url": "https://github.com/FreeOpcUa/opcua-asyncio/pull/1040",
+        "title": "Check limits of messages (CVE-2022-25304)",
+        "body": "Check the limits of messages to prevent DOS from unlimited chunks. (CVE-2022-25304 #1023)\r\n",
+        "merged_at": "2022-09-20T12:53:59Z",
+        "merge_commit_sha": "01c7acf047887b62d979cd4373d370e72a4b9057"
+      }
+    ],
+    "pull_requests_status": "ok",
+    "enriched_at": "2026-11-14T02:45:47+00:00",
+    "note": "Human-written context from OSV and the project's git history. Answer-bearing: never include in model prompts."
+  }
+}

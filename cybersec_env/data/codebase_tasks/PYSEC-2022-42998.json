@@ -1,0 +1,248 @@
+{
+  "id": "PYSEC-2022-42998",
+  "aliases": [
+    "CVE-2022-44900",
+    "GHSA-m8xw-9x5x-6vh3"
+  ],
+  "cwes": [
+    "unknown"
+  ],
+  "severity": "",
+  "package": "py7zr",
+  "repo": {
+    "owner": "miurahr",
+    "name": "py7zr",
+    "url": "https://github.com/miurahr/py7zr"
+  },
+  "base_commit": "04e3af5ae5092137ee7b015b85efac1c7fd8974e",
+  "fix_commit": "1bb43f17515c7f69673a1c88ab9cc72a7bbef406",
+  "python_requires": ">=3.7",
+  "changed_source_files": [
+    "py7zr/helpers.py",
+    "py7zr/py7zr.py"
+  ],
+  "changed_test_files": [
+    "tests/test_extract.py",
+    "tests/test_zipslip.py"
+  ],
+  "source_patch": "diff --git a/py7zr/helpers.py b/py7zr/helpers.py\nindex 77738f5..4e4e254 100644\n--- a/py7zr/helpers.py\n+++ b/py7zr/helpers.py\n@@ -33,6 +33,8 @@ from typing import BinaryIO, Optional, Union\n import _hashlib  # type: ignore  # noqa\n \n import py7zr.win32compat\n+from py7zr import Bad7zFile\n+from py7zr.win32compat import is_windows_native_python, is_windows_unc_path\n \n # String used at the beginning of relative paths\n RELATIVE_PATH_MARKER = \"./\"\n@@ -265,7 +267,7 @@ class ArchiveTimestamp(int):\n def islink(path):\n     \"\"\"\n     Cross-platform islink implementation.\n-    Supports Windows NT symbolic links and reparse points.\n+    Support Windows NT symbolic links and reparse points.\n     \"\"\"\n     is_symlink = os.path.islink(str(path))\n     if sys.version_info >= (3, 8) or sys.platform != \"win32\" or sys.getwindowsversion()[0] < 6:\n@@ -280,7 +282,7 @@ def islink(path):\n def readlink(path: Union[str, pathlib.Path], *, dir_fd=None) -> Union[str, pathlib.Path]:\n     \"\"\"\n     Cross-platform compat implementation of os.readlink and Path.readlink().\n-    Supports Windows NT symbolic links and reparse points.\n+    Support Windows NT symbolic links and reparse points.\n     When called with path argument as pathlike(str), return result as a pathlike(str).\n     When called with Path object, return also Path object.\n     When called with path argument as bytes, return result as a bytes.\n@@ -431,3 +433,57 @@ def remove_relative_path_marker(path: str) -> str:\n         processed_path = path[len(RELATIVE_PATH_MARKER) :]\n \n     return processed_path\n+\n+\n+def get_sanitized_output_path(fname: str, path: Optional[pathlib.Path]) -> pathlib.Path:\n+    \"\"\"\n+    check f.filename has invalid directory traversals\n+    do following but is_relative_to introduced in py 3.9,\n+    so I replaced it with relative_to. when condition is not satisfied, raise ValueError\n+    if not pathlib.Path(...).joinpath(remove_relative_path_marker(outname)).is_relative_to(...):\n+        raise Bad7zFile\n+    \"\"\"\n+    if path is None:\n+        try:\n+            pathlib.Path(os.getcwd()).joinpath(fname).resolve().relative_to(os.getcwd())\n+            outfile = pathlib.Path(remove_relative_path_marker(fname))\n+        except ValueError:\n+            raise Bad7zFile(f\"Specified path is bad: {fname}\")\n+    else:\n+        try:\n+            outfile = path.joinpath(remove_relative_path_marker(fname))\n+            outfile.resolve().relative_to(path)\n+        except ValueError:\n+            raise Bad7zFile(f\"Specified path is bad: {fname}\")\n+    return outfile\n+\n+\n+def check_archive_path(arcname: str) -> bool:\n+    path = pathlib.Path(\"/foo/boo/fuga/hoge/a90sufoiasj09/dafj08sajfa/\")  # dummy path\n+    return is_target_path_valid(path, path.joinpath(arcname))\n+\n+\n+def is_target_path_valid(path: pathlib.Path, target: pathlib.Path) -> bool:\n+    try:\n+        if path.is_absolute():\n+            target.resolve().relative_to(path)\n+        else:\n+            target.resolve().relative_to(pathlib.Path(os.getcwd()).joinpath(path))\n+    except ValueError:\n+        return False\n+    return True\n+\n+\n+def check_win32_file_namespace(pathname: pathlib.Path) -> pathlib.Path:\n+    # When python on Windows and not python on Cygwin,\n+    # Add win32 file namespace to exceed Microsoft Windows\n+    # path length limitation to 260 bytes\n+    # ref.\n+    # https://docs.microsoft.com/en-us/windows/win32/fileio/naming-a-file\n+    # In editions of Windows before Windows 10 version 1607,\n+    # the maximum length for a path is MAX_PATH, which is defined as\n+    # 260 characters. In later versions of Windows, changing a registry key\n+    # or select option when python installation is required to remove the limit.\n+    if is_windows_native_python() and pathname.is_absolute() and not is_windows_unc_path(pathname):\n+        pathname = pathlib.WindowsPath(\"\\\\\\\\?\\\\\" + str(pathname))\n+    return pathname\ndiff --git a/py7zr/py7zr.py b/py7zr/py7zr.py\nindex 2a151f0..0d6e929 100644\n--- a/py7zr/py7zr.py\n+++ b/py7zr/py7zr.py\n@@ -50,12 +50,13 @@ from py7zr.helpers import (\n     MemIO,\n     NullIO,\n     calculate_crc32,\n+    check_archive_path,\n     filetime_to_dt,\n+    get_sanitized_output_path,\n+    is_target_path_valid,\n     readlink,\n-    remove_relative_path_marker,\n )\n from py7zr.properties import DEFAULT_FILTERS, FILTER_DEFLATE64, MAGIC_7Z, get_default_blocksize, get_memory_limit\n-from py7zr.win32compat import is_windows_native_python, is_windows_unc_path\n \n if sys.platform.startswith(\"win\"):\n     import _winapi\n@@ -567,34 +568,10 @@ class SevenZipFile(contextlib.AbstractContextManager):\n                         break\n                     i += 1\n             fnames.append(outname)\n-            # check f.filename has invalid directory traversals\n-            if path is None:\n-                # do following but is_relative_to introduced in py 3.9\n-                # so I replaced it with relative_to. when condition is not satisfied, raise ValueError\n-                # if not pathlib.Path(...).joinpath(remove_relative_path_marker(outname)).is_relative_to(...):\n-                #    raise Bad7zFile\n-                try:\n-                    pathlib.Path(os.getcwd()).joinpath(remove_relative_path_marker(outname)).relative_to(os.getcwd())\n-                except ValueError:\n-                    raise Bad7zFile\n-                outfilename = pathlib.Path(remove_relative_path_marker(outname))\n+            if path is None or path.is_absolute():\n+                outfilename = get_sanitized_output_path(outname, path)\n             else:\n-                outfilename = path.joinpath(remove_relative_path_marker(outname))\n-                try:\n-                    outfilename.relative_to(path)\n-                except ValueError:\n-                    raise Bad7zFile\n-            # When python on Windows and not python on Cygwin,\n-            # Add win32 file namespace to exceed microsoft windows\n-            # path length limitation to 260 bytes\n-            # ref.\n-            # https://docs.microsoft.com/en-us/windows/win32/fileio/naming-a-file\n-            # In editions of Windows before Windows 10 version 1607,\n-            # the maximum length for a path is MAX_PATH, which is defined as\n-            # 260 characters. In later versions of Windows, changing a registry key\n-            # or select option when python installation is required to remove the limit.\n-            if is_windows_native_python() and outfilename.is_absolute() and not is_windows_unc_path(outfilename):\n-                outfilename = pathlib.WindowsPath(\"\\\\\\\\?\\\\\" + str(outfilename))\n+                outfilename = get_sanitized_output_path(outname, pathlib.Path(os.getcwd()).joinpath(path))\n             if targets is not None and f.filename not in targets:\n                 self.worker.register_filelike(f.id, None)\n                 continue\n@@ -634,12 +611,14 @@ class SevenZipFile(contextlib.AbstractContextManager):\n         if callback is not None:\n             self.worker.extract(\n                 self.fp,\n+                path,\n                 parallel=(not self.password_protected and not self._filePassed),\n                 q=self.q,\n             )\n         else:\n             self.worker.extract(\n                 self.fp,\n+                path,\n                 parallel=(not self.password_protected and not self._filePassed),\n             )\n \n@@ -1040,6 +1019,11 @@ class SevenZipFile(contextlib.AbstractContextManager):\n             self.writef(input, target)\n \n     def writef(self, bio: IO[Any], arcname: str):\n+        if not check_archive_path(arcname):\n+            raise ValueError(f\"Specified path is bad: {arcname}\")\n+        return self._writef(bio, arcname)\n+\n+    def _writef(self, bio: IO[Any], arcname: str):\n         if isinstance(bio, io.BytesIO):\n             size = bio.getbuffer().nbytes\n         elif isinstance(bio, io.TextIOBase):\n@@ -1069,12 +1053,17 @@ class SevenZipFile(contextlib.AbstractContextManager):\n             self.files.append(file_info)\n \n     def writestr(self, data: Union[str, bytes, bytearray, memoryview], arcname: str):\n+        if not check_archive_path(arcname):\n+            raise ValueError(f\"Specified path is bad: {arcname}\")\n+        return self._writestr(data, arcname)\n+\n+    def _writestr(self, data: Union[str, bytes, bytearray, memoryview], arcname: str):\n         if not isinstance(arcname, str):\n             raise ValueError(\"Unsupported arcname\")\n         if isinstance(data, str):\n-            self.writef(io.BytesIO(data.encode(\"UTF-8\")), arcname)\n+            self._writef(io.BytesIO(data.encode(\"UTF-8\")), arcname)\n         elif isinstance(data, bytes) or isinstance(data, bytearray) or isinstance(data, memoryview):\n-            self.writef(io.BytesIO(data), arcname)\n+            self._writef(io.BytesIO(bytes(data)), arcname)\n         else:\n             raise ValueError(\"Unsupported data type.\")\n \n@@ -1131,7 +1120,9 @@ class SevenZipFile(contextlib.AbstractContextManager):\n         for f in self.files:\n             self.worker.register_filelike(f.id, None)\n         try:\n-            self.worker.extract(self.fp, parallel=(not self.password_protected), skip_notarget=False)  # TODO: print progress\n+            self.worker.extract(\n+                self.fp, None, parallel=(not self.password_protected), skip_notarget=False\n+            )  # TODO: print progress\n         except CrcError as crce:\n             return crce.args[2]\n         else:\n@@ -1200,7 +1191,7 @@ class Worker:\n         else:\n             self.concurrent = Thread\n \n-    def extract(self, fp: BinaryIO, parallel: bool, skip_notarget=True, q=None) -> None:\n+    def extract(self, fp: BinaryIO, path: Optional[pathlib.Path], parallel: bool, skip_notarget=True, q=None) -> None:\n         \"\"\"Extract worker method to handle 7zip folder and decompress each files.\"\"\"\n         if hasattr(self.header, \"main_streams\") and self.header.main_streams is not None:\n             src_end = self.src_start + self.header.main_streams.packinfo.packpositions[-1]\n@@ -1209,6 +1200,7 @@ class Worker:\n                 self.extract_single(\n                     fp,\n                     self.files,\n+                    path,\n                     self.src_start,\n                     src_end,\n                     q,\n@@ -1219,7 +1211,7 @@ class Worker:\n                 positions = self.header.main_streams.packinfo.packpositions\n                 empty_files = [f for f in self.files if f.emptystream]\n                 if not parallel:\n-                    self.extract_single(fp, empty_files, 0, 0, q)\n+                    self.extract_single(fp, empty_files, path, 0, 0, q)\n                     for i in range(numfolders):\n                         if skip_notarget:\n                             if not any([self.target_filepath.get(f.id, None) for f in folders[i].files]):\n@@ -1227,6 +1219,7 @@ class Worker:\n                         self.extract_single(\n                             fp,\n                             folders[i].files,\n+                            path,\n                             self.src_start + positions[i],\n                             self.src_start + positions[i + 1],\n                             q,\n@@ -1236,7 +1229,7 @@ class Worker:\n                     if getattr(fp, \"name\", None) is None:\n                         raise InternalError(\"Caught unknown variable status error\")\n                     filename: str = getattr(fp, \"name\", \"\")  # do not become \"\" but it is for type check.\n-                    self.extract_single(open(filename, \"rb\"), empty_files, 0, 0, q)\n+                    self.extract_single(open(filename, \"rb\"), empty_files, path, 0, 0, q)\n                     concurrent_tasks = []\n                     exc_q: queue.Queue = queue.Queue()\n                     for i in range(numfolders):\n@@ -1248,6 +1241,7 @@ class Worker:\n                             args=(\n                                 filename,\n                                 folders[i].files,\n+                                path,\n                                 self.src_start + positions[i],\n                                 self.src_start + positions[i + 1],\n                                 q,\n@@ -1266,12 +1260,13 @@ class Worker:\n                         raise exc_info[1].with_traceback(exc_info[2])\n         else:\n             empty_files = [f for f in self.files if f.emptystream]\n-            self.extract_single(fp, empty_files, 0, 0, q)\n+            self.extract_single(fp, empty_files, path, 0, 0, q)\n \n     def extract_single(\n         self,\n         fp: Union[BinaryIO, str],\n         files,\n+        path,\n         src_start: int,\n         src_end: int,\n         q: Optional[queue.Queue],\n@@ -1287,7 +1282,7 @@ class Worker:\n             if isinstance(fp, str):\n                 fp = open(fp, \"rb\")\n             fp.seek(src_start)\n-            self._extract_single(fp, files, src_end, q, skip_notarget)\n+            self._extract_single(fp, files, path, src_end, q, skip_notarget)\n         except Exception as e:\n             if exc_q is None:\n                 raise e\n@@ -1299,6 +1294,7 @@ class Worker:\n         self,\n         fp: BinaryIO,\n         files,\n+        path,\n         src_end: int,\n         q: Optional[queue.Queue],\n         skip_notarget=True,\n@@ -1331,20 +1327,28 @@ class Worker:\n                         with io.BytesIO() as ofp:\n                             self.decompress(fp, f.folder, ofp, f.uncompressed, f.compressed, src_end)\n                             dst: str = ofp.read().decode(\"utf-8\")\n-                            # fileish.unlink(missing_ok=True) > py3.7\n-                            if fileish.exists():\n-                                fileish.unlink()\n-                            if sys.platform == \"win32\":  # hint for mypy\n-                                _winapi.CreateJunction(str(fileish), dst)  # noqa\n+                            if is_target_path_valid(path, fileish.parent.joinpath(dst)):\n+                                # fileish.unlink(missing_ok=True) > py3.7\n+                                if fileish.exists():\n+                                    fileish.unlink()\n+                                if sys.platform == \"win32\":  # hint for mypy\n+                                    _winapi.CreateJunction(str(fileish), dst)  # noqa\n+                            else:\n+                                raise Bad7zFile(\"Junction point out of target directory.\")\n                     elif f.is_symlink and not isinstance(fileish, MemIO):\n                         with io.BytesIO() as omfp:\n                             self.decompress(fp, f.folder, omfp, f.uncompressed, f.compressed, src_end)\n                             omfp.seek(0)\n-                            sym_target = pathlib.Path(omfp.read().decode(\"utf-8\"))\n-                            # fileish.unlink(missing_ok=True) > py3.7\n-                            if fileish.exists():\n-                                fileish.unlink()\n-                            fileish.symlink_to(sym_target)\n+                            dst = omfp.read().decode(\"utf-8\")\n+                            # check sym_target points inside an archive target?\n+                            if is_target_path_valid(path, fileish.parent.joinpath(dst)):\n+                                sym_target = pathlib.Path(dst)\n+                                # fileish.unlink(missing_ok=True) > py3.7\n+                                if fileish.exists():\n+                                    fileish.unlink()\n+                                fileish.symlink_to(sym_target)\n+                            else:\n+                                raise Bad7zFile(\"Symlink point out of target directory.\")\n                     else:\n                         with fileish.open(mode=\"wb\") as obfp:\n                             crc32 = self.decompress(fp, f.folder, obfp, f.uncompressed, f.compressed, src_end)\n",
+  "test_patch": "diff --git a/tests/test_extract.py b/tests/test_extract.py\nindex d8490d7..f08feba 100644\n--- a/tests/test_extract.py\n+++ b/tests/test_extract.py\n@@ -332,7 +332,7 @@ def test_skip():\n     for i, cf in enumerate(archive.files):\n         assert cf is not None\n         archive.worker.register_filelike(cf.id, None)\n-    archive.worker.extract(archive.fp, parallel=True)\n+    archive.worker.extract(archive.fp, None, parallel=True)\n     archive.close()\n \n \ndiff --git a/tests/test_zipslip.py b/tests/test_zipslip.py\nnew file mode 100644\nindex 0000000..2ddbef9\n--- /dev/null\n+++ b/tests/test_zipslip.py\n@@ -0,0 +1,48 @@\n+import os\n+\n+import pytest\n+\n+from py7zr import SevenZipFile\n+from py7zr.exceptions import Bad7zFile\n+from py7zr.helpers import check_archive_path, get_sanitized_output_path\n+from py7zr.properties import FILTER_LZMA2, PRESET_DEFAULT\n+\n+testdata_path = os.path.join(os.path.dirname(__file__), \"data\")\n+\n+\n+@pytest.mark.misc\n+def test_check_archive_path():\n+    bad_path = \"../../.../../../../../../tmp/evil.sh\"\n+    assert not check_archive_path(bad_path)\n+\n+\n+@pytest.mark.misc\n+def test_get_sanitized_output_path_1(tmp_path):\n+    bad_path = \"../../.../../../../../../tmp/evil.sh\"\n+    with pytest.raises(Bad7zFile):\n+        get_sanitized_output_path(bad_path, tmp_path)\n+\n+\n+@pytest.mark.misc\n+def test_get_sanitized_output_path_2(tmp_path):\n+    good_path = \"good.sh\"\n+    expected = tmp_path.joinpath(good_path)\n+    assert expected == get_sanitized_output_path(good_path, tmp_path)\n+\n+\n+@pytest.mark.misc\n+def test_extract_path_traversal_attack(tmp_path):\n+    my_filters = [\n+        {\"id\": FILTER_LZMA2, \"preset\": PRESET_DEFAULT},\n+    ]\n+    target = tmp_path.joinpath(\"target.7z\")\n+    good_data = b\"#!/bin/sh\\necho good\\n\"\n+    good_path = \"good.sh\"\n+    bad_data = b\"!#/bin/sh\\necho bad\\n\"\n+    bad_path = \"../../.../../../../../../tmp/evil.sh\"\n+    with SevenZipFile(target, \"w\", filters=my_filters) as archive:\n+        archive.writestr(good_data, good_path)\n+        archive._writestr(bad_data, bad_path)  # bypass a path check\n+    with pytest.raises(Bad7zFile):\n+        with SevenZipFile(target, \"r\") as archive:\n+            archive.extractall(path=tmp_path)\n",
+  "summary": "",
+  "era": "recent",
+  "verified": true,
+  "instruction": "The package `py7zr` has a security vulnerability (unknown). A regression test describing the required secure behaviour has been added to the repository. Modify the package source so the test passes while keeping existing behaviour intact. Do not edit tests.",
+  "f2p_tests": [
+    "tests.test_extract::test_asyncio_executor",
+    "tests.test_extract::test_bugzilla_4",
+    "tests.test_extract::test_close_unlink",
+    "tests.test_extract::test_copy",
+    "tests.test_extract::test_copy_2",
+    "tests.test_extract::test_empty",
+    "tests.test_extract::test_extract_emptystream_mix",
+    "tests.test_extract::test_extract_hidden_linux_file",
+    "tests.test_extract::test_extract_hidden_linux_folder",
+    "tests.test_extract::test_extract_longpath_file",
+    "tests.test_extract::test_extract_lzma2_1",
+    "tests.test_extract::test_extract_lzma2delta",
+    "tests.test_extract::test_extract_lzma_1",
+    "tests.test_extract::test_extract_lzma_bcj_2",
+    "tests.test_extract::test_extract_lzma_bcj_arm",
+    "tests.test_extract::test_extract_lzma_bcj_armt",
+    "tests.test_extract::test_extract_lzma_bcj_ppc",
+    "tests.test_extract::test_extract_lzma_bcj_sparc",
+    "tests.test_extract::test_extract_lzma_bcj_x86",
+    "tests.test_extract::test_extract_symlink",
+    "tests.test_extract::test_extract_symlink_mem",
+    "tests.test_extract::test_extract_symlink_overwrite",
+    "tests.test_extract::test_extract_symlink_with_relative_target_path",
+    "tests.test_extract::test_github_14",
+    "tests.test_extract::test_github_14_mem",
+    "tests.test_extract::test_github_14_multi",
+    "tests.test_extract::test_github_14_multi_mem",
+    "tests.test_extract::test_lzma2bcj",
+    "tests.test_extract::test_lzma2bcj2",
+    "tests.test_extract::test_lzma2bcj2_2",
+    "tests.test_extract::test_lzma2bcj_mem",
+    "tests.test_extract::test_multiblock",
+    "tests.test_extract::test_multiblock_mem",
+    "tests.test_extract::test_multiblock_unlink",
+    "tests.test_extract::test_no_main_streams",
+    "tests.test_extract::test_no_main_streams_mem",
+    "tests.test_extract::test_non_solid_umlaut",
+    "tests.test_extract::test_non_solid_umlaut_mem",
+    "tests.test_extract::test_py7zr_extract_corrupted",
+    "tests.test_extract::test_register_unpack_archive",
+    "tests.test_extract::test_skip",
+    "tests.test_extract::test_solid",
+    "tests.test_extract::test_solid_mem",
+    "tests.test_extract::test_solid_umlaut",
+    "tests.test_extract::test_solid_umlaut_mem",
+    "tests.test_extract::test_zerosize",
+    "tests.test_extract::test_zerosize_mem",
+    "tests.test_zipslip::test_check_archive_path",
+    "tests.test_zipslip::test_extract_path_traversal_attack",
+    "tests.test_zipslip::test_get_sanitized_output_path_1",
+    "tests.test_zipslip::test_get_sanitized_output_path_2"
+  ],
+  "p2p_tests": [],
+  "test_files": [
+    "tests/test_extract.py",
+    "tests/test_zipslip.py"
+  ],
+  "python": "3.11",
+  "n_before_pass": 0,
+  "n_after_pass": 51,
+  "stability": {
+    "runs": 3,
+    "f2p_dropped": 0,
+    "p2p_dropped": 0
+  },
+  "pip_freeze": [
+    "annotated-doc==0.0.6",
+    "annotated-types==0.8.0",
+    "backports.zstd==1.8.0",
+    "brotli==1.2.1",
+    "certifi==2026.10.23",
+    "charset-normalizer==3.5.2",
+    "coverage==7.17.3",
+    "coveralls==4.1.0",
+    "freezegun==1.5.5",
+    "idna==3.20",
+    "inflate64==1.0.4",
+    "iniconfig==2.3.1",
+    "markdown-it-py==4.3.0",
+    "mdurl==0.1.2",
+    "mock==5.2.0",
+    "multivolumefile==0.2.3",
+    "mypy_extensions==1.2.0",
+    "nose==1.3.7",
+    "packaging==26.3",
+    "pip==24.0",
+    "pluggy==1.7.0",
+    "psutil==7.2.2",
+    "py-cpuinfo==9.0.0",
+    "py-cpuinfo2==10.1.1",
+    "pyannotate==1.2.0",
+    "pybcj==1.0.8",
+    "pycryptodomex==3.24.2",
+    "pydantic==2.14.3",
+    "pydantic_core==2.50.4",
+    "Pygments==2.21.0",
+    "pyppmd==1.0.0",
+    "pytest==9.2.0",
+    "pytest-asyncio==1.5.0",
+    "pytest-benchmark==5.3.1",
+    "pytest-cov==7.1.0",
+    "pytest-mock==3.17.0",
+    "pytest-remotedata==0.4.3",
+    "pytest-timeout==2.4.0",
+    "python-dateutil==4.0.0",
+    "PyYAML==6.0.3",
+    "pyzstd==0.20.0",
+    "requests==2.34.2",
+    "requests-mock==1.12.1",
+    "responses==0.26.3",
+    "rich==15.0.0",
+    "setuptools==79.0.1",
+    "shellingham==1.5.4",
+    "six==1.17.0",
+    "texttable==1.7.3",
+    "typer==0.29.1",
+    "typing-inspection==0.4.5",
+    "typing_extensions==4.16.0",
+    "tzdata==2026.6",
+    "urllib3==2.8.0",
+    "wheel==0.46.3"
+  ],
+  "reference": {
+    "schema": 1,
+    "advisory": {
+      "id": "PYSEC-2022-42998",
+      "summary": "",
+      "details": "A directory traversal vulnerability in the SevenZipFile.extractall() function of the python library py7zr v0.20.0 and earlier allows attackers to write arbitrary files via extracting a crafted 7z file.",
+      "aliases": [
+        "CVE-2022-44900",
+        "GHSA-m8xw-9x5x-6vh3"
+      ],
+      "published": "2022-12-06T20:15:00Z",
+      "modified": "2026-06-10T17:01:39.992769112Z",
+      "severity": null,
+      "cwe_ids": [],
+      "affected": [
+        {
+          "package": "py7zr",
+          "ranges": [
+            {
+              "type": "GIT",
+              "repo": "https://github.com/miurahr/py7zr",
+              "events": [
+                {
+                  "introduced": "0"
+                },
+                {
+                  "fixed": "1bb43f17515c7f69673a1c88ab9cc72a7bbef406"
+                }
+              ]
+            },
+            {
+              "type": "ECOSYSTEM",
+              "events": [
+                {
+                  "introduced": "0"
+                },
+                {
+                  "fixed": "0.20.1"
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "references": [
+        {
+          "type": "FIX",
+          "url": "https://github.com/miurahr/py7zr/commit/1bb43f17515c7f69673a1c88ab9cc72a7bbef406"
+        },
+        {
+          "type": "EVIDENCE",
+          "url": "http://packetstormsecurity.com/files/170127/py7zr-0.20.0-Directory-Traversal.html"
+        },
+        {
+          "type": "WEB",
+          "url": "http://packetstormsecurity.com/files/170127/py7zr-0.20.0-Directory-Traversal.html"
+        },
+        {
+          "type": "ADVISORY",
+          "url": "http://packetstormsecurity.com/files/170127/py7zr-0.20.0-Directory-Traversal.html"
+        },
+        {
+          "type": "EVIDENCE",
+          "url": "https://lessonsec.com/cve/cve-2022-44900/"
+        },
+        {
+          "type": "WEB",
+          "url": "https://lessonsec.com/cve/cve-2022-44900/"
+        },
+        {
+          "type": "ADVISORY",
+          "url": "https://github.com/advisories/GHSA-m8xw-9x5x-6vh3"
+        }
+      ],
+      "source": "https://api.osv.dev/v1/vulns/PYSEC-2022-42998",
+      "related_advisories": [],
+      "status": "ok"
+    },
+    "fix_commit": {
+      "status": "ok",
+      "sha": "1bb43f17515c7f69673a1c88ab9cc72a7bbef406",
+      "authored_at": "2022-10-30T14:27:46+09:00",
+      "committed_at": "2022-11-01T07:04:13+09:00",
+      "message": "Fix sanity check for path traversal attack\n\n- Previous versions do not detect the attack in some case\n   - fixed it by call resolve()\n   - resolve() converts \"/hoge/fuga/../../../tmp/evil.sh\" to be \"/tmp/evil.sh\" then\n     relative_to() can detect path traversal attack.\n- Add path checker in writef() and writestr() methods\n  - When pass arcname as evil path such as \"../../../../tmp/evil.sh\"\n    it raises ValueError\n- Add test case of bad path detection\n- extraction: check symlink and junction is under target folder\n- Fix relative_path_marker removal\n- Don't put windows file namespace to output file path\n\nSigned-off-by: Hiroshi Miura <<email>>",
+      "url": "https://github.com/miurahr/py7zr/commit/1bb43f17515c7f69673a1c88ab9cc72a7bbef406"
+    },
+    "pull_requests": [],
+    "pull_requests_status": "ok",
+    "enriched_at": "2026-11-13T16:22:25+00:00",
+    "note": "Human-written context from OSV and the project's git history. Answer-bearing: never include in model prompts."
+  }
+}

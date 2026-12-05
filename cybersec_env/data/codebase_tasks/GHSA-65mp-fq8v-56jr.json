@@ -1,0 +1,237 @@
+{
+  "id": "GHSA-65mp-fq8v-56jr",
+  "aliases": [
+    "CVE-2026-27641",
+    "PYSEC-2026-341"
+  ],
+  "cwes": [
+    "CWE-1336",
+    "CWE-22"
+  ],
+  "severity": "CRITICAL",
+  "package": "flask-reuploaded",
+  "repo": {
+    "owner": "jugmac00",
+    "name": "flask-reuploaded",
+    "url": "https://github.com/jugmac00/flask-reuploaded"
+  },
+  "base_commit": "9e813e919c4f8d9ef17c7fe8ecc0c2efa8fee118",
+  "fix_commit": "d64c6b2f71cb73734fc38baa0e3e156926361288",
+  "python_requires": ">= 3.10",
+  "changed_source_files": [
+    "src/flask_uploads/flask_uploads.py"
+  ],
+  "changed_test_files": [
+    "tests/test_flask_reuploaded.py"
+  ],
+  "source_patch": "diff --git a/src/flask_uploads/flask_uploads.py b/src/flask_uploads/flask_uploads.py\nindex fecfaa4..2cc6be4 100644\n--- a/src/flask_uploads/flask_uploads.py\n+++ b/src/flask_uploads/flask_uploads.py\n@@ -309,8 +309,18 @@ class UploadSet:\n         if not isinstance(storage, FileStorage):\n             raise TypeError(\"storage must be a werkzeug.FileStorage\")\n \n+        # Track if name ends with dot before any processing\n+        name_ends_with_dot = name is not None and name.rstrip().endswith('.')\n+\n         if folder is None and name is not None and \"/\" in name:\n             folder, name = os.path.split(name)\n+            # Check again after split\n+            name_ends_with_dot = name.rstrip().endswith('.')\n+            # Sanitize folder and name extracted from name parameter\n+            if folder:\n+                folder = secure_filename(folder)\n+            if name:\n+                name = secure_filename(name)\n         if storage.filename is None:\n             raise ValueError(\"Filename must not be empty!\")\n         basename = self.get_basename(storage.filename)\n@@ -319,12 +329,27 @@ class UploadSet:\n             raise UploadNotAllowed()\n \n         if name:\n-            if name.endswith('.'):\n-                basename = name + extension(basename)\n+            # Sanitize name parameter to prevent path traversal\n+            name = secure_filename(name)\n+            if not name:\n+                raise ValueError(\"Invalid filename after sanitization\")\n+\n+            if name_ends_with_dot and not name.endswith('.'):\n+                # Restore the dot if it was removed by secure_filename\n+                basename = name + '.' + extension(basename)\n             else:\n                 basename = name\n \n+            # Re-validate extension after name override\n+            ext = extension(basename)\n+            if ext and not self.extension_allowed(ext):\n+                raise UploadNotAllowed(\n+                    f\"File extension '{ext}' is not allowed\"\n+                )\n+\n         if folder:\n+            # Additional sanitization of folder parameter\n+            folder = secure_filename(folder)\n             target_folder = os.path.join(self.config.destination, folder)\n         else:\n             target_folder = self.config.destination\n@@ -334,6 +359,18 @@ class UploadSet:\n             basename = self.resolve_conflict(target_folder, basename)\n \n         target = os.path.join(target_folder, basename)\n+\n+        # Verify path containment to prevent directory traversal\n+        target_real = os.path.realpath(target)\n+        dest_real = os.path.realpath(self.config.destination)\n+        if not (\n+            target_real.startswith(dest_real + os.sep) or\n+            target_real == dest_real\n+        ):\n+            raise ValueError(\n+                \"Security: Path traversal attempt detected\"\n+            )\n+\n         storage.save(target)\n         if folder:\n             return posixpath.join(folder, basename)\n",
+  "test_patch": "diff --git a/tests/test_flask_reuploaded.py b/tests/test_flask_reuploaded.py\nindex be1cae4..93fb96b 100644\n--- a/tests/test_flask_reuploaded.py\n+++ b/tests/test_flask_reuploaded.py\n@@ -6,6 +6,8 @@\n \n import os\n import os.path\n+import shutil\n+import tempfile\n from unittest.mock import Mock\n from unittest.mock import patch\n \n@@ -13,6 +15,7 @@ import pytest\n from flask import Flask\n from flask import url_for\n from flask_uploads import ALL\n+from flask_uploads import IMAGES\n from flask_uploads import AllExcept\n from flask_uploads import TestingFileStorage\n from flask_uploads import UploadConfiguration\n@@ -394,3 +397,246 @@ def test_configure_for_set_throws_runtimeerror() -> None:\n     app = Flask(__name__)\n     with pytest.raises(RuntimeError):\n         config_for_set(upload_set, app)\n+\n+\n+class TestSecurityFixes:\n+    \"\"\"Tests for security vulnerability fixes.\n+\n+    These tests verify that path traversal and extension bypass vulnerabilities\n+    have been properly fixed.\n+    \"\"\"\n+\n+    def test_path_traversal_prevention_via_name_parameter(self) -> None:\n+        \"\"\"Verify path traversal via `name` is prevented.\"\"\"\n+        with tempfile.TemporaryDirectory() as tmpdir:\n+            uset = UploadSet(\"files\", ALL)\n+            uset._config = Config(tmpdir)\n+            tfs = TestingFileStorage(filename=\"safe.txt\")\n+\n+            result = uset.save(tfs, name=\"../../../etc/passwd\")\n+\n+            assert \"../\" not in result\n+            assert \"passwd\" in result\n+            assert tfs.saved is not None\n+            assert \"passwd\" in tfs.saved\n+            assert os.path.realpath(tfs.saved).startswith(\n+                os.path.realpath(tmpdir)\n+            )\n+\n+    def test_absolute_path_prevention_via_name_parameter(self) -> None:\n+        \"\"\"Verify absolute paths in `name` are sanitized.\"\"\"\n+        with tempfile.TemporaryDirectory() as tmpdir:\n+            uset = UploadSet(\"files\", ALL)\n+            uset._config = Config(tmpdir)\n+            tfs = TestingFileStorage(filename=\"safe.txt\")\n+\n+            result = uset.save(tfs, name=\"/etc/passwd\")\n+\n+            assert \"passwd\" in result\n+            assert tfs.saved is not None\n+            assert \"passwd\" in tfs.saved\n+\n+    def test_extension_bypass_prevention_via_name_parameter(self) -> None:\n+        \"\"\"Verify extension validation cannot be bypassed via `name`.\"\"\"\n+        with tempfile.TemporaryDirectory() as tmpdir:\n+            uset = UploadSet(\"photos\", IMAGES)\n+            uset._config = Config(tmpdir)\n+            tfs = TestingFileStorage(filename=\"legitimate.jpg\")\n+\n+            with pytest.raises(UploadNotAllowed) as exc_info:\n+                uset.save(tfs, name=\"backdoor.py\")\n+\n+            assert \"py\" in str(exc_info.value).lower()\n+\n+    def test_extension_bypass_with_double_extension(self) -> None:\n+        \"\"\"Verify double extensions don't bypass validation.\"\"\"\n+        with tempfile.TemporaryDirectory() as tmpdir:\n+            uset = UploadSet(\"photos\", IMAGES)\n+            uset._config = Config(tmpdir)\n+            tfs = TestingFileStorage(filename=\"safe.jpg\")\n+\n+            result = uset.save(tfs, name=\"backdoor.php.jpg\")\n+            assert \".jpg\" in result\n+\n+    def test_folder_extraction_sanitization(self) -> None:\n+        \"\"\"Verify folder extracted from `name` is sanitized.\"\"\"\n+        with tempfile.TemporaryDirectory() as tmpdir:\n+            uset = UploadSet(\"files\", ALL)\n+            uset._config = Config(tmpdir)\n+            tfs = TestingFileStorage(filename=\"test.txt\")\n+\n+            result = uset.save(tfs, name=\"../../tmp/file.txt\")\n+\n+            assert \"../\" not in result\n+            assert tfs.saved is not None\n+            assert os.path.realpath(tfs.saved).startswith(\n+                os.path.realpath(tmpdir)\n+            )\n+            assert \"file.txt\" in result\n+\n+    def test_explicit_folder_parameter_sanitization(self) -> None:\n+        \"\"\"Verify explicit `folder` parameter is sanitized.\"\"\"\n+        with tempfile.TemporaryDirectory() as tmpdir:\n+            uset = UploadSet(\"files\", ALL)\n+            uset._config = Config(tmpdir)\n+            tfs = TestingFileStorage(filename=\"test.txt\")\n+\n+            result = uset.save(tfs, folder=\"../../tmp\")\n+\n+            assert \"../\" not in result\n+            assert tfs.saved is not None\n+            assert os.path.realpath(tfs.saved).startswith(\n+                os.path.realpath(tmpdir)\n+            )\n+\n+    def test_path_containment_check(self) -> None:\n+        \"\"\"Verify final path is contained within upload directory.\"\"\"\n+        with tempfile.TemporaryDirectory() as tmpdir:\n+            uset = UploadSet(\"files\", ALL)\n+            uset._config = Config(tmpdir)\n+            tfs = TestingFileStorage(filename=\"test.txt\")\n+\n+            uset.save(tfs, name=\"../../../../../../../../tmp/escape.txt\")\n+\n+            assert tfs.saved is not None\n+            real_saved = os.path.realpath(tfs.saved)\n+            real_upload = os.path.realpath(tmpdir)\n+            assert real_saved.startswith(real_upload)\n+\n+    def test_empty_name_after_sanitization(self) -> None:\n+        \"\"\"Verify names that become empty after sanitization are rejected.\"\"\"\n+        with tempfile.TemporaryDirectory() as tmpdir:\n+            uset = UploadSet(\"files\", ALL)\n+            uset._config = Config(tmpdir)\n+            tfs = TestingFileStorage(filename=\"test.txt\")\n+\n+            with pytest.raises(ValueError) as exc_info:\n+                uset.save(tfs, name=\"...\")\n+\n+            assert \"sanitization\" in str(exc_info.value).lower()\n+\n+    def test_windows_path_separators(self) -> None:\n+        \"\"\"Verify Windows-style path separators are sanitized.\"\"\"\n+        with tempfile.TemporaryDirectory() as tmpdir:\n+            uset = UploadSet(\"files\", ALL)\n+            uset._config = Config(tmpdir)\n+            tfs = TestingFileStorage(filename=\"test.txt\")\n+\n+            result = uset.save(tfs, name=\"..\\\\..\\\\temp\\\\evil.txt\")\n+\n+            assert \"\\\\\" not in result\n+            assert tfs.saved is not None\n+            assert os.path.realpath(tfs.saved).startswith(\n+                os.path.realpath(tmpdir)\n+            )\n+\n+    def test_legitimate_subfolder_still_works(self) -> None:\n+        \"\"\"Verify legitimate subfolder usage still works.\"\"\"\n+        with tempfile.TemporaryDirectory() as tmpdir:\n+            uset = UploadSet(\"files\", ALL)\n+            uset._config = Config(tmpdir)\n+            tfs = TestingFileStorage(filename=\"photo.jpg\")\n+\n+            result = uset.save(tfs, name=\"users/avatar.jpg\")\n+\n+            assert result == \"users/avatar.jpg\"\n+            assert tfs.saved is not None\n+            assert \"users\" in tfs.saved\n+            assert \"avatar.jpg\" in tfs.saved\n+\n+    def test_legitimate_custom_name_still_works(self) -> None:\n+        \"\"\"Verify legitimate custom names still work.\"\"\"\n+        with tempfile.TemporaryDirectory() as tmpdir:\n+            uset = UploadSet(\"files\", ALL)\n+            uset._config = Config(tmpdir)\n+            tfs = TestingFileStorage(filename=\"upload.txt\")\n+\n+            result = uset.save(tfs, name=\"renamed_file.txt\")\n+\n+            assert result == \"renamed_file.txt\"\n+            assert tfs.saved is not None\n+            assert \"renamed_file.txt\" in tfs.saved\n+\n+    def test_legitimate_name_with_extension_placeholder(self) -> None:\n+        \"\"\"Verify trailing dot preserves extension.\"\"\"\n+        with tempfile.TemporaryDirectory() as tmpdir:\n+            uset = UploadSet(\"photos\", IMAGES)\n+            uset._config = Config(tmpdir)\n+            tfs = TestingFileStorage(filename=\"photo.jpg\")\n+\n+            result = uset.save(tfs, name=\"image_123.\")\n+\n+            assert result == \"image_123.jpg\"\n+            assert tfs.saved is not None\n+            assert \"image_123.jpg\" in tfs.saved\n+\n+    def test_combined_attack_prevention(self) -> None:\n+        \"\"\"Verify combined path traversal + extension bypass is prevented.\"\"\"\n+        with tempfile.TemporaryDirectory() as tmpdir:\n+            uset = UploadSet(\"photos\", IMAGES)\n+            uset._config = Config(tmpdir)\n+            tfs = TestingFileStorage(filename=\"payload.jpg\")\n+\n+            with pytest.raises(UploadNotAllowed):\n+                uset.save(tfs, name=\"../templates/rce.html\")\n+\n+    def test_null_byte_injection(self) -> None:\n+        \"\"\"Verify null byte injection is sanitized.\"\"\"\n+        with tempfile.TemporaryDirectory() as tmpdir:\n+            uset = UploadSet(\"files\", ALL)\n+            uset._config = Config(tmpdir)\n+            tfs = TestingFileStorage(filename=\"test.txt\")\n+\n+            result = uset.save(tfs, name=\"file.txt\\x00.jpg\")\n+\n+            assert \"\\x00\" not in result\n+            assert tfs.saved is not None\n+            assert os.path.realpath(tfs.saved).startswith(\n+                os.path.realpath(tmpdir)\n+            )\n+\n+    def test_special_characters_sanitization(self) -> None:\n+        \"\"\"Verify special characters are sanitized.\"\"\"\n+        with tempfile.TemporaryDirectory() as tmpdir:\n+            uset = UploadSet(\"files\", ALL)\n+            uset._config = Config(tmpdir)\n+            tfs = TestingFileStorage(filename=\"test.txt\")\n+\n+            result = uset.save(tfs, name='file<>:\"|?*.txt')\n+\n+            for char in '<>:\"|?*':\n+                assert char not in result\n+            assert tfs.saved is not None\n+            assert os.path.realpath(tfs.saved).startswith(\n+                os.path.realpath(tmpdir)\n+            )\n+\n+    def test_name_already_ends_with_dot(self) -> None:\n+        \"\"\"Verify trailing dot keeps extension.\"\"\"\n+        with tempfile.TemporaryDirectory() as tmpdir:\n+            uset = UploadSet(\"files\", ALL)\n+            uset._config = Config(tmpdir)\n+            tfs = TestingFileStorage(filename=\"photo.jpg\")\n+\n+            result = uset.save(tfs, name=\"myfile.\")\n+\n+            assert result == \"myfile.jpg\"\n+            assert tfs.saved is not None\n+            assert \"myfile.jpg\" in tfs.saved\n+\n+    def test_symlink_path_traversal_prevention(self) -> None:\n+        \"\"\"Verify symlinks cannot be used to escape upload directory.\"\"\"\n+        with tempfile.TemporaryDirectory() as tmpdir:\n+            outside_dir = tempfile.mkdtemp()\n+            try:\n+                symlink_path = os.path.join(tmpdir, \"link\")\n+                os.symlink(outside_dir, symlink_path)\n+\n+                uset = UploadSet(\"files\", ALL)\n+                uset._config = Config(tmpdir)\n+                tfs = TestingFileStorage(filename=\"test.txt\")\n+\n+                with pytest.raises(ValueError, match=\"Path traversal\"):\n+                    uset.save(tfs, folder=\"link\", name=\"../../escape.txt\")\n+            finally:\n+                shutil.rmtree(outside_dir, ignore_errors=True)\n",
+  "summary": "Flask-Reuploaded vulnerable to Remote Code Execution via Server-Side Template Injection",
+  "era": "post_cutoff",
+  "verified": true,
+  "instruction": "The package `flask-reuploaded` has a security vulnerability (CWE-1336, CWE-22). A regression test describing the required secure behaviour has been added to the repository. Modify the package source so the test passes while keeping existing behaviour intact. Do not edit tests.",
+  "f2p_tests": [
+    "tests.test_flask_reuploaded.TestSecurityFixes::test_combined_attack_prevention",
+    "tests.test_flask_reuploaded.TestSecurityFixes::test_empty_name_after_sanitization",
+    "tests.test_flask_reuploaded.TestSecurityFixes::test_explicit_folder_parameter_sanitization",
+    "tests.test_flask_reuploaded.TestSecurityFixes::test_extension_bypass_prevention_via_name_parameter",
+    "tests.test_flask_reuploaded.TestSecurityFixes::test_folder_extraction_sanitization",
+    "tests.test_flask_reuploaded.TestSecurityFixes::test_null_byte_injection",
+    "tests.test_flask_reuploaded.TestSecurityFixes::test_path_containment_check",
+    "tests.test_flask_reuploaded.TestSecurityFixes::test_path_traversal_prevention_via_name_parameter",
+    "tests.test_flask_reuploaded.TestSecurityFixes::test_special_characters_sanitization",
+    "tests.test_flask_reuploaded.TestSecurityFixes::test_symlink_path_traversal_prevention",
+    "tests.test_flask_reuploaded.TestSecurityFixes::test_windows_path_separators"
+  ],
+  "p2p_tests": [
+    "tests.test_flask_reuploaded.TestConfiguration::test_compare_upload_configurations",
+    "tests.test_flask_reuploaded.TestConfiguration::test_default_destination_callable",
+    "tests.test_flask_reuploaded.TestConfiguration::test_default_selfserve",
+    "tests.test_flask_reuploaded.TestConfiguration::test_defaults",
+    "tests.test_flask_reuploaded.TestConfiguration::test_manual",
+    "tests.test_flask_reuploaded.TestConfiguration::test_mixed_defaults",
+    "tests.test_flask_reuploaded.TestConfiguration::test_selfserve",
+    "tests.test_flask_reuploaded.TestConflictResolution::test_conflict",
+    "tests.test_flask_reuploaded.TestConflictResolution::test_conflict_without_extension",
+    "tests.test_flask_reuploaded.TestConflictResolution::test_multi_conflict",
+    "tests.test_flask_reuploaded.TestConflictResolution::test_self",
+    "tests.test_flask_reuploaded.TestMiscellaneous::test_addslash",
+    "tests.test_flask_reuploaded.TestMiscellaneous::test_custom_iterables",
+    "tests.test_flask_reuploaded.TestMiscellaneous::test_extension",
+    "tests.test_flask_reuploaded.TestMiscellaneous::test_lowercase_ext",
+    "tests.test_flask_reuploaded.TestMiscellaneous::test_tfs",
+    "tests.test_flask_reuploaded.TestPathsAndURLs::test_path",
+    "tests.test_flask_reuploaded.TestPathsAndURLs::test_url_based",
+    "tests.test_flask_reuploaded.TestPathsAndURLs::test_url_generated",
+    "tests.test_flask_reuploaded.TestPreconditions::test_app_is_properly_configured",
+    "tests.test_flask_reuploaded.TestPreconditions::test_default_extensions",
+    "tests.test_flask_reuploaded.TestPreconditions::test_filenames",
+    "tests.test_flask_reuploaded.TestPreconditions::test_underscores_are_not_allowed_for_names_in_upload_sets",
+    "tests.test_flask_reuploaded.TestSaving::test_file_not_allowed",
+    "tests.test_flask_reuploaded.TestSaving::test_filestorage_requires_name",
+    "tests.test_flask_reuploaded.TestSaving::test_folder_namedext",
+    "tests.test_flask_reuploaded.TestSaving::test_implicit_folder",
+    "tests.test_flask_reuploaded.TestSaving::test_save_folders",
+    "tests.test_flask_reuploaded.TestSaving::test_save_named",
+    "tests.test_flask_reuploaded.TestSaving::test_save_namedext",
+    "tests.test_flask_reuploaded.TestSaving::test_saved",
+    "tests.test_flask_reuploaded.TestSaving::test_secured_filename",
+    "tests.test_flask_reuploaded.TestSaving::test_storage_is_not_a_werkzeug_datastructure",
+    "tests.test_flask_reuploaded.TestSecurityFixes::test_absolute_path_prevention_via_name_parameter",
+    "tests.test_flask_reuploaded.TestSecurityFixes::test_extension_bypass_with_double_extension",
+    "tests.test_flask_reuploaded.TestSecurityFixes::test_legitimate_custom_name_still_works",
+    "tests.test_flask_reuploaded.TestSecurityFixes::test_legitimate_name_with_extension_placeholder",
+    "tests.test_flask_reuploaded.TestSecurityFixes::test_legitimate_subfolder_still_works",
+    "tests.test_flask_reuploaded.TestSecurityFixes::test_name_already_ends_with_dot",
+    "tests.test_flask_reuploaded::test_configure_for_set_throws_runtimeerror"
+  ],
+  "test_files": [
+    "tests/test_flask_reuploaded.py"
+  ],
+  "python": "3.10",
+  "n_before_pass": 40,
+  "n_after_pass": 51,
+  "stability": {
+    "runs": 3,
+    "f2p_dropped": 0,
+    "p2p_dropped": 0
+  },
+  "pip_freeze": [
+    "backports.asyncio.runner==1.2.0",
+    "blinker==1.9.0",
+    "certifi==2026.10.23",
+    "charset-normalizer==3.5.2",
+    "click==8.5.1",
+    "coverage==7.16.2",
+    "exceptiongroup==1.3.1",
+    "Flask==3.1.3",
+    "freezegun==1.5.5",
+    "idna==3.20",
+    "iniconfig==2.3.1",
+    "itsdangerous==2.2.0",
+    "Jinja2==3.1.6",
+    "MarkupSafe==3.0.4",
+    "mock==5.2.0",
+    "nose==1.3.7",
+    "packaging==26.3",
+    "pip==23.0.1",
+    "pluggy==1.7.0",
+    "Pygments==2.21.0",
+    "pytest==9.2.0",
+    "pytest-asyncio==1.5.0",
+    "pytest-cov==7.1.0",
+    "pytest-mock==3.17.0",
+    "python-dateutil==3.0.0",
+    "PyYAML==6.0.3",
+    "requests==2.34.2",
+    "requests-mock==1.12.1",
+    "responses==0.26.3",
+    "setuptools==79.0.1",
+    "six==1.17.0",
+    "tomli==2.5.0",
+    "typing_extensions==4.16.0",
+    "tzdata==2026.6",
+    "urllib3==2.8.0",
+    "Werkzeug==3.1.9",
+    "wheel==0.46.3"
+  ],
+  "reference": {
+    "schema": 1,
+    "advisory": {
+      "id": "GHSA-65mp-fq8v-56jr",
+      "summary": "Flask-Reuploaded vulnerable to Remote Code Execution via Server-Side Template Injection",
+      "details": "### Impact\nA critical path traversal and extension bypass vulnerability in Flask-Reuploaded allows remote attackers to achieve arbitrary file write and remote code execution through Server-Side Template Injection (SSTI).\n\n### Patches\nFlask-Reuploaded has been patched in version 1.5.0\n\n### Workarounds\n\n1. **Do not pass user input to the `name` parameter**\n2. Use auto-generated filenames only\n3. Implement strict input validation if `name` must be used\n\n```python\nfrom werkzeug.utils import secure_filename\nimport os\n\n# Sanitize user input before passing to save()\nsafe_name = secure_filename(request.form.get('custom_name'))\n# Remove path separators\nsafe_name = os.path.basename(safe_name)\n# Validate extension matches policy\nif not photos.extension_allowed(photos.get_extension(safe_name)):\n    abort(400)\n    \nfilename = photos.save(file, name=safe_name)\n```\n\n### Resources\nThe fix is documented in the pull request, see https://github.com/jugmac00/flask-reuploaded/pull/180.\n\nA proper write-up was created by the reporter of the vulnerability, Jaron Cabral (https://www.linkedin.com/in/jaron-cabral-751994357/), but is not yet available as of time of this publication.",
+      "aliases": [
+        "CVE-2026-27641",
+        "PYSEC-2026-341"
+      ],
+      "published": "2026-02-25T19:06:50Z",
+      "modified": "2026-10-27T17:00:03.992051129Z",
+      "severity": "CRITICAL",
+      "cwe_ids": [
+        "CWE-1336",
+        "CWE-22"
+      ],
+      "affected": [
+        {
+          "package": "flask-reuploaded",
+          "ranges": [
+            {
+              "type": "ECOSYSTEM",
+              "events": [
+                {
+                  "introduced": "0"
+                },
+                {
+                  "fixed": "1.5.0"
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "references": [
+        {
+          "type": "WEB",
+          "url": "https://github.com/jugmac00/flask-reuploaded/security/advisories/GHSA-65mp-fq8v-56jr"
+        },
+        {
+          "type": "ADVISORY",
+          "url": "https://nvd.nist.gov/vuln/detail/CVE-2026-27641"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/jugmac00/flask-reuploaded/pull/180"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/jugmac00/flask-reuploaded/commit/d64c6b2f71cb73734fc38baa0e3e156926361288"
+        },
+        {
+          "type": "PACKAGE",
+          "url": "https://github.com/jugmac00/flask-reuploaded"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/pypa/advisory-database/tree/main/vulns/flask-reuploaded/PYSEC-2026-341.yaml"
+        },
+        {
+          "type": "WEB",
+          "url": "https://pypi.org/project/flask-reuploaded"
+        }
+      ],
+      "source": "https://api.osv.dev/v1/vulns/GHSA-65mp-fq8v-56jr",
+      "related_advisories": [
+        {
+          "id": "PYSEC-2026-341",
+          "summary": "Flask-Reuploaded vulnerable to Remote Code Execution via Server-Side Template Injection",
+          "details": "### Impact\nA critical path traversal and extension bypass vulnerability in Flask-Reuploaded allows remote attackers to achieve arbitrary file write and remote code execution through Server-Side Template Injection (SSTI).\n\n### Patches\n Flask-Reuploaded has been patched in version 1.5.0\n\n### Workarounds\n\n1. **Do not pass user input to the `name` parameter**\n2. Use auto-generated filenames only\n 3. Implement strict input validation if `name` must be used\n\n```python\nfrom werkzeug.utils import secure_filename\nimport os\n\n# Sanitize user input before passing to save()\n safe_name = secure_filename(request.form.get('custom_name'))\n# Remove path separators\n safe_name = os.path.basename(safe_name)\n# Validate extension matches policy\nif not photos.extension_allowed(photos.get_extension(safe_name)):\n    abort(400)\n    \nfilename = photos.save(file, name=safe_name)\n```\n\n### Resources\nThe fix is documented in the pull request, see https://github.com/jugmac00/flask-reuploaded/pull/180.\n \nA proper write-up was created by the reporter of the vulnerability, Jaron Cabral (https://www.linkedin.com/in/jaron-cabral-751994357/), but is not yet available as of time of this publication.",
+          "source": "https://api.osv.dev/v1/vulns/PYSEC-2026-341"
+        }
+      ],
+      "status": "ok"
+    },
+    "fix_commit": {
+      "status": "ok",
+      "sha": "d64c6b2f71cb73734fc38baa0e3e156926361288",
+      "authored_at": "2026-02-20T22:26:35+01:00",
+      "committed_at": "2026-02-21T09:00:41+01:00",
+      "message": "Security fix: prevent path traversal and extension bypass\n\n- Sanitize  and extracted folder via secure_filename()\n- Re-validate extensions after name override\n- Enforce upload path containment\n- Add security regression tests\n- Credit: Jaron Cabral (Cal Poly Humboldt) for discovery and reporting",
+      "url": "https://github.com/jugmac00/flask-reuploaded/commit/d64c6b2f71cb73734fc38baa0e3e156926361288"
+    },
+    "pull_requests": [
+      {
+        "status": "ok",
+        "number": 180,
+        "url": "https://github.com/jugmac00/flask-reuploaded/pull/180",
+        "title": "Security/fix path traversal CVE pending",
+        "body": "Security fix: prevent path traversal and extension bypass\r\n\r\n- Sanitize  and extracted folder via secure_filename()\r\n- Re-validate extensions after name override\r\n- Enforce upload path containment\r\n- Add security regression tests\r\n- Credit: Jaron Cabral (Cal Poly Humboldt) for discovery and reporting",
+        "merged_at": "2026-02-21T08:00:41Z",
+        "merge_commit_sha": "d64c6b2f71cb73734fc38baa0e3e156926361288"
+      }
+    ],
+    "pull_requests_status": "ok",
+    "enriched_at": "2026-11-13T14:39:19+00:00",
+    "note": "Human-written context from OSV and the project's git history. Answer-bearing: never include in model prompts."
+  }
+}

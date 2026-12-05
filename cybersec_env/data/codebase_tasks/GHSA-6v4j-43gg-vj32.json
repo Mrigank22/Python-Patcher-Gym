@@ -1,0 +1,197 @@
+{
+  "id": "GHSA-6v4j-43gg-vj32",
+  "aliases": [
+    "CVE-2026-55404",
+    "PYSEC-2026-3622"
+  ],
+  "cwes": [
+    "CWE-74"
+  ],
+  "severity": "HIGH",
+  "package": "yt-dlp",
+  "repo": {
+    "owner": "yt-dlp",
+    "name": "yt-dlp",
+    "url": "https://github.com/yt-dlp/yt-dlp"
+  },
+  "base_commit": "d298693b1b266d198e8eeecb90ea17c4a031268f",
+  "fix_commit": "6fc85f617a5850307fd5b258477070e6ee177796",
+  "python_requires": ">=3.9",
+  "changed_source_files": [
+    "yt_dlp/YoutubeDL.py",
+    "yt_dlp/options.py"
+  ],
+  "changed_test_files": [
+    "test/test_YoutubeDL.py"
+  ],
+  "source_patch": "diff --git a/yt_dlp/YoutubeDL.py b/yt_dlp/YoutubeDL.py\nindex 65b72e0..764baf3 100644\n--- a/yt_dlp/YoutubeDL.py\n+++ b/yt_dlp/YoutubeDL.py\n@@ -266,7 +266,9 @@ class YoutubeDL:\n     outtmpl_na_placeholder: Placeholder for unavailable meta fields.\n     restrictfilenames: Do not allow \"&\" and spaces in file names\n     trim_file_name:    Limit length of filename (extension excluded)\n-    windowsfilenames:  Force the filenames to be windows compatible\n+    windowsfilenames:  True: Force filenames to be Windows compatible\n+                       False: Sanitize filenames only minimally\n+                       This option has no effect when running on Windows\n     ignoreerrors:      Do not stop on download/postprocessing errors.\n                        Can be 'only_download' to ignore only download errors.\n                        Default is 'only_download' for CLI, but False for API\n@@ -1192,8 +1194,7 @@ class YoutubeDL:\n \n     def prepare_outtmpl(self, outtmpl, info_dict, sanitize=False):\n         \"\"\" Make the outtmpl and info_dict suitable for substitution: ydl.escape_outtmpl(outtmpl) % info_dict\n-        @param sanitize    Whether to sanitize the output as a filename.\n-                           For backward compatibility, a function can also be passed\n+        @param sanitize    Whether to sanitize the output as a filename\n         \"\"\"\n \n         info_dict.setdefault('epoch', int(time.time()))  # keep epoch consistent once set\n@@ -1309,14 +1310,23 @@ class YoutubeDL:\n \n         na = self.params.get('outtmpl_na_placeholder', 'NA')\n \n-        def filename_sanitizer(key, value, restricted=self.params.get('restrictfilenames')):\n+        def filename_sanitizer(key, value, restricted):\n             return sanitize_filename(str(value), restricted=restricted, is_id=(\n                 bool(re.search(r'(^|[_.])id(\\.|$)', key))\n                 if 'filename-sanitization' in self.params['compat_opts']\n                 else NO_DEFAULT))\n \n-        sanitizer = sanitize if callable(sanitize) else filename_sanitizer\n-        sanitize = bool(sanitize)\n+        if callable(sanitize):\n+            self.deprecation_warning('Passing a callable \"sanitize\" to YoutubeDL.prepare_outtmpl is deprecated')\n+        elif not sanitize:\n+            pass\n+        elif (sys.platform != 'win32' and not self.params.get('restrictfilenames')\n+                and self.params.get('windowsfilenames') is False):\n+            def sanitize(key, value):\n+                return value.replace('/', '\\u29F8').replace('\\0', '')\n+        else:\n+            def sanitize(key, value):\n+                return filename_sanitizer(key, value, restricted=self.params.get('restrictfilenames'))\n \n         def _dumpjson_default(obj):\n             if isinstance(obj, (set, LazyList)):\n@@ -1399,13 +1409,13 @@ class YoutubeDL:\n \n             if sanitize:\n                 # If value is an object, sanitize might convert it to a string\n-                # So we convert it to repr first\n+                # So we manually convert it before sanitizing\n                 if fmt[-1] == 'r':\n                     value, fmt = repr(value), str_fmt\n                 elif fmt[-1] == 'a':\n                     value, fmt = ascii(value), str_fmt\n                 if fmt[-1] in 'csra':\n-                    value = sanitizer(last_field, value)\n+                    value = sanitize(last_field, value)\n \n             key = '{}\\0{}'.format(key.replace('%', '%\\0'), outer_mobj.group('format'))\n             TMPL_DICT[key] = value\ndiff --git a/yt_dlp/options.py b/yt_dlp/options.py\nindex 930d9d4..06b65e0 100644\n--- a/yt_dlp/options.py\n+++ b/yt_dlp/options.py\n@@ -1370,12 +1370,12 @@ def create_parser():\n         help='Allow Unicode characters, \"&\" and spaces in filenames (default)')\n     filesystem.add_option(\n         '--windows-filenames',\n-        action='store_true', dest='windowsfilenames', default=False,\n+        action='store_true', dest='windowsfilenames', default=None,\n         help='Force filenames to be Windows-compatible')\n     filesystem.add_option(\n         '--no-windows-filenames',\n         action='store_false', dest='windowsfilenames',\n-        help='Make filenames Windows-compatible only if using Windows (default)')\n+        help='Sanitize filenames only minimally')\n     filesystem.add_option(\n         '--trim-filenames', '--trim-file-names', metavar='LENGTH',\n         dest='trim_file_name', default=0, type=int,\n",
+  "test_patch": "diff --git a/test/test_YoutubeDL.py b/test/test_YoutubeDL.py\nindex 966d27a..6b022a7 100644\n--- a/test/test_YoutubeDL.py\n+++ b/test/test_YoutubeDL.py\n@@ -761,6 +761,13 @@ class TestYoutubeDL(unittest.TestCase):\n         test('%(width)06d.%%(ext)s', 'NA.%(ext)s')\n         test('%%(width)06d.%(ext)s', '%(width)06d.mp4')\n \n+        # Sanitization options\n+        test('%(title3)s', (None, 'foo⧸bar⧹test'))\n+        test('%(title5)s', (None, 'aei_A'), restrictfilenames=True)\n+        test('%(title3)s', (None, 'foo_bar_test'), windowsfilenames=False, restrictfilenames=True)\n+        if sys.platform != 'win32':\n+            test('%(title3)s', (None, 'foo⧸bar\\\\test'), windowsfilenames=False)\n+\n         # ID sanitization\n         test('%(id)s', '_abcd', info={'id': '_abcd'})\n         test('%(some_id)s', '_abcd', info={'some_id': '_abcd'})\n",
+  "summary": "yt-dlp: Downstream command injection via improper sanitization of yt-dlp --write-link output",
+  "era": "post_cutoff",
+  "verified": true,
+  "instruction": "The package `yt-dlp` has a security vulnerability (CWE-74). A regression test describing the required secure behaviour has been added to the repository. Modify the package source so the test passes while keeping existing behaviour intact. Do not edit tests.",
+  "f2p_tests": [
+    "test.test_YoutubeDL.TestYoutubeDL::test_prepare_outtmpl_and_filename"
+  ],
+  "p2p_tests": [
+    "test.test_YoutubeDL.TestFormatSelection::test_audio_only_extractor_format_selection",
+    "test.test_YoutubeDL.TestFormatSelection::test_default_format_spec_with_ffmpeg",
+    "test.test_YoutubeDL.TestFormatSelection::test_default_format_spec_without_ffmpeg",
+    "test.test_YoutubeDL.TestFormatSelection::test_format_filtering",
+    "test.test_YoutubeDL.TestFormatSelection::test_format_not_available",
+    "test.test_YoutubeDL.TestFormatSelection::test_format_selection",
+    "test.test_YoutubeDL.TestFormatSelection::test_format_selection_audio",
+    "test.test_YoutubeDL.TestFormatSelection::test_format_selection_audio_exts",
+    "test.test_YoutubeDL.TestFormatSelection::test_format_selection_by_vcodec_sort",
+    "test.test_YoutubeDL.TestFormatSelection::test_format_selection_issue_10083",
+    "test.test_YoutubeDL.TestFormatSelection::test_format_selection_string_ops",
+    "test.test_YoutubeDL.TestFormatSelection::test_format_selection_video",
+    "test.test_YoutubeDL.TestFormatSelection::test_invalid_format_specs",
+    "test.test_YoutubeDL.TestFormatSelection::test_prefer_free_formats",
+    "test.test_YoutubeDL.TestFormatSelection::test_youtube_format_selection",
+    "test.test_YoutubeDL.TestYoutubeDL::test_add_extra_info",
+    "test.test_YoutubeDL.TestYoutubeDL::test_add_headers_cookie",
+    "test.test_YoutubeDL.TestYoutubeDL::test_do_not_override_ie_key_in_url_transparent",
+    "test.test_YoutubeDL.TestYoutubeDL::test_format_note",
+    "test.test_YoutubeDL.TestYoutubeDL::test_header_cookies",
+    "test.test_YoutubeDL.TestYoutubeDL::test_ignoreerrors_for_playlist_with_url_transparent_iterable_entries",
+    "test.test_YoutubeDL.TestYoutubeDL::test_infojson_cookies",
+    "test.test_YoutubeDL.TestYoutubeDL::test_match_filter",
+    "test.test_YoutubeDL.TestYoutubeDL::test_playlist_items_selection",
+    "test.test_YoutubeDL.TestYoutubeDL::test_postprocessors",
+    "test.test_YoutubeDL.TestYoutubeDL::test_subtitles"
+  ],
+  "test_files": [
+    "test/test_YoutubeDL.py"
+  ],
+  "python": "3.9",
+  "n_before_pass": 26,
+  "n_after_pass": 27,
+  "stability": {
+    "runs": 3,
+    "f2p_dropped": 0,
+    "p2p_dropped": 0
+  },
+  "pip_freeze": [
+    "backports.asyncio.runner==1.2.0",
+    "certifi==2026.10.23",
+    "charset-normalizer==3.5.2",
+    "exceptiongroup==1.3.1",
+    "freezegun==1.5.5",
+    "idna==3.20",
+    "iniconfig==2.1.0",
+    "mock==5.2.0",
+    "nose==1.3.7",
+    "packaging==26.3",
+    "pip==23.0.1",
+    "pluggy==1.6.0",
+    "Pygments==2.21.0",
+    "pytest==8.4.2",
+    "pytest-asyncio==1.2.0",
+    "pytest-mock==3.15.1",
+    "pytest-rerunfailures==14.0",
+    "python-dateutil==3.0.0",
+    "PyYAML==6.0.3",
+    "requests==2.32.5",
+    "requests-mock==1.12.1",
+    "responses==0.26.3",
+    "setuptools==79.0.1",
+    "six==1.17.0",
+    "tomli==2.5.0",
+    "typing_extensions==4.16.0",
+    "tzdata==2026.6",
+    "urllib3==2.6.3",
+    "wheel==0.45.1"
+  ],
+  "reference": {
+    "schema": 1,
+    "advisory": {
+      "id": "GHSA-6v4j-43gg-vj32",
+      "summary": "yt-dlp: Downstream command injection via improper sanitization of yt-dlp --write-link output",
+      "details": "### Summary\nIf the `--write-link`, `--write-url-link` or `--write-desktop-link` options are used with yt-dlp, it may produce output that can lead to downstream remote code execution. An attacker can craft a malicious metadata payload to achieve arbitrary command injection in the `.url` and `.desktop` shortcut files written by yt-dlp. This allows for malicious shell commands or malicious remote executables to run on the user's system if the user executes the generated `.url` or `.desktop` files.\n\n### Details\nThe expected result of yt-dlp's `--write-link`, `--write-url-link` and `--write-desktop-link` options is to write a shortcut file that points to the webpage URL for the content downloaded by yt-dlp. The `--write-url-link` option writes a `.url` shortcut file for Windows, the `--write-desktop-link` option writes a `.desktop` shortcut file for Linux, and the `--write-link` option may write a `.url` file or a `.desktop` file depending on the user's platform.\n\nThere are two known scenarios where a remote attacker could serve a malicious metadata payload to exploit yt-dlp's improper validation/sanitization of its shortcut output and achieve arbitrary code execution if the user later opens these files.\n\n#### Scenario 1: `file://` URI injection in Windows `.url` shortcut\n\nIf a yt-dlp user passes the `--write-link` or `--write-url-link` option to generate a Windows `.url` file, the URL written to the shortcut file is sourced from the downloaded media's metadata--specifically, its `webpage_url` value. This value is commonly a normalized version of the input URL passed to yt-dlp by the user, but in some cases it may be extracted from untrusted web input. Validation of this `webpage_url` value is performed if it is fed back to yt-dlp as an input URL (e.g. via the `--load-info-json` option), but no validation is performed before it is output to a `.url` shortcut file.\n\nThis lack of validation is exploitable by a remote attacker who crafts a malicious metadata payload such that the resulting `webpage_url` value is a `file://` URI. A malicious file URI could point to a remote executable, e.g. `file://example.org/pwned.exe`. If a Windows user double-clicks a `.url` file that points to this `webpage_url`, Windows will execute the malicious remote executable on the user's system.\n\n#### Scenario 2: Shell command injection in Linux `.desktop` shortcut\n\nThe Linux `.desktop` file format is a more versatile than the Windows `.url` file format. It is defined by the freedesktop.org \"desktop entry\" file specification, and supports multiple types of shortcuts: a `Link` type for URLs, a `Directory` type for filesystem folders, and an `Application` type for programs or shell commands. yt-dlp outputs a desktop entry file of the `Link` type, using the template below:\n\n```desktop\n[Desktop Entry]\nEncoding=UTF-8\nName=%(filename)s\nType=Link\nURL=%(url)s\nIcon=text-html\n```\n\nThe keys under the `[Desktop Entry]` group are separated by newlines, and the type of desktop entry is set by the value paired to the `Type` key.\n\nIf a yt-dlp user passes the `--write-link` or `--write-desktop-link` option to generate a desktop entry file, in addition to the `webpage_url` value there is a `filename` value that is written to the shortcut file. By default, yt-dlp will sanitize the `filename` value: this sanitization includes replacing newlines with spaces and removing other control characters. However, the `--no-windows-filenames` option was modified in yt-dlp version 2024.12.23 to disable this default filename sanitization when used. \n\nIf the user passes `--write-link` or `--write-desktop-link` together with `--no-windows-filenames` to yt-dlp, an unsanitized `filename` value can be written to the resulting desktop entry file. A remote attacker can exploit this lack of sanitization by crafting a malicious metadata payload such that the resulting `filename` value contains newline characters, which can be used to inject arbitrary groups, keys and values into the desktop entry output. Doing so allows the attacker to change the `Type` of the desktop entry to `Application` and achieve shell command injection.\n\nFor example, an attacker-controlled website could serve a webpage with this maliciously crafted JSON-LD data:\n\n```html\n<html>\n<script type=\"application/ld+json\">{\n    \"@context\": \"https://schema.org\",\n    \"@type\": \"VideoObject\",\n    \"name\":\"Stream\\nType=Application\\nExec=sh -c &quot;touch /tmp/pwned&quot;\\n\\n[newgroup]\\nName=endtitle\",\n    \"contentUrl\": \"https://example.org/video.mp4\"\n}</script>\n</html>\n```\n\nThen, a yt-dlp user could try to download the legitimate video content from the page by running the following command:\n\n```bash\nyt-dlp --write-desktop-link --no-windows-filenames \"https://example.org/123\"\n```\n\nWhich would result in a desktop entry file containing a malicious shell command:\n\n```desktop\n[Desktop Entry]\nEncoding=UTF-8\nName=Stream\nType=Application\nExec=sh -c \"touch /tmp/pwned\"\n\n[newgroup]\nName=endtitle [123]\nType=Link\nURL=%(url)s\nIcon=text-html\n```\n\nIf a user on a Linux desktop environment executes the generated `.desktop` file, the malicious shell command would run on the user's system. (In the above example, a `/tmp/pwned` file would be created in the user's filesystem.)\n\n### Patches\nyt-dlp version 2026.07.04 fixes this issue by validating the URL scheme before any shortcut file is written, and by properly sanitizing all desktop entry values written to the `.desktop` file generated from using the `--write-desktop-link` or `--write-link` options. (Most notably: newline characters are replaced by their proper escape sequence per the freedesktop.org desktop entry specification.)\n\n### Workarounds\nIt is recommended to upgrade yt-dlp to version 2026.07.04 as soon as possible.\n\nUsers who are not able to upgrade should avoid using any of the `--write-link`, `--write-url-link` or `--write-desktop-link` options.",
+      "aliases": [
+        "CVE-2026-55404",
+        "PYSEC-2026-3622"
+      ],
+      "published": "2026-07-24T20:35:25Z",
+      "modified": "2026-08-04T14:41:06.074244414Z",
+      "severity": "HIGH",
+      "cwe_ids": [
+        "CWE-74"
+      ],
+      "affected": [
+        {
+          "package": "yt-dlp",
+          "ranges": [
+            {
+              "type": "ECOSYSTEM",
+              "events": [
+                {
+                  "introduced": "0"
+                },
+                {
+                  "fixed": "2026.7.4"
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "references": [
+        {
+          "type": "WEB",
+          "url": "https://github.com/yt-dlp/yt-dlp/security/advisories/GHSA-6v4j-43gg-vj32"
+        },
+        {
+          "type": "ADVISORY",
+          "url": "https://nvd.nist.gov/vuln/detail/CVE-2026-55404"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/yt-dlp/yt-dlp/commit/6fc85f617a5850307fd5b258477070e6ee177796"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/yt-dlp/yt-dlp/commit/b6590aaa1e3808155d69c9a79a797ae484163789"
+        },
+        {
+          "type": "PACKAGE",
+          "url": "https://github.com/yt-dlp/yt-dlp"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/yt-dlp/yt-dlp-nightly-builds/releases/tag/2026.07.04.221833"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/yt-dlp/yt-dlp/releases/tag/2026.07.04"
+        }
+      ],
+      "source": "https://api.osv.dev/v1/vulns/GHSA-6v4j-43gg-vj32",
+      "related_advisories": [],
+      "status": "ok"
+    },
+    "fix_commit": {
+      "status": "ok",
+      "sha": "6fc85f617a5850307fd5b258477070e6ee177796",
+      "authored_at": "2024-12-23T15:57:25+05:30",
+      "committed_at": "2024-12-23T15:57:25+05:30",
+      "message": "Don't sanitize filename on Unix when `--no-windows-filenames` (#9591)\n\nCloses #4547, Closes #8464\nAuthored by: pukkandan",
+      "url": "https://github.com/yt-dlp/yt-dlp/commit/6fc85f617a5850307fd5b258477070e6ee177796"
+    },
+    "pull_requests": [
+      {
+        "status": "ok",
+        "number": 9591,
+        "url": "https://github.com/yt-dlp/yt-dlp/pull/9591",
+        "title": "Don't sanitize filename on Unix when `--no-windows-filenames`",
+        "body": "Remove all filename sanitization on non-windows systems except for `/` and `\\0` when `--no-windows-filename` is passed. Closes #4547, closes #8464",
+        "merged_at": "2024-12-23T10:27:25Z",
+        "merge_commit_sha": "6fc85f617a5850307fd5b258477070e6ee177796"
+      }
+    ],
+    "pull_requests_status": "ok",
+    "enriched_at": "2026-11-13T22:25:08+00:00",
+    "note": "Human-written context from OSV and the project's git history. Answer-bearing: never include in model prompts."
+  }
+}

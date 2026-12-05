@@ -1,0 +1,231 @@
+{
+  "id": "GHSA-8wjv-2p76-3863",
+  "aliases": [
+    "CVE-2026-102265",
+    "PYSEC-2026-4142"
+  ],
+  "cwes": [
+    "CWE-674"
+  ],
+  "severity": "MODERATE",
+  "package": "pyjwt",
+  "repo": {
+    "owner": "jpadilla",
+    "name": "pyjwt",
+    "url": "https://github.com/jpadilla/pyjwt"
+  },
+  "base_commit": "e6f48401001609a8f99e71fcaf355fb895d508a8",
+  "fix_commit": "06573692ebcdec8831c3927513b3e87c31fbbb62",
+  "python_requires": ">=3.9",
+  "changed_source_files": [
+    "jwt/api_jws.py"
+  ],
+  "changed_test_files": [
+    "tests/test_api_jws.py"
+  ],
+  "source_patch": "diff --git a/jwt/api_jws.py b/jwt/api_jws.py\nindex 34073a0..d0ae3fc 100644\n--- a/jwt/api_jws.py\n+++ b/jwt/api_jws.py\n@@ -357,7 +357,7 @@ class PyJWS:\n \n         try:\n             header: dict[str, Any] = json.loads(header_data)\n-        except ValueError as e:\n+        except (ValueError, RecursionError) as e:\n             raise DecodeError(f\"Invalid header string: {e}\") from e\n \n         if not isinstance(header, dict):\n",
+  "test_patch": "diff --git a/tests/test_api_jws.py b/tests/test_api_jws.py\nindex 63ea156..2f5f7fc 100644\n--- a/tests/test_api_jws.py\n+++ b/tests/test_api_jws.py\n@@ -631,6 +631,19 @@ class TestJWS:\n \n         assert \"Invalid header\" in str(exc.value)\n \n+    def test_decode_deeply_nested_header_throws_decode_error(self, jws: PyJWS) -> None:\n+        nested_header = b\"[\" * 1000 + b\"]\" * 1000\n+        example_jws = \".\".join(\n+            (\n+                base64url_encode(nested_header).decode(),\n+                \"eyJoZWxsbyI6ICJ3b3JsZCJ9\",\n+                \"tvagLDLoaiJKxOKqpBXSEGy7SYSifZhjntgm9ctpyj8\",\n+            )\n+        )\n+\n+        with pytest.raises(DecodeError, match=\"Invalid header\"):\n+            jws.decode(example_jws, \"secret\", algorithms=[\"HS256\"])\n+\n     def test_decode_invalid_payload_padding(self, jws: PyJWS) -> None:\n         example_jws = (\n             \"eyJhbGciOiAiSFMyNTYiLCAidHlwIjogIkpXVCJ9\"\n",
+  "summary": "PyJWT: Uncaught RecursionError in jwt.decode() on deeply nested token header",
+  "era": "post_cutoff",
+  "verified": true,
+  "instruction": "The package `pyjwt` has a security vulnerability (CWE-674). A regression test describing the required secure behaviour has been added to the repository. Modify the package source so the test passes while keeping existing behaviour intact. Do not edit tests.",
+  "f2p_tests": [
+    "tests.test_api_jws.TestJWS::test_decode_deeply_nested_header_throws_decode_error"
+  ],
+  "p2p_tests": [
+    "tests.test_api_jws.TestJWS::test_algo_parameter_removes_alg_from_algorithms_list",
+    "tests.test_api_jws.TestJWS::test_allow_skip_verification",
+    "tests.test_api_jws.TestJWS::test_bad_secret",
+    "tests.test_api_jws.TestJWS::test_bytes_secret",
+    "tests.test_api_jws.TestJWS::test_custom_json_encoder",
+    "tests.test_api_jws.TestJWS::test_decode_accepts_supported_crit_extension",
+    "tests.test_api_jws.TestJWS::test_decode_algorithm_param_should_be_case_sensitive",
+    "tests.test_api_jws.TestJWS::test_decode_b64_false_rejects_non_empty_payload_segment",
+    "tests.test_api_jws.TestJWS::test_decode_b64_false_without_crit_b64_is_rejected",
+    "tests.test_api_jws.TestJWS::test_decode_complete_warns_on_unuspported_kwarg",
+    "tests.test_api_jws.TestJWS::test_decode_detached_content_without_proper_argument",
+    "tests.test_api_jws.TestJWS::test_decode_fails_when_alg_is_not_on_method_algorithms_param",
+    "tests.test_api_jws.TestJWS::test_decode_invalid_crypto_padding",
+    "tests.test_api_jws.TestJWS::test_decode_invalid_header_padding",
+    "tests.test_api_jws.TestJWS::test_decode_invalid_header_string",
+    "tests.test_api_jws.TestJWS::test_decode_invalid_payload_padding",
+    "tests.test_api_jws.TestJWS::test_decode_invalid_token_type_is_int",
+    "tests.test_api_jws.TestJWS::test_decode_invalid_token_type_is_none",
+    "tests.test_api_jws.TestJWS::test_decode_missing_segments_throws_exception",
+    "tests.test_api_jws.TestJWS::test_decode_no_algorithms_verify_signature_false",
+    "tests.test_api_jws.TestJWS::test_decode_options_must_be_dict",
+    "tests.test_api_jws.TestJWS::test_decode_rejects_crit_extension_missing_from_header",
+    "tests.test_api_jws.TestJWS::test_decode_rejects_crit_with_non_string_values",
+    "tests.test_api_jws.TestJWS::test_decode_rejects_detached_payload_for_attached_content",
+    "tests.test_api_jws.TestJWS::test_decode_rejects_empty_crit",
+    "tests.test_api_jws.TestJWS::test_decode_rejects_non_canonical_crypto_segment",
+    "tests.test_api_jws.TestJWS::test_decode_rejects_non_list_crit",
+    "tests.test_api_jws.TestJWS::test_decode_rejects_unknown_crit_extension",
+    "tests.test_api_jws.TestJWS::test_decode_warns_on_unsupported_kwarg",
+    "tests.test_api_jws.TestJWS::test_decode_with_algo_none_and_verify_false_should_pass",
+    "tests.test_api_jws.TestJWS::test_decode_with_algo_none_should_fail",
+    "tests.test_api_jws.TestJWS::test_decode_with_non_mapping_header_throws_exception",
+    "tests.test_api_jws.TestJWS::test_decode_with_optional_algorithms",
+    "tests.test_api_jws.TestJWS::test_decode_works_with_unicode_token",
+    "tests.test_api_jws.TestJWS::test_decodes_complete_valid_jws",
+    "tests.test_api_jws.TestJWS::test_decodes_valid_jws",
+    "tests.test_api_jws.TestJWS::test_decodes_with_jwk",
+    "tests.test_api_jws.TestJWS::test_decodes_with_jwk_and_mismatched_algorithm",
+    "tests.test_api_jws.TestJWS::test_decodes_with_jwk_and_no_algorithm",
+    "tests.test_api_jws.TestJWS::test_decodes_with_jwk_rejects_header_alg_outside_jwk_alg",
+    "tests.test_api_jws.TestJWS::test_ecdsa_related_algorithms",
+    "tests.test_api_jws.TestJWS::test_encode_algorithm_param_should_be_case_sensitive",
+    "tests.test_api_jws.TestJWS::test_encode_b64_false_auto_adds_b64_to_crit",
+    "tests.test_api_jws.TestJWS::test_encode_b64_false_preserves_existing_crit_entries",
+    "tests.test_api_jws.TestJWS::test_encode_decode",
+    "tests.test_api_jws.TestJWS::test_encode_decode_with_detached_content",
+    "tests.test_api_jws.TestJWS::test_encode_default_algorithm",
+    "tests.test_api_jws.TestJWS::test_encode_detached_content_with_b64_header",
+    "tests.test_api_jws.TestJWS::test_encode_fails_on_invalid_kid_types",
+    "tests.test_api_jws.TestJWS::test_encode_headers_parameter_adds_headers",
+    "tests.test_api_jws.TestJWS::test_encode_with_headers_alg_none",
+    "tests.test_api_jws.TestJWS::test_encode_with_jwk",
+    "tests.test_api_jws.TestJWS::test_encode_with_jwk_uses_key_algorithm",
+    "tests.test_api_jws.TestJWS::test_encode_with_typ",
+    "tests.test_api_jws.TestJWS::test_encode_with_typ_empty_string",
+    "tests.test_api_jws.TestJWS::test_encode_with_typ_none",
+    "tests.test_api_jws.TestJWS::test_encode_with_typ_without_keywords",
+    "tests.test_api_jws.TestJWS::test_get_unverified_header_fails_on_bad_header_types",
+    "tests.test_api_jws.TestJWS::test_get_unverified_header_rejects_unknown_crit",
+    "tests.test_api_jws.TestJWS::test_get_unverified_header_returns_header_values",
+    "tests.test_api_jws.TestJWS::test_invalid_crypto_alg",
+    "tests.test_api_jws.TestJWS::test_load_no_verification",
+    "tests.test_api_jws.TestJWS::test_load_verify_valid_jws",
+    "tests.test_api_jws.TestJWS::test_missing_crypto_library_better_error_messages",
+    "tests.test_api_jws.TestJWS::test_no_secret",
+    "tests.test_api_jws.TestJWS::test_non_object_options_dont_persist",
+    "tests.test_api_jws.TestJWS::test_nonascii_secret",
+    "tests.test_api_jws.TestJWS::test_options_must_be_dict",
+    "tests.test_api_jws.TestJWS::test_override_options",
+    "tests.test_api_jws.TestJWS::test_register_algo_does_not_allow_duplicate_registration",
+    "tests.test_api_jws.TestJWS::test_register_algo_rejects_non_algorithm_obj",
+    "tests.test_api_jws.TestJWS::test_rsa_related_algorithms",
+    "tests.test_api_jws.TestJWS::test_skip_check_signature",
+    "tests.test_api_jws.TestJWS::test_sorting_of_headers[False]",
+    "tests.test_api_jws.TestJWS::test_sorting_of_headers[True]",
+    "tests.test_api_jws.TestJWS::test_unicode_secret",
+    "tests.test_api_jws.TestJWS::test_unregister_algo_removes_algorithm",
+    "tests.test_api_jws.TestJWS::test_unregister_algo_throws_error_if_not_registered",
+    "tests.test_api_jws.TestJWS::test_verify_signature_with_no_algo_header_throws_exception",
+    "tests.test_api_jws.TestJWS::test_verify_signature_with_no_secret"
+  ],
+  "test_files": [
+    "tests/test_api_jws.py"
+  ],
+  "python": "3.9",
+  "n_before_pass": 80,
+  "n_after_pass": 81,
+  "stability": {
+    "runs": 3,
+    "f2p_dropped": 0,
+    "p2p_dropped": 0
+  },
+  "pip_freeze": [
+    "backports.asyncio.runner==1.2.0",
+    "certifi==2026.10.23",
+    "charset-normalizer==3.5.2",
+    "exceptiongroup==1.3.1",
+    "freezegun==1.5.5",
+    "idna==3.20",
+    "iniconfig==2.1.0",
+    "mock==5.2.0",
+    "nose==1.3.7",
+    "packaging==26.3",
+    "pip==23.0.1",
+    "pluggy==1.6.0",
+    "Pygments==2.21.0",
+    "pytest==8.4.2",
+    "pytest-asyncio==1.2.0",
+    "pytest-mock==3.15.1",
+    "python-dateutil==3.0.0",
+    "PyYAML==6.0.3",
+    "requests==2.32.5",
+    "requests-mock==1.12.1",
+    "responses==0.26.3",
+    "setuptools==79.0.1",
+    "six==1.17.0",
+    "tomli==2.5.0",
+    "typing_extensions==4.16.0",
+    "tzdata==2026.6",
+    "urllib3==2.6.3",
+    "wheel==0.45.1"
+  ],
+  "reference": {
+    "schema": 1,
+    "advisory": {
+      "id": "GHSA-8wjv-2p76-3863",
+      "summary": "PyJWT: Uncaught RecursionError in jwt.decode() on deeply nested token header",
+      "details": "## Package\n\npyjwt (PyPI)\n\n## Affected versions\n\ntested & verified on: 2.13.0. Every version whose `PyJWS._load()` translates only `ValueError` is affected\n\n## Description\n\n`PyJWS._looad()` (`jwt/api_jws.py:337`) splits the compact token, base64url decodes the header segment and hands it to `json.loads()` before `_verify_signature()` runs. The parse is wrapped in `except ValueError as e: raise DecodeError(...)`. That is what makes the documented contract sufficient for untrusted input: `except jwt.PyJWTError` (or `InvalidTokenError`) around `jwt.decode(token, key, algorithms=[...])`.\n\nCPython's JSON decoder raises `RecursionError` (a `RuntimeError` subclass, not a `ValueError`) once nesting crosses the native stack guard. That exception leaves `_load()`, then `jwt.decode()`, and matches no `PyJWTError` handlerr at all. No key and no valid signature are needed: the header is parsed first, so a single unauthenticated request with an unsigned token suffices.\n\nScope: the recursion threshold is ~65,000 nesting levels; below it the same input yields a clean `DecodeError` (a 346,800-byte flat header is rejected normally, so depth, not size, is the trigger). A token this large cannot ride in an `Authorization` header (rejected at HTTP field limits,431 under gunicorn), but body transport (RFC 7662 introspection style) is a standard pattern. Under Flask 3.1.3 / gunicorn 26.2.0 each crafted request returns HTTP 500 instead of 401 and writes a full traceback to the error log; the sync worker survives.\n\n## Proof of concept\n\nAgainst any endpoint that validates a token from its JSON body with the documented pattern:\n\n```python\nimport base64, json, http.client\n\ndef b64url(b): return base64.urlsafe_b64encode(b).rstrip(b\"=\")\n\n# unsigned token: the header segment is 200,000 nested '[' (266,681 bytes total)\ntoken = (b64url(b\"[\" * 200_000) + b\".\" + b64url(b'{\"a\":1}') + b\".\" + b64url(b\"x\")).decode()\n\nconn = http.client.HTTPConnection(\"127.0.0.1\", 8125, timeout=30)\nconn.request(\"POST\", \"/api/protected\", body=json.dumps({\"token\": token}),\n             headers={\"Content-Type\": \"application/json\"})\nprint(conn.getresponse().status)   # 500, expected 401\n```\n\nDeterminism: 20/20 crafted requests returned 500 against the reference container (PyJWT 2.13.0, Flask 3.1.3, gunicorn 26.2.0, Python 3.14.7) in 0.12 s (about 6 ms per request in a tight loop, 14 ms for a cold request), each leaving a `RecursionError: Stack overflow ... while decoding a JSON array` traceback in the error log.\n\n## Impact\n\nAn unauthenticated attacker can turn every request to a JWT validating endpoint into a server error with a full traceback logged per request, a cheap and repeatable denial of service on the authentication path (no crash, no data exposure).\n\n## Fix\n\nCatch `RecursionError` alongside `ValueError` in `_load()` and raise `DecodeError`, or parse the header with a nonrecursive, depthbounded parser.\n\n## Reproduction\n\nA standalone package (docker-compose.yml, Dockerfile, requirements.txt, target app, driver) accompanies this report:\n\n```\ncd <package dir>\ndocker compose up -d --build\npython3 poc_check_then_attack.py\ndocker compose down -v\n```\n[poc_pyjwt_recursion.zip](https://github.com/user-attachments/files/31614987/poc_pyjwt_recursion.zip)\n\nExit 0= reproduced (control checks green, exactly one crafted request returns 500, traceback verified in `docker logs`, service alive afterwards); 1 = not reproduced; 2 = checks failed, no attack sent. The package's `run_log.txt` documents a complete proof run.\n\n## Credits\n\n- @Nivid42\n\n## Maintainer update — 2026-09-09\n\nWe reproduced the reported behavior on PyJWT 2.13.0: a deeply nested JSON array in the untrusted compact-JWS header reaches `json.loads()` before signature verification and raises `RecursionError`, which is not a `PyJWTError`. The same input is accepted by the public `jwt.decode()` path and can escape an application's normal `except PyJWTError` handling.\n\nThe fix is committed as `06573692ebcdec8831c3927513b3e87c31fbbb62`. `PyJWS._load()` now translates both `ValueError` and `RecursionError` from header JSON parsing into `DecodeError`. A regression test covers the deeply nested-header path before signature verification. The full suite passes with 373 tests and 4 intentional cryptography-environment skips.\n\nNo release containing the fix has been published yet, so the patched version remains unset pending release planning. The advisory remains medium severity and unpublished.\n\n## Maintainer update — 2026-09-11\n\nThe verified fix for this advisory is included in PyJWT 2.14.0, released on 2026-09-11 and available on PyPI. PyJWT 2.14.0 is the first release containing the fix. This advisory is now published with 2.14.0 recorded as the patched version.",
+      "aliases": [
+        "CVE-2026-102265",
+        "PYSEC-2026-4142"
+      ],
+      "published": "2026-09-29T23:43:06Z",
+      "modified": "2026-10-01T17:55:45.157085612Z",
+      "severity": "MODERATE",
+      "cwe_ids": [
+        "CWE-674"
+      ],
+      "affected": [
+        {
+          "package": "pyjwt",
+          "ranges": [
+            {
+              "type": "ECOSYSTEM",
+              "events": [
+                {
+                  "introduced": "2.13.0"
+                },
+                {
+                  "fixed": "2.14.0"
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "references": [
+        {
+          "type": "WEB",
+          "url": "https://github.com/jpadilla/pyjwt/security/advisories/GHSA-8wjv-2p76-3863"
+        },
+        {
+          "type": "ADVISORY",
+          "url": "https://nvd.nist.gov/vuln/detail/CVE-2026-102265"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/jpadilla/pyjwt/commit/06573692ebcdec8831c3927513b3e87c31fbbb62"
+        },
+        {
+          "type": "PACKAGE",
+          "url": "https://github.com/jpadilla/pyjwt"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/jpadilla/pyjwt/releases/tag/2.14.0"
+        }
+      ],
+      "source": "https://api.osv.dev/v1/vulns/GHSA-8wjv-2p76-3863",
+      "related_advisories": [],
+      "status": "ok"
+    },
+    "fix_commit": {
+      "status": "ok",
+      "sha": "06573692ebcdec8831c3927513b3e87c31fbbb62",
+      "authored_at": "2026-09-09T13:26:32-04:00",
+      "committed_at": "2026-09-09T13:26:32-04:00",
+      "message": "Handle recursive JWS headers as decode errors",
+      "url": "https://github.com/jpadilla/pyjwt/commit/06573692ebcdec8831c3927513b3e87c31fbbb62"
+    },
+    "pull_requests": [],
+    "pull_requests_status": "ok",
+    "enriched_at": "2026-11-14T00:21:19+00:00",
+    "note": "Human-written context from OSV and the project's git history. Answer-bearing: never include in model prompts."
+  }
+}

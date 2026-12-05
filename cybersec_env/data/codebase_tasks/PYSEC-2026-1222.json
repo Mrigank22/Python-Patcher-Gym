@@ -1,0 +1,261 @@
+{
+  "id": "PYSEC-2026-1222",
+  "aliases": [
+    "CVE-2026-22779",
+    "GHSA-6pw3-h7xf-x4gp"
+  ],
+  "cwes": [
+    "unknown"
+  ],
+  "severity": "CVSS:4.0/AV:N/AC:L/AT:P/PR:N/UI:N/VC:N/VI:N/VA:N/SC:L/SI:L/SA:N",
+  "package": "blacksheep",
+  "repo": {
+    "owner": "Neoteroi",
+    "name": "BlackSheep",
+    "url": "https://github.com/Neoteroi/BlackSheep"
+  },
+  "base_commit": "ca4252cc0dc93dd39cab3cba99790ec408465191",
+  "fix_commit": "bd4ecb9542b5d52442276b5a6907931b90f38d12",
+  "python_requires": ">=3.10",
+  "changed_source_files": [
+    "blacksheep/scribe.py"
+  ],
+  "changed_test_files": [
+    "tests/test_requests.py"
+  ],
+  "source_patch": "diff --git a/blacksheep/scribe.py b/blacksheep/scribe.py\nindex 6a70c52..4f3da1a 100644\n--- a/blacksheep/scribe.py\n+++ b/blacksheep/scribe.py\n@@ -8,9 +8,19 @@ from .messages import Request, Response\n MAX_RESPONSE_CHUNK_SIZE = 61440  # 64kb\n \n \n+def _nocrlf(value: bytes) -> bytes:\n+    \"\"\"Sanitize the given value to prevent CRLF injection.\"\"\"\n+    return value.replace(b\"\\r\", b\"\").replace(b\"\\n\", b\"\")\n+\n+\n # Header writing utilities\n def write_header(header):\n-    return header[0] + b\": \" + header[1] + b\"\\r\\n\"\n+    \"\"\"\n+    This function writes a single HTTP header. It is used only by the HTTP Client part,\n+    because the server relies on the ASGI server to handle headers.\n+    \"\"\"\n+    # Sanitize header name and value to prevent CRLF injection\n+    return _nocrlf(header[0]) + b\": \" + _nocrlf(header[1]) + b\"\\r\\n\"\n \n \n def write_headers(headers):\n@@ -43,28 +53,31 @@ STATUS_LINES = {\n }\n \n \n-def get_status_line(status: int):\n+def get_status_line(status: int) -> bytes:\n     return STATUS_LINES[status]\n \n \n-def write_request_method(request: Request):\n+def write_request_method(request: Request) -> bytes:\n+    # RFC 7230: method must be a valid token\n+    if not re.match(r'^[!#$%&\\'*+\\-.0-9A-Z^_`a-z|~]+$', request.method):\n+        raise ValueError(f\"Invalid HTTP method: {request.method!r}\")\n     return request.method.encode()\n \n \n-def write_request_uri(request: Request):\n+def write_request_uri(request: Request) -> bytes:\n     url = request.url\n-    p = url.path or b\"/\"\n+    p = _nocrlf(url.path or b\"/\")\n     if url.query:\n-        return p + b\"?\" + url.query\n+        return p + b\"?\" + _nocrlf(url.query)\n     return p\n \n \n-def ensure_host_header(request: Request):\n+def ensure_host_header(request: Request) -> None:\n     if request.url.host:\n         request._add_header_if_missing(b\"host\", request.url.host)\n \n \n-def should_use_chunked_encoding(content: Content):\n+def should_use_chunked_encoding(content: Content) -> bool:\n     return content.length < 0\n \n \n",
+  "test_patch": "diff --git a/tests/test_requests.py b/tests/test_requests.py\nindex dbb87fb..3030daa 100644\n--- a/tests/test_requests.py\n+++ b/tests/test_requests.py\n@@ -651,3 +651,22 @@ async def test_write_small_request_streamed_fixed_length():\n def test_request_charset(content_type_header, expected_charset):\n     request = Request(\"POST\", b\"/\", [(b\"Content-Type\", content_type_header.encode())])\n     assert request.charset == expected_charset\n+\n+\n+def test_write_request_prevents_crlf_injection_in_headers():\n+    request = Request(\"GET\", b\"https://hello-world\", [\n+        (b\"X-Injection\", b\"Hello\\nInjected: Bad\"),\n+    ])\n+    raw_bytes = write_small_request(request)\n+\n+    assert b\"X-Injection: HelloInjected: Bad\\r\\n\" in raw_bytes\n+\n+\n+def test_write_request_prevents_crlf_injection_in_method():\n+    # Attempt to inject additional headers via CRLF in the HTTP method\n+    request = Request(\"GET\\r\\nX-Injected: Bad\\r\\nAnother: Header\", b\"https://hello-world\", [])\n+\n+    with pytest.raises(ValueError) as exc_info:\n+        write_small_request(request)\n+\n+    assert \"Invalid HTTP method\" in str(exc_info.value)\n",
+  "summary": "BlackSheep's ClientSession is vulnerable to CRLF injection",
+  "era": "post_cutoff",
+  "verified": true,
+  "instruction": "The package `blacksheep` has a security vulnerability (unknown). A regression test describing the required secure behaviour has been added to the repository. Modify the package source so the test passes while keeping existing behaviour intact. Do not edit tests.",
+  "f2p_tests": [
+    "tests.test_requests::test_write_request_prevents_crlf_injection_in_headers",
+    "tests.test_requests::test_write_request_prevents_crlf_injection_in_method"
+  ],
+  "p2p_tests": [
+    "tests.test_requests::test_can_read_json_data_even_without_content_type_header",
+    "tests.test_requests::test_can_set_request_client_ip",
+    "tests.test_requests::test_can_set_request_host_and_scheme",
+    "tests.test_requests::test_cookie_parsing",
+    "tests.test_requests::test_cookie_parsing_duplicated_cookie_header_value",
+    "tests.test_requests::test_cookie_parsing_multiple_cookie_headers",
+    "tests.test_requests::test_get_asgi_request_full_url[scope0-http://127.0.0.1:8000/foo]",
+    "tests.test_requests::test_get_asgi_request_full_url[scope1-http://127.0.0.1/foo]",
+    "tests.test_requests::test_get_asgi_request_full_url[scope2-https://127.0.0.1:44777/foo]",
+    "tests.test_requests::test_get_asgi_request_full_url[scope3-https://127.0.0.1/foo]",
+    "tests.test_requests::test_get_request_absolute_url[scope0-http://127.0.0.1:8000/foo]",
+    "tests.test_requests::test_get_request_absolute_url[scope1-http://127.0.0.1/foo]",
+    "tests.test_requests::test_get_request_absolute_url[scope2-https://127.0.0.1:44777/foo]",
+    "tests.test_requests::test_get_request_absolute_url[scope3-https://127.0.0.1/foo]",
+    "tests.test_requests::test_get_request_absolute_url_to_path[scope0-/sign-in-http://127.0.0.1:8000/sign-in]",
+    "tests.test_requests::test_get_request_absolute_url_to_path[scope1-/authorization/callback-http://127.0.0.1:8000/authorization/callback]",
+    "tests.test_requests::test_get_request_absolute_url_to_path[scope2-/authorization/callback-http://127.0.0.1:8000/authorization/callback]",
+    "tests.test_requests::test_get_request_absolute_url_with_base_path[scope0-/api-http://127.0.0.1:8000/api/foo]",
+    "tests.test_requests::test_get_request_absolute_url_with_base_path[scope1-/api/-http://127.0.0.1/api/foo]",
+    "tests.test_requests::test_get_request_absolute_url_with_base_path[scope2-/api/oof-https://127.0.0.1:44777/api/oof/foo]",
+    "tests.test_requests::test_get_request_absolute_url_with_base_path[scope3-/api/oof/-https://127.0.0.1/api/oof/foo]",
+    "tests.test_requests::test_get_request_url_from_scope[scope0-False-https://www.neoteroi.dev/]",
+    "tests.test_requests::test_get_request_url_from_scope[scope1-False-https://www.neoteroi.dev/admin]",
+    "tests.test_requests::test_get_request_url_from_scope[scope2-True-https://www.neoteroi.dev/admin/]",
+    "tests.test_requests::test_get_request_url_from_scope[scope3-True-https://www.neoteroi.dev:44777/admin/]",
+    "tests.test_requests::test_get_request_url_from_scope[scope4-True-http://www.neoteroi.dev:44777/admin/]",
+    "tests.test_requests::test_get_request_url_from_scope[scope5-True-http://www.neoteroi.dev/admin/]",
+    "tests.test_requests::test_get_request_url_from_scope[scope6-False-http://www.neoteroi.dev/admin?foo=Hello%20World%20%C3%B8]",
+    "tests.test_requests::test_get_request_url_from_scope_raises_for_invalid_scope",
+    "tests.test_requests::test_if_read_json_fails_content_type_header_is_checked_json_gives_bad_request_format",
+    "tests.test_requests::test_if_read_json_fails_content_type_header_is_checked_non_json_gives_invalid_operation",
+    "tests.test_requests::test_parse_query[https://foo.org/a/b/c?hello=world&foo=power&foo=200-hello=world&foo=power&foo=200-parsed_query2]",
+    "tests.test_requests::test_parse_query[https://foo.org/a/b/c?hello=world&foo=power-hello=world&foo=power-parsed_query1]",
+    "tests.test_requests::test_parse_query[https://foo.org/a/b/c?hello=world-hello=world-parsed_query0]",
+    "tests.test_requests::test_request_can_update_url[https://hello-world/-https://ciao-mondo/]",
+    "tests.test_requests::test_request_can_update_url[https://hello-world/one/two/three-https://hello-world/one/two/three/]",
+    "tests.test_requests::test_request_can_update_url[https://hello-world/one/two/three/-https://hello-world/one/two/three]",
+    "tests.test_requests::test_request_charset[application/json-utf8]",
+    "tests.test_requests::test_request_charset[application/json; charset=ISO-8859-1-ISO-8859-1]",
+    "tests.test_requests::test_request_charset[application/json; charset=utf-8-utf-8]",
+    "tests.test_requests::test_request_charset[application/xml; charset=utf-8-utf-8]",
+    "tests.test_requests::test_request_charset[text/html; charset=ISO-8859-1-ISO-8859-1]",
+    "tests.test_requests::test_request_charset[text/plain; charset=UTF-8-UTF-8]",
+    "tests.test_requests::test_request_content_type_is_read_from_content",
+    "tests.test_requests::test_request_declares_json[headers0-True]",
+    "tests.test_requests::test_request_declares_json[headers1-True]",
+    "tests.test_requests::test_request_declares_json[headers2-True]",
+    "tests.test_requests::test_request_declares_json[headers3-False]",
+    "tests.test_requests::test_request_declares_json[headers4-False]",
+    "tests.test_requests::test_request_expect_100_continue[header0-True]",
+    "tests.test_requests::test_request_expect_100_continue[header1-True]",
+    "tests.test_requests::test_request_expect_100_continue[header2-False]",
+    "tests.test_requests::test_request_pyi",
+    "tests.test_requests::test_request_supports_dynamic_attributes",
+    "tests.test_requests::test_request_writing[https://foo.org/a/b/c/-PROPFIND-headers5-None-PROPFIND /a/b/c/ HTTP/1.1\\r\\nhost: foo.org\\r\\ncontent-length: 0\\r\\n\\r\\n]",
+    "tests.test_requests::test_request_writing[https://foo.org/a/b/c/-UNLOCK-headers6-None-UNLOCK /a/b/c/ HTTP/1.1\\r\\nhost: foo.org\\r\\ncontent-length: 0\\r\\n\\r\\n]",
+    "tests.test_requests::test_request_writing[https://foo.org/a/b/c/?foo=1&ufo=0-GET-headers4-None-GET /a/b/c/?foo=1&ufo=0 HTTP/1.1\\r\\nhost: foo.org\\r\\ncontent-length: 0\\r\\n\\r\\n]",
+    "tests.test_requests::test_request_writing[https://robertoprevato.github.io-GET-headers0-None-GET / HTTP/1.1\\r\\nhost: robertoprevato.github.io\\r\\ncontent-length: 0\\r\\n\\r\\n]",
+    "tests.test_requests::test_request_writing[https://robertoprevato.github.io-HEAD-headers1-None-HEAD / HTTP/1.1\\r\\nhost: robertoprevato.github.io\\r\\ncontent-length: 0\\r\\n\\r\\n]",
+    "tests.test_requests::test_request_writing[https://robertoprevato.github.io-POST-headers2-None-POST / HTTP/1.1\\r\\nhost: robertoprevato.github.io\\r\\ncontent-length: 0\\r\\n\\r\\n]",
+    "tests.test_requests::test_request_writing[https://robertoprevato.github.io/How-I-created-my-own-media-storage-in-Azure/-GET-headers3-None-GET /How-I-created-my-own-media-storage-in-Azure/ HTTP/1.1\\r\\nhost: robertoprevato.github.io\\r\\ncontent-length: 0\\r\\n\\r\\n]",
+    "tests.test_requests::test_scope_root_path",
+    "tests.test_requests::test_small_request_headers_add_through_higher_api",
+    "tests.test_requests::test_small_request_headers_add_through_higher_api_many",
+    "tests.test_requests::test_small_request_headers_add_through_lower_api",
+    "tests.test_requests::test_updating_request_host_in_headers",
+    "tests.test_requests::test_updating_request_url_read_host",
+    "tests.test_requests::test_write_request_cookies",
+    "tests.test_requests::test_write_small_request_streamed",
+    "tests.test_requests::test_write_small_request_streamed_fixed_length"
+  ],
+  "test_files": [
+    "tests/test_requests.py"
+  ],
+  "python": "3.10",
+  "n_before_pass": 70,
+  "n_after_pass": 72,
+  "stability": {
+    "runs": 3,
+    "f2p_dropped": 0,
+    "p2p_dropped": 0
+  },
+  "pip_freeze": [
+    "annotated-types==0.8.0",
+    "asgiref==3.12.1",
+    "backports.asyncio.runner==1.2.0",
+    "blinker==1.9.0",
+    "certifi==2026.10.23",
+    "cffi==2.1.1",
+    "charset-normalizer==3.5.2",
+    "click==8.5.1",
+    "coverage==7.16.2",
+    "cryptography==46.0.7",
+    "Cython==3.1.4",
+    "essentials==1.1.9",
+    "essentials-openapi==1.4.0",
+    "exceptiongroup==1.3.1",
+    "Flask==3.1.1",
+    "freezegun==1.5.5",
+    "guardpost==1.1.0",
+    "h11==0.16.0",
+    "h2==4.4.1",
+    "hpack==4.2.0",
+    "httptools==0.6.4",
+    "Hypercorn==0.17.3",
+    "hyperframe==6.1.0",
+    "idna==3.20",
+    "iniconfig==2.3.1",
+    "itsdangerous==2.2.0",
+    "Jinja2==3.1.6",
+    "MarkupSafe==3.0.4",
+    "mock==5.2.0",
+    "nose==1.3.7",
+    "packaging==26.3",
+    "pip==23.0.1",
+    "pluggy==1.7.0",
+    "priority==2.0.0",
+    "pycparser==3.11",
+    "pydantic==2.12.3",
+    "pydantic_core==2.41.4",
+    "PyJWT==2.10.1",
+    "pytest==8.3.5",
+    "pytest-asyncio==1.2.0",
+    "pytest-cov==6.1.1",
+    "pytest-mock==3.17.0",
+    "python-dateutil==3.0.0",
+    "PyYAML==6.0.3",
+    "requests==2.32.4",
+    "requests-mock==1.12.1",
+    "responses==0.26.3",
+    "rodi==2.0.8",
+    "setuptools==80.7.1",
+    "six==1.17.0",
+    "taskgroup==0.2.2",
+    "tomli==2.5.0",
+    "typing-inspection==0.4.5",
+    "typing_extensions==4.16.0",
+    "tzdata==2026.6",
+    "urllib3==2.8.0",
+    "uvicorn==0.34.2",
+    "websockets==15.0.1",
+    "Werkzeug==3.1.9",
+    "wheel==0.46.3",
+    "wsproto==1.3.2"
+  ],
+  "reference": {
+    "schema": 1,
+    "advisory": {
+      "id": "PYSEC-2026-1222",
+      "summary": "BlackSheep's ClientSession is vulnerable to CRLF injection",
+      "details": "### Impact\nThe HTTP Client implementation in BlackSheep is vulnerable to CRLF injection. Missing headers validation makes it possible for an attacker to modify the HTTP requests (e.g. insert a new header) or even create a new HTTP request.\nExploitation requires developers to pass unsanitized user input directly into headers.\nThe server part is not affected because BlackSheep delegates to an underlying ASGI server handling of response headers.\n\n**Attack vector:** Applications using user input in HTTP client requests (method, URL, headers).\n\n### Patches\nUsers who use the HTTP Client in BlackSheep should upgrade to `2.4.6`.\n\n### Workarounds\nIf users handle headers from untrusted parties, they might reject values for header names and values that contain carriage returns.\n\n### References\nhttps://owasp.org/www-community/vulnerabilities/CRLF_Injection",
+      "aliases": [
+        "CVE-2026-22779",
+        "GHSA-6pw3-h7xf-x4gp"
+      ],
+      "published": "2026-07-07T16:03:18.908634Z",
+      "modified": "2026-07-07T17:47:32.644648259Z",
+      "severity": null,
+      "cwe_ids": [],
+      "affected": [
+        {
+          "package": "blacksheep",
+          "ranges": [
+            {
+              "type": "ECOSYSTEM",
+              "events": [
+                {
+                  "introduced": "0"
+                },
+                {
+                  "fixed": "2.4.6"
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "references": [
+        {
+          "type": "WEB",
+          "url": "https://github.com/Neoteroi/BlackSheep/security/advisories/GHSA-6pw3-h7xf-x4gp"
+        },
+        {
+          "type": "ADVISORY",
+          "url": "https://nvd.nist.gov/vuln/detail/CVE-2026-22779"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/Neoteroi/BlackSheep/commit/bd4ecb9542b5d52442276b5a6907931b90f38d12"
+        },
+        {
+          "type": "PACKAGE",
+          "url": "https://github.com/Neoteroi/BlackSheep"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/Neoteroi/BlackSheep/releases/tag/v2.4.6"
+        },
+        {
+          "type": "PACKAGE",
+          "url": "https://pypi.org/project/blacksheep"
+        },
+        {
+          "type": "ADVISORY",
+          "url": "https://github.com/advisories/GHSA-6pw3-h7xf-x4gp"
+        }
+      ],
+      "source": "https://api.osv.dev/v1/vulns/PYSEC-2026-1222",
+      "related_advisories": [],
+      "status": "ok"
+    },
+    "fix_commit": {
+      "status": "ok",
+      "sha": "bd4ecb9542b5d52442276b5a6907931b90f38d12",
+      "authored_at": "2026-01-13T18:17:29+01:00",
+      "committed_at": "2026-01-13T18:17:29+01:00",
+      "message": "Merge commit from fork\n\n* Start fixing client CRLF injection\n\n* Raise for invalid method\n\n* Update CHANGELOG.md",
+      "url": "https://github.com/Neoteroi/BlackSheep/commit/bd4ecb9542b5d52442276b5a6907931b90f38d12"
+    },
+    "pull_requests": [],
+    "pull_requests_status": "ok",
+    "enriched_at": "2026-11-14T11:11:31+00:00",
+    "note": "Human-written context from OSV and the project's git history. Answer-bearing: never include in model prompts."
+  }
+}

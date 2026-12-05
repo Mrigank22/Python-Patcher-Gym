@@ -1,0 +1,318 @@
+{
+  "id": "PYSEC-2023-24",
+  "aliases": [
+    "CVE-2023-26303",
+    "GHSA-vrjv-mxr7-vjf8"
+  ],
+  "cwes": [
+    "unknown"
+  ],
+  "severity": "",
+  "package": "markdown-it-py",
+  "repo": {
+    "owner": "executablebooks",
+    "name": "markdown-it-py",
+    "url": "https://github.com/executablebooks/markdown-it-py"
+  },
+  "base_commit": "2c93e0b6a8aec7e5a6e1bdef502de7d95ec2a192",
+  "fix_commit": "ae03c6107dfa18e648f6fdd1280f5b89092d5d49",
+  "python_requires": ">=3.7",
+  "changed_source_files": [
+    "markdown_it/renderer.py",
+    "markdown_it/rules_core/replacements.py",
+    "markdown_it/rules_core/smartquotes.py"
+  ],
+  "changed_test_files": [
+    "tests/test_port/fixtures/issue-fixes.md",
+    "tests/test_port/test_fixtures.py"
+  ],
+  "source_patch": "diff --git a/markdown_it/renderer.py b/markdown_it/renderer.py\nindex aa6272a..81d0bc3 100644\n--- a/markdown_it/renderer.py\n+++ b/markdown_it/renderer.py\n@@ -83,8 +83,8 @@ class RendererHTML(RendererProtocol):\n \n         for i, token in enumerate(tokens):\n             if token.type == \"inline\":\n-                assert token.children is not None\n-                result += self.renderInline(token.children, options, env)\n+                if token.children:\n+                    result += self.renderInline(token.children, options, env)\n             elif token.type in self.rules:\n                 result += self.rules[token.type](tokens, i, options, env)\n             else:\n@@ -206,8 +206,8 @@ class RendererHTML(RendererProtocol):\n             if token.type == \"text\":\n                 result += token.content\n             elif token.type == \"image\":\n-                assert token.children is not None\n-                result += self.renderInlineAsText(token.children, options, env)\n+                if token.children:\n+                    result += self.renderInlineAsText(token.children, options, env)\n             elif token.type == \"softbreak\":\n                 result += \"\\n\"\n \n@@ -305,14 +305,10 @@ class RendererHTML(RendererProtocol):\n \n         # \"alt\" attr MUST be set, even if empty. Because it's mandatory and\n         # should be placed on proper position for tests.\n-\n-        assert (\n-            token.attrs and \"alt\" in token.attrs\n-        ), '\"image\" token\\'s attrs must contain `alt`'\n-\n-        # Replace content with actual value\n-\n-        token.attrSet(\"alt\", self.renderInlineAsText(token.children, options, env))\n+        if token.children:\n+            token.attrSet(\"alt\", self.renderInlineAsText(token.children, options, env))\n+        else:\n+            token.attrSet(\"alt\", \"\")\n \n         return self.renderToken(tokens, idx, options, env)\n \ndiff --git a/markdown_it/rules_core/replacements.py b/markdown_it/rules_core/replacements.py\nindex 45377d3..5e9b7ae 100644\n--- a/markdown_it/rules_core/replacements.py\n+++ b/markdown_it/rules_core/replacements.py\n@@ -116,7 +116,8 @@ def replace(state: StateCore) -> None:\n     for token in state.tokens:\n         if token.type != \"inline\":\n             continue\n-        assert token.children is not None\n+        if token.children is None:\n+            continue\n \n         if SCOPED_ABBR_RE.search(token.content):\n             replace_scoped(token.children)\ndiff --git a/markdown_it/rules_core/smartquotes.py b/markdown_it/rules_core/smartquotes.py\nindex 7a39fad..b11a573 100644\n--- a/markdown_it/rules_core/smartquotes.py\n+++ b/markdown_it/rules_core/smartquotes.py\n@@ -197,5 +197,5 @@ def smartquotes(state: StateCore) -> None:\n     for token in state.tokens:\n         if token.type != \"inline\" or not QUOTE_RE.search(token.content):\n             continue\n-        assert token.children is not None\n-        process_inlines(token.children, state)\n+        if token.children is not None:\n+            process_inlines(token.children, state)\n",
+  "test_patch": "diff --git a/tests/test_port/fixtures/issue-fixes.md b/tests/test_port/fixtures/issue-fixes.md\nindex 0c693b0..319945a 100644\n--- a/tests/test_port/fixtures/issue-fixes.md\n+++ b/tests/test_port/fixtures/issue-fixes.md\n@@ -36,3 +36,12 @@\n .\n <p>💬</p>\n .\n+\n+Fix CVE-2023-26303\n+.\n+![![]()\n+]([)\n+.\n+<p><img src=\"%5B\" alt=\"\n+\" /></p>\n+.\ndiff --git a/tests/test_port/test_fixtures.py b/tests/test_port/test_fixtures.py\nindex 5117c5e..d2199ca 100644\n--- a/tests/test_port/test_fixtures.py\n+++ b/tests/test_port/test_fixtures.py\n@@ -111,4 +111,5 @@ def test_strikethrough(line, title, input, expected):\n def test_issue_fixes(line, title, input, expected):\n     md = MarkdownIt()\n     text = md.render(input)\n+    print(text)\n     assert text.rstrip() == expected.rstrip()\n",
+  "summary": "",
+  "era": "recent",
+  "verified": true,
+  "instruction": "The package `markdown-it-py` has a security vulnerability (unknown). A regression test describing the required secure behaviour has been added to the repository. Modify the package source so the test passes while keeping existing behaviour intact. Do not edit tests.",
+  "f2p_tests": [
+    "tests.test_port.test_fixtures::test_issue_fixes[40-Fix CVE-2023-26303-![![]()\\n]([)\\n-<p><img src=\"%5B\" alt=\"\\n\" /></p>\\n]"
+  ],
+  "p2p_tests": [
+    "tests.test_port.test_fixtures::test_commonmark_extras[1-Issue commonmark/cmark#383:-*****Hello*world****\\n-<p>**<em><strong>Hello<em>world</em></strong></em></p>\\n]",
+    "tests.test_port.test_fixtures::test_commonmark_extras[106--_(hai)_.\\n-<p><em>(hai)</em>.</p>\\n]",
+    "tests.test_port.test_fixtures::test_commonmark_extras[113-Regression test, should not match emphasis markers in different link tags:-[*b]() [c*]()\\n-<p><a href=\"\">*b</a> <a href=\"\">c*</a></p>\\n]",
+    "tests.test_port.test_fixtures::test_commonmark_extras[120-Those are two separate blockquotes:- - > foo\\n  > bar\\n-<ul>\\n<li>\\n<blockquote>\\n<p>foo</p>\\n</blockquote>\\n</li>\\n</ul>\\n<blockquote>\\n<p>bar</p>\\n</blockquote>\\n]",
+    "tests.test_port.test_fixtures::test_commonmark_extras[137-Blockquote should terminate itself after paragraph continuation-- list\\n    > blockquote\\nblockquote continuation\\n    - next list item\\n-expected14]",
+    "tests.test_port.test_fixtures::test_commonmark_extras[15-Strip markdown in ALT tags-![*strip* [markdown __in__ alt](#)](#)\\n-<p><img src=\"#\" alt=\"strip markdown in alt\" /></p>\\n]",
+    "tests.test_port.test_fixtures::test_commonmark_extras[157-Regression test (code block + regular paragraph)->     foo\\n> bar\\n-<blockquote>\\n<pre><code>foo\\n</code></pre>\\n<p>bar</p>\\n</blockquote>\\n]",
+    "tests.test_port.test_fixtures::test_commonmark_extras[169-Blockquotes inside indented lists should terminate correctly-   - a\\n     > b\\n     ```\\n     c\\n     ```\\n   - d\\n-<ul>\\n<li>a\\n<blockquote>\\n<p>b</p>\\n</blockquote>\\n<pre><code>c\\n</code></pre>\\n</li>\\n<li>d</li>\\n</ul>\\n]",
+    "tests.test_port.test_fixtures::test_commonmark_extras[190-Don't output empty class here:-```&#x20;\\ntest\\n```\\n-<pre><code>test\\n</code></pre>\\n]",
+    "tests.test_port.test_fixtures::test_commonmark_extras[200-Setext header text supports lazy continuations:- - foo\\nbar\\n   ===\\n-<ul>\\n<li>\\n<h1>foo\\nbar</h1>\\n</li>\\n</ul>\\n]",
+    "tests.test_port.test_fixtures::test_commonmark_extras[214-But setext header underline doesn't:- - foo\\n   bar\\n  ===\\n-<ul>\\n<li>foo\\nbar\\n===</li>\\n</ul>\\n]",
+    "tests.test_port.test_fixtures::test_commonmark_extras[22-Issue #55:-![test]\\n\\n![test](foo bar)\\n-<p>![test]</p>\\n<p>![test](foo bar)</p>\\n]",
+    "tests.test_port.test_fixtures::test_commonmark_extras[227-Tabs should be stripped from the beginning of the line- foo\\n bar\\n\\tbaz\\n-<p>foo\\nbar\\nbaz</p>\\n]",
+    "tests.test_port.test_fixtures::test_commonmark_extras[238-Tabs should not cause hardbreak, EOL tabs aren't stripped in commonmark 0.27-foo1\\t\\nfoo2    \\nbar\\n-<p>foo1\\t\\nfoo2<br />\\nbar</p>\\n]",
+    "tests.test_port.test_fixtures::test_commonmark_extras[249-List item terminating quote should not be paragraph continuation-1. foo\\n   > quote\\n2. bar\\n-<ol>\\n<li>foo\\n<blockquote>\\n<p>quote</p>\\n</blockquote>\\n</li>\\n<li>bar</li>\\n</ol>\\n]",
+    "tests.test_port.test_fixtures::test_commonmark_extras[265-Escaped space is not allowed in link destination, commonmark/CommonMark#493.-[link](a\\\\ b)\\n-<p>[link](a\\\\ b)</p>\\n]",
+    "tests.test_port.test_fixtures::test_commonmark_extras[272-Link destination cannot contain '<'-[](<foo<bar>)\\n\\n[](<foo\\\\<bar>)\\n-<p>[](&lt;foo<bar>)</p>\\n<p><a href=\"foo%3Cbar\"></a></p>\\n]",
+    "tests.test_port.test_fixtures::test_commonmark_extras[282-Link title cannot contain '(' when opened with it-[](url (xxx())\\n\\n[](url (xxx\\\\())\\n-<p>[](url (xxx())</p>\\n<p><a href=\"url\" title=\"xxx(\"></a></p>\\n]",
+    "tests.test_port.test_fixtures::test_commonmark_extras[292-Allow EOL in processing instructions, commonmark/commonmark.js#196.-a <?\\n?>\\n-<p>a <?\\n?></p>\\n]",
+    "tests.test_port.test_fixtures::test_commonmark_extras[301-Allow meta tag in an inline context, commonmark/commonmark-spec#527.-input27-expected27]",
+    "tests.test_port.test_fixtures::test_commonmark_extras[314-Coverage. Directive can terminate paragraph.-a\\n<?php\\n-<p>a</p>\\n<?php\\n]",
+    "tests.test_port.test_fixtures::test_commonmark_extras[324-Coverage. Nested email autolink (silent mode)-*<foo@bar.com>*\\n-<p><em><a href=\"mailto:foo@bar.com\">foo@bar.com</a></em></p>\\n]",
+    "tests.test_port.test_fixtures::test_commonmark_extras[33-Reference labels: 'i\\u0307\\u03b8\\u03c9k\\xe5'.toUpperCase() is 'I\\u0307\\u0398\\u03a9K\\xc5', but these should still be equivalent-[\\u0130\\u03f4\\u2126\\u212a\\u212b]\\n\\n[i\\u0307\\u03b8\\u03c9k\\xe5]: /url\\n-<p><a href=\"/url\">\\u0130\\u03f4\\u2126\\u212a\\u212b</a></p>\\n]",
+    "tests.test_port.test_fixtures::test_commonmark_extras[332-Coverage. Unpaired nested backtick (silent mode)-*`foo*\\n-<p><em>`foo</em></p>\\n]",
+    "tests.test_port.test_fixtures::test_commonmark_extras[340-Coverage. Should continue scanning after closing \"```\" despite cache-```aaa``bbb``ccc```ddd``eee``\\n-<p><code>aaa``bbb``ccc</code>ddd<code>eee</code></p>\\n]",
+    "tests.test_port.test_fixtures::test_commonmark_extras[348-Coverage. Entities.-*&*\\n\\n*&#x20;*\\n\\n*&amp;*\\n-<p><em>&amp;</em></p>\\n<p><em> </em></p>\\n<p><em>&amp;</em></p>\\n]",
+    "tests.test_port.test_fixtures::test_commonmark_extras[362-Coverage. Escape.-*\\\\a*\\n-<p><em>\\\\a</em></p>\\n]",
+    "tests.test_port.test_fixtures::test_commonmark_extras[370-Coverage. parseLinkDestination-[foo](<\\nbar>)\\n\\n[foo](<bar)\\n-<p>[foo](&lt;\\nbar&gt;)</p>\\n<p>[foo](&lt;bar)</p>\\n]",
+    "tests.test_port.test_fixtures::test_commonmark_extras[383-Coverage. parseLinkTitle-[foo](bar \"ba)\\n\\n[foo](bar \"ba\\\\\\nz\")\\n-<p>[foo](bar &quot;ba)</p>\\n<p><a href=\"bar\" title=\"ba\\\\\\nz\">foo</a></p>\\n]",
+    "tests.test_port.test_fixtures::test_commonmark_extras[396-Coverage. Image-![test]( x )\\n-<p><img src=\"x\" alt=\"test\" /></p>\\n]",
+    "tests.test_port.test_fixtures::test_commonmark_extras[401-.-![test][foo]\\n\\n[bar]: 123\\n-<p>![test][foo]</p>\\n]",
+    "tests.test_port.test_fixtures::test_commonmark_extras[408-.-![test][[[\\n\\n[bar]: 123\\n-<p>![test][[[</p>\\n]",
+    "tests.test_port.test_fixtures::test_commonmark_extras[415-.-![test](\\n-<p>![test](</p>\\n]",
+    "tests.test_port.test_fixtures::test_commonmark_extras[423-Coverage. Link-[test](\\n-<p>[test](</p>\\n]",
+    "tests.test_port.test_fixtures::test_commonmark_extras[43-Reference labels: support ligatures (equivalent according to unicode case folding)-[\\ufb00\\ufb01\\ufb02]\\n\\n[fffifl]: /url\\n-<p><a href=\"/url\">\\ufb00\\ufb01\\ufb02</a></p>\\n]",
+    "tests.test_port.test_fixtures::test_commonmark_extras[431-Coverage. Reference-[\\ntest\\\\\\n]: 123\\nfoo\\nbar\\n-<p>foo\\nbar</p>\\n]",
+    "tests.test_port.test_fixtures::test_commonmark_extras[441-.-[\\ntest\\n]\\n-<p>[\\ntest\\n]</p>\\n]",
+    "tests.test_port.test_fixtures::test_commonmark_extras[450-.-> [foo]: bar\\n[foo]\\n-<blockquote></blockquote>\\n<p><a href=\"bar\">foo</a></p>\\n]",
+    "tests.test_port.test_fixtures::test_commonmark_extras[459-Coverage. Tabs in blockquotes.-input44-expected44]",
+    "tests.test_port.test_fixtures::test_commonmark_extras[53-Issue #35. `<` should work as punctuation-an **(:**<br />\\n-<p>an <strong>(:</strong><br /></p>\\n]",
+    "tests.test_port.test_fixtures::test_commonmark_extras[547-Coverage. Tabs in lists.-1. \\tfoo\\n\\n\\t     bar\\n-<ol>\\n<li>\\n<p>foo</p>\\n<pre><code> bar\\n</code></pre>\\n</li>\\n</ol>\\n]",
+    "tests.test_port.test_fixtures::test_commonmark_extras[562-Coverage. Various tags not interrupting blockquotes because of indentation:-> foo\\n    - - - -\\n\\n> foo\\n    # not a heading\\n-<blockquote>\\n<p>foo\\n- - - -</p>\\n</blockquote>\\n<blockquote>\\n<p>foo\\n# not a heading</p>\\n</blockquote>\\n]",
+    "tests.test_port.test_fixtures::test_commonmark_extras[580-Coverage, entities with code > 10FFFF. Made this way for compatibility with commonmark.js.-&#x110000;\\n\\n&#x1100000;\\n-<p>\\ufffd</p>\\n<p>&amp;#x1100000;</p>\\n]",
+    "tests.test_port.test_fixtures::test_commonmark_extras[590-Issue #696. Blockquotes should remember their level.->>> foo\\nbar\\n>>> baz\\n-<blockquote>\\n<blockquote>\\n<blockquote>\\n<p>foo\\nbar\\nbaz</p>\\n</blockquote>\\n</blockquote>\\n</blockquote>\\n]",
+    "tests.test_port.test_fixtures::test_commonmark_extras[607-Issue #696. Blockquotes should stop when outdented from a list.-1. >>> foo\\n   bar\\nbaz\\n   >>> foo\\n  >>> bar\\n   >>> baz\\n-expected49]",
+    "tests.test_port.test_fixtures::test_commonmark_extras[61-Should unescape only needed things in link destinations/titles:-[test](<\\\\f\\\\o\\\\o\\\\>\\\\\\\\>)\\n\\n[test](foo \"\\\\\\\\\\\\\"\\\\b\\\\a\\\\r\")\\n-<p><a href=\"%5Cf%5Co%5Co%3E%5C\">test</a></p>\\n<p><a href=\"foo\" title=\"\\\\&quot;\\\\b\\\\a\\\\r\">test</a></p>\\n]",
+    "tests.test_port.test_fixtures::test_commonmark_extras[640-Newline in image description-There is a newline in this image ![here\\nit is](https://github.com/executablebooks/)\\n-expected50]",
+    "tests.test_port.test_fixtures::test_commonmark_extras[649-Issue #772. Header rule should not interfere with html tags.-<!--\\n==\\n-->\\n\\n<pre>\\n==\\n</pre>\\n-<!--\\n==\\n-->\\n<pre>\\n==\\n</pre>\\n]",
+    "tests.test_port.test_fixtures::test_commonmark_extras[667-Issue #205.  Space in link destination generates IndexError-[Contact](http:// mail.com)\\n\\n[Contact](mailto: mail@mail.com)\\n-<p>[Contact](http:// mail.com)</p>\\n<p>[Contact](mailto: mail@mail.com)</p>\\n]",
+    "tests.test_port.test_fixtures::test_commonmark_extras[677-Issue #204. Combination of blockquotes, list and newlines causes an IndexError-> QUOTE\\n+ UNORDERED LIST ITEM\\n  > INDENTED QUOTE\\n\\n\\n\\n-expected53]",
+    "tests.test_port.test_fixtures::test_commonmark_extras[72-Not a closing tag-</ 123>\\n-<p>&lt;/ 123&gt;</p>\\n]",
+    "tests.test_port.test_fixtures::test_commonmark_extras[8-Issue #246.  Double escaping in ALT-![&](#)\\n-<p><img src=\"#\" alt=\"&amp;\" /></p>\\n]",
+    "tests.test_port.test_fixtures::test_commonmark_extras[81-Escaping entities in links:-[](<&quot;> \"&amp;&ouml;\")\\n\\n[](<\\\\&quot;> \"\\\\&amp;\\\\&ouml;\")\\n\\n[](<\\\\\\\\&quot;> \"\\\\\\\\&quot;\\\\\\\\&ouml;\")\\n-expected9]",
+    "tests.test_port.test_fixtures::test_commonmark_extras[95-Checking combination of replaceEntities and unescapeMd:-~~~ &amp;&bad;\\\\&amp;\\\\\\\\&amp;\\njust a funny little fence\\n~~~\\n-<pre><code class=\"&amp;&amp;bad;&amp;amp;\\\\&amp;\">just a funny little fence\\n</code></pre>\\n]",
+    "tests.test_port.test_fixtures::test_fatal[1-Should not throw exception on invalid chars in URL (`*` not allowed in path) [malformed URI]-[foo](<&#x25;test>)\\n-<p><a href=\"%25test\">foo</a></p>\\n]",
+    "tests.test_port.test_fixtures::test_fatal[17-Should not throw exception on broken utf-16 surrogates sequence in URL [malformed URI]-[foo](&#xD800;)\\n-<p><a href=\"&amp;#xD800;\">foo</a></p>\\n]",
+    "tests.test_port.test_fixtures::test_fatal[25-Should not hang comments regexp-input3-expected3]",
+    "tests.test_port.test_fixtures::test_fatal[36-Should not hang cdata regexp-foo <![CDATA[ xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx ]>\\n-<p>foo &lt;![CDATA[ xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx ]&gt;</p>\\n]",
+    "tests.test_port.test_fixtures::test_fatal[9-Should not throw exception on broken utf-8 sequence in URL [malformed URI]-[foo](%C3)\\n-<p><a href=\"%C3\">foo</a></p>\\n]",
+    "tests.test_port.test_fixtures::test_issue_fixes[1-#31 empty lines after certain lists raises exception:-> a\\n\\n- b\\n\\n\\n-<blockquote>\\n<p>a</p>\\n</blockquote>\\n<ul>\\n<li>b</li>\\n</ul>\\n]",
+    "tests.test_port.test_fixtures::test_issue_fixes[17-#50 blank lines after block quotes-> A Block Quote\\n\\n> Another Block Quote\\n\\n\\n-expected1]",
+    "tests.test_port.test_fixtures::test_issue_fixes[33-#80 UnicodeError with codepoints larger than 0xFFFF-&#x1F4AC;\\n-<p>\\U0001f4ac</p>\\n]",
+    "tests.test_port.test_fixtures::test_normalize_url[17-Keep %25 as is because decoding it may break urls, #720-<https://www.google.com/search?q=hello%2E%252Ehello>\\n-expected2]",
+    "tests.test_port.test_fixtures::test_normalize_url[26--[](skype:\\u03b3\\u03b3\\u03b3)\\n-<p><a href=\"skype:%CE%B3%CE%B3%CE%B3\"></a></p>\\n]",
+    "tests.test_port.test_fixtures::test_normalize_url[3--<http://example.com/\\u03b1%CE%B2\\u03b3%CE%B4>\\n-<p><a href=\"http://example.com/%CE%B1%CE%B2%CE%B3%CE%B4\">http://example.com/\\u03b1\\u03b2\\u03b3\\u03b4</a></p>\\n]",
+    "tests.test_port.test_fixtures::test_normalize_url[34-Square brackets are allowed-[foo](https://bar]baz.org)\\n-<p><a href=\"https://bar%5Dbaz.org\">foo</a></p>\\n]",
+    "tests.test_port.test_fixtures::test_normalize_url[9--[foo](http://example.com/\\u03b1%CE%B2\\u03b3%CE%B4)\\n-<p><a href=\"http://example.com/%CE%B1%CE%B2%CE%B3%CE%B4\">foo</a></p>\\n]",
+    "tests.test_port.test_fixtures::test_smartquotes[1-Should parse nested quotes:-\"foo 'bar' baz\"\\n\\n'foo 'bar' baz'\\n-<p>\\u201cfoo \\u2018bar\\u2019 baz\\u201d</p>\\n<p>\\u2018foo \\u2018bar\\u2019 baz\\u2019</p>\\n]",
+    "tests.test_port.test_fixtures::test_smartquotes[100-Quotes at the start/end of the tokens:-\"*foo* bar\"\\n\\n\"foo *bar*\"\\n\\n\"*foo bar*\"\\n-<p>\\u201c<em>foo</em> bar\\u201d</p>\\n<p>\\u201cfoo <em>bar</em>\\u201d</p>\\n<p>\\u201c<em>foo bar</em>\\u201d</p>\\n]",
+    "tests.test_port.test_fixtures::test_smartquotes[113-Should treat softbreak as a space:-\"this\"\\nand \"that\".\\n\\n\"this\" and\\n\"that\".\\n-<p>\\u201cthis\\u201d\\nand \\u201cthat\\u201d.</p>\\n<p>\\u201cthis\\u201d and\\n\\u201cthat\\u201d.</p>\\n]",
+    "tests.test_port.test_fixtures::test_smartquotes[12-Should not overlap quotes:-'foo \"bar' baz\"\\n-<p>\\u2018foo &quot;bar\\u2019 baz&quot;</p>\\n]",
+    "tests.test_port.test_fixtures::test_smartquotes[127-Should treat hardbreak as a space:-\"this\"\\\\\\nand \"that\".\\n\\n\"this\" and\\\\\\n\"that\".\\n-<p>\\u201cthis\\u201d<br />\\nand \\u201cthat\\u201d.</p>\\n<p>\\u201cthis\\u201d and<br />\\n\\u201cthat\\u201d.</p>\\n]",
+    "tests.test_port.test_fixtures::test_smartquotes[141-Should allow quotes adjacent to other punctuation characters, #643:-The dog---\"'man's' best friend\"\\n-<p>The dog\\u2014\\u201c\\u2018man\\u2019s\\u2019 best friend\\u201d</p>\\n]",
+    "tests.test_port.test_fixtures::test_smartquotes[148-Should parse quotes adjacent to code block, #677:-\"test `code`\"\\n\\n\"`code` test\"\\n-<p>\\u201ctest <code>code</code>\\u201d</p>\\n<p>\\u201c<code>code</code> test\\u201d</p>\\n]",
+    "tests.test_port.test_fixtures::test_smartquotes[158-Should parse quotes adjacent to inline html, #677:-\"test <br>\"\\n\\n\"<br> test\"\\n-<p>\\u201ctest <br>\\u201d</p>\\n<p>\\u201c<br> test\\u201d</p>\\n]",
+    "tests.test_port.test_fixtures::test_smartquotes[20-Should match quotes on the same level:-\"foo *bar* baz\"\\n-<p>\\u201cfoo <em>bar</em> baz\\u201d</p>\\n]",
+    "tests.test_port.test_fixtures::test_smartquotes[28-Should handle adjacent nested quotes:-'\"double in single\"'\\n\\n\"'single in double'\"\\n-<p>\\u2018\\u201cdouble in single\\u201d\\u2019</p>\\n<p>\\u201c\\u2018single in double\\u2019\\u201d</p>\\n]",
+    "tests.test_port.test_fixtures::test_smartquotes[40-Should not match quotes on different levels:-*\"foo* bar\"\\n\\n\"foo *bar\"*\\n\\n*\"foo* bar *baz\"*\\n-expected4]",
+    "tests.test_port.test_fixtures::test_smartquotes[53-Smartquotes should not overlap with other tags:-*foo \"bar* *baz\" quux*\\n-<p><em>foo &quot;bar</em> <em>baz&quot; quux</em></p>\\n]",
+    "tests.test_port.test_fixtures::test_smartquotes[61-Should try and find matching quote in this case:-\"foo \"bar 'baz\"\\n-<p>&quot;foo \\u201cbar 'baz\\u201d</p>\\n]",
+    "tests.test_port.test_fixtures::test_smartquotes[69-Should not touch 'inches' in quotes:-\"Monitor 21\"\" and \"Monitor\"\"\\n-<p>\\u201cMonitor 21&quot;\\u201d and \\u201cMonitor\\u201d&quot;</p>\\n]",
+    "tests.test_port.test_fixtures::test_smartquotes[77-Should render an apostrophe as a rsquo:-This isn't and can't be the best approach to implement this...\\n-<p>This isn\\u2019t and can\\u2019t be the best approach to implement this\\u2026</p>\\n]",
+    "tests.test_port.test_fixtures::test_smartquotes[85-Apostrophe could end the word, that's why original smartypants replaces all of them as rsquo:-users' stuff\\n-<p>users\\u2019 stuff</p>\\n]",
+    "tests.test_port.test_fixtures::test_smartquotes[93--\"(hai)\".\\n-<p>\\u201c(hai)\\u201d.</p>\\n]",
+    "tests.test_port.test_fixtures::test_strikethrough[0-.-~~Strikeout~~\\n-<p><s>Strikeout</s></p>\\n]",
+    "tests.test_port.test_fixtures::test_strikethrough[117--a~~\"foo\"~~\\n-<p>a~~&quot;foo&quot;~~</p>\\n]",
+    "tests.test_port.test_fixtures::test_strikethrough[12--x ~~foo ~~bar~~~~\\n-<p>x <s>foo <s>bar</s></s></p>\\n]",
+    "tests.test_port.test_fixtures::test_strikethrough[124-Coverage: single tilde-~a~\\n-<p>~a~</p>\\n]",
+    "tests.test_port.test_fixtures::test_strikethrough[131-Regression test for #742:--~~~~;~~~~~~\\n-<p>-<s><s>;</s></s>~~</p>\\n]",
+    "tests.test_port.test_fixtures::test_strikethrough[18--x ~~~~foo~~~~\\n-<p>x <s><s>foo</s></s></p>\\n]",
+    "tests.test_port.test_fixtures::test_strikethrough[24--x ~~a ~~foo~~~~~~~~~~~bar~~ b~~\\n\\nx ~~a ~~foo~~~~~~~~~~~~bar~~ b~~\\n-expected4]",
+    "tests.test_port.test_fixtures::test_strikethrough[35-Strikeouts have the same priority as emphases:-**~~test**~~\\n\\n~~**test~~**\\n-<p><strong>~~test</strong>~~</p>\\n<p><s>**test</s>**</p>\\n]",
+    "tests.test_port.test_fixtures::test_strikethrough[46-Strikeouts have the same priority as emphases with respect to links:-[~~link]()~~\\n\\n~~[link~~]()\\n-<p><a href=\"\">~~link</a>~~</p>\\n<p>~~<a href=\"\">link~~</a></p>\\n]",
+    "tests.test_port.test_fixtures::test_strikethrough[57-Strikeouts have the same priority as emphases with respect to backticks:-~~`code~~`\\n\\n`~~code`~~\\n-<p>~~<code>code~~</code></p>\\n<p><code>~~code</code>~~</p>\\n]",
+    "tests.test_port.test_fixtures::test_strikethrough[6--x ~~~~foo~~ bar~~\\n-<p>x <s><s>foo</s> bar</s></p>\\n]",
+    "tests.test_port.test_fixtures::test_strikethrough[68-Nested strikeouts:-~~foo ~~bar~~ baz~~\\n\\n~~f **o ~~o b~~ a** r~~\\n-<p><s>foo <s>bar</s> baz</s></p>\\n<p><s>f <strong>o <s>o b</s> a</strong> r</s></p>\\n]",
+    "tests.test_port.test_fixtures::test_strikethrough[79-Should not have a whitespace between text and \"~~\":-foo ~~ bar ~~ baz\\n-<p>foo ~~ bar ~~ baz</p>\\n]",
+    "tests.test_port.test_fixtures::test_strikethrough[87-Should parse strikethrough within link tags:-[~~foo~~]()\\n-<p><a href=\"\"><s>foo</s></a></p>\\n]",
+    "tests.test_port.test_fixtures::test_strikethrough[95-Newline should be considered a whitespace:-~~test\\n~~\\n\\n~~\\ntest~~\\n\\n~~\\ntest\\n~~\\n-<p>~~test\\n~~</p>\\n<p>~~\\ntest~~</p>\\n<p>~~\\ntest\\n~~</p>\\n]",
+    "tests.test_port.test_fixtures::test_table[1-Simple:-| Heading 1 | Heading 2\\n| --------- | ---------\\n| Cell 1    | Cell 2\\n| Cell 3    | Cell 4\\n-expected0]",
+    "tests.test_port.test_fixtures::test_table[124-Minimal one-column:-| foo\\n|----\\n| test2\\n-expected4]",
+    "tests.test_port.test_fixtures::test_table[145-This is parsed as one big table:--   foo|foo\\n---|---\\nbar|bar\\n-expected5]",
+    "tests.test_port.test_fixtures::test_table[168-Second line should not contain symbols except \"-\", \":\", \"|\" and \" \":-foo|foo\\n-----|-----s\\nbar|bar\\n-<p>foo|foo\\n-----|-----s\\nbar|bar</p>\\n]",
+    "tests.test_port.test_fixtures::test_table[180-Second line should contain \"|\" symbol:-foo|foo\\n-----:-----\\nbar|bar\\n-<p>foo|foo\\n-----:-----\\nbar|bar</p>\\n]",
+    "tests.test_port.test_fixtures::test_table[192-Second line should not have empty columns in the middle:-foo|foo\\n-----||-----\\nbar|bar\\n-<p>foo|foo\\n-----||-----\\nbar|bar</p>\\n]",
+    "tests.test_port.test_fixtures::test_table[204-Wrong alignment symbol position:-foo|foo\\n-----|-::-\\nbar|bar\\n-<p>foo|foo\\n-----|-::-\\nbar|bar</p>\\n]",
+    "tests.test_port.test_fixtures::test_table[216-Title line should contain \"|\" symbol:-foo\\n-----|-----\\nbar|bar\\n-<p>foo\\n-----|-----\\nbar|bar</p>\\n]",
+    "tests.test_port.test_fixtures::test_table[228-Allow tabs as a separator on 2nd line-|\\tfoo\\t|\\tbar\\t|\\n|\\t---\\t|\\t---\\t|\\n|\\tbaz\\t|\\tquux\\t|\\n-expected11]",
+    "tests.test_port.test_fixtures::test_table[251-Should terminate paragraph:-paragraph\\nfoo|foo\\n---|---\\nbar|bar\\n-expected12]",
+    "tests.test_port.test_fixtures::test_table[276-Table no longer terminated via row without \"|\" symbol:-foo|foo\\n---|---\\nparagraph\\n-expected13]",
+    "tests.test_port.test_fixtures::test_table[29-Column alignment:-input1-expected1]",
+    "tests.test_port.test_fixtures::test_table[299-Delimiter escaping (deprecated):-| Heading 1 \\\\\\\\\\\\\\\\| Heading 2\\n| --------- | ---------\\n| Cell\\\\|1\\\\|| Cell\\\\|2\\n\\\\| Cell\\\\\\\\\\\\|3 \\\\\\\\| Cell\\\\|4\\n-<p>| Heading 1 \\\\\\\\| Heading 2\\n| --------- | ---------\\n| Cell|1|| Cell|2\\n| Cell\\\\|3 \\\\| Cell|4</p>\\n]",
+    "tests.test_port.test_fixtures::test_table[312-Pipes inside backticks DO split cells, unless `\\\\` escaped:-| Heading 1 | Heading 2\\n| --------- | ---------\\n| `Cell\\\\|1` | Cell 2\\n| `Cell|3` | Cell 4\\n-expected15]",
+    "tests.test_port.test_fixtures::test_table[339-Unclosed backticks don't count-| Heading 1 | Heading 2\\n| --------- | ---------\\n| Cell 1 | Cell 2\\n| `Cell 3| Cell 4\\n-expected16]",
+    "tests.test_port.test_fixtures::test_table[366-Another complicated backticks case-| Heading 1 | Heading 2\\n| --------- | ---------\\n| Cell 1 | Cell 2\\n| \\\\\\\\\\\\`|\\\\\\\\\\\\`\\n-expected17]",
+    "tests.test_port.test_fixtures::test_table[393-`\\\\` in tables should not count as escaped backtick-# | 1 | 2\\n--|--|--\\nx | `\\\\` | `x`\\n-expected18]",
+    "tests.test_port.test_fixtures::test_table[417-Tables should handle escaped backticks-# | 1 | 2\\n--|--|--\\nx | \\\\`\\\\` | `x`\\n-expected19]",
+    "tests.test_port.test_fixtures::test_table[442-title20-| 1 | 2 |\\n| :-----: |  :-----: |\\n| 3 | 4 | 5 | 6 |\\n-expected20]",
+    "tests.test_port.test_fixtures::test_table[465-An amount of rows might be different across the table #2:-| 1 | 2 | 3 | 4 |\\n| :-----: |  :-----: |  :-----: |  :-----: |\\n| 5 | 6 |\\n-expected21]",
+    "tests.test_port.test_fixtures::test_table[492-Allow one-column tables (issue #171):-| foo |\\n:-----:\\n| bar |\\n-expected22]",
+    "tests.test_port.test_fixtures::test_table[513-Allow indented tables (issue #325):-  | Col1a | Col2a |\\n  | ----- | ----- |\\n  | Col1b | Col2b |\\n-expected23]",
+    "tests.test_port.test_fixtures::test_table[536-Tables should not be indented more than 4 spaces (1st line):-    | Col1a | Col2a |\\n  | ----- | ----- |\\n  | Col1b | Col2b |\\n-<pre><code>| Col1a | Col2a |\\n</code></pre>\\n<p>| ----- | ----- |\\n| Col1b | Col2b |</p>\\n]",
+    "tests.test_port.test_fixtures::test_table[549-Tables should not be indented more than 4 spaces (2nd line):-  | Col1a | Col2a |\\n    | ----- | ----- |\\n  | Col1b | Col2b |\\n-<p>| Col1a | Col2a |\\n| ----- | ----- |\\n| Col1b | Col2b |</p>\\n]",
+    "tests.test_port.test_fixtures::test_table[561-Tables should not be indented more than 4 spaces (3rd line):-  | Col1a | Col2a |\\n  | ----- | ----- |\\n    | Col1b | Col2b |\\n-expected26]",
+    "tests.test_port.test_fixtures::test_table[580-Allow tables with empty body:-  | Col1a | Col2a |\\n  | ----- | ----- |\\n-<table>\\n<thead>\\n<tr>\\n<th>Col1a</th>\\n<th>Col2a</th>\\n</tr>\\n</thead>\\n</table>\\n]",
+    "tests.test_port.test_fixtures::test_table[596-Align row should be at least as large as any actual rows:-Col1a | Col1b | Col1c\\n----- | -----\\nCol2a | Col2b | Col2c\\n-<p>Col1a | Col1b | Col1c\\n----- | -----\\nCol2a | Col2b | Col2c</p>\\n]",
+    "tests.test_port.test_fixtures::test_table[607-Escaped pipes inside backticks don't split cells:-| Heading 1 | Heading 2\\n| --------- | ---------\\n| Cell 1 | Cell 2\\n| `Cell 3\\\\|` | Cell 4\\n-expected29]",
+    "tests.test_port.test_fixtures::test_table[63-Nested emphases:-input2-expected2]",
+    "tests.test_port.test_fixtures::test_table[634-Escape before escaped Pipes inside backticks don't split cells:-| Heading 1 | Heading 2\\n| --------- | ---------\\n| Cell 1 | Cell 2\\n| `Cell 3\\\\\\\\|` | Cell 4\\n-expected30]",
+    "tests.test_port.test_fixtures::test_table[661-Regression test for #721, table in a list indented with tabs:-input31-expected31]",
+    "tests.test_port.test_fixtures::test_table[697-Table without any columns is not a table, #724-|\\n|\\n|\\n-<p>|\\n|\\n|</p>\\n]",
+    "tests.test_port.test_fixtures::test_table[708-GFM 4.10 Tables (extension), Example 198-| foo | bar |\\n| --- | --- |\\n| baz | bim |\\n-expected33]",
+    "tests.test_port.test_fixtures::test_table[730-GFM 4.10 Tables (extension), Example 199-| abc | defghi |\\n:-: | -----------:\\nbar | baz\\n-expected34]",
+    "tests.test_port.test_fixtures::test_table[752-GFM 4.10 Tables (extension), Example 200-| f\\\\|oo  |\\n| ------ |\\n| b `\\\\|` az |\\n| b **\\\\|** im |\\n-expected35]",
+    "tests.test_port.test_fixtures::test_table[776-GFM 4.10 Tables (extension), Example 201-| abc | def |\\n| --- | --- |\\n| bar | baz |\\n> bar\\n-expected36]",
+    "tests.test_port.test_fixtures::test_table[802-GFM 4.10 Tables (extension), Example 202-| abc | def |\\n| --- | --- |\\n| bar | baz |\\nbar\\n\\nbar\\n-expected37]",
+    "tests.test_port.test_fixtures::test_table[832-GFM 4.10 Tables (extension), Example 203-| abc | def |\\n| --- |\\n| bar |\\n-<p>| abc | def |\\n| --- |\\n| bar |</p>\\n]",
+    "tests.test_port.test_fixtures::test_table[843-GFM 4.10 Tables (extension), Example 204-| abc | def |\\n| --- | --- |\\n| bar |\\n| bar | baz | boo |\\n-expected39]",
+    "tests.test_port.test_fixtures::test_table[870-GFM 4.10 Tables (extension), Example 205-| abc | def |\\n| --- | --- |\\n-<table>\\n<thead>\\n<tr>\\n<th>abc</th>\\n<th>def</th>\\n</tr>\\n</thead>\\n</table>\\n]",
+    "tests.test_port.test_fixtures::test_table[885-A list takes precedence in case of ambiguity-a | b\\n- | -\\n1 | 2\\n-<p>a | b</p>\\n<ul>\\n<li>| -\\n1 | 2</li>\\n</ul>\\n]",
+    "tests.test_port.test_fixtures::test_table[97-Nested tables inside blockquotes:-> foo|foo\\n> ---|---\\n> bar|bar\\nbaz|baz\\n-expected3]",
+    "tests.test_port.test_fixtures::test_typographer[0-.-(bad)\\n-<p>(bad)</p>\\n]",
+    "tests.test_port.test_fixtures::test_typographer[104-regression tests for #624-1---2---3\\n\\n1--2--3\\n\\n1 -- -- 3\\n-<p>1\\u20142\\u20143</p>\\n<p>1\\u20132\\u20133</p>\\n<p>1 \\u2013 \\u2013 3</p>\\n]",
+    "tests.test_port.test_fixtures::test_typographer[14-copyright (Upper)-(C)\\n-<p>\\xa9</p>\\n]",
+    "tests.test_port.test_fixtures::test_typographer[21-copyright-(c) (C)\\n-<p>\\xa9 \\xa9</p>\\n]",
+    "tests.test_port.test_fixtures::test_typographer[29-reserved-(r) (R)\\n-<p>\\xae \\xae</p>\\n]",
+    "tests.test_port.test_fixtures::test_typographer[37-trademark-(tm) (TM)\\n-<p>\\u2122 \\u2122</p>\\n]",
+    "tests.test_port.test_fixtures::test_typographer[45-paragraph-(p) (P)\\n-<p>\\xa7 \\xa7</p>\\n]",
+    "tests.test_port.test_fixtures::test_typographer[53-plus-minus-+-5\\n-<p>\\xb15</p>\\n]",
+    "tests.test_port.test_fixtures::test_typographer[61-ellipsis-test.. test... test..... test?..... test!....\\n-<p>test\\u2026 test\\u2026 test\\u2026 test?.. test!..</p>\\n]",
+    "tests.test_port.test_fixtures::test_typographer[69-dupes-!!!!!! ???? ,,\\n-<p>!!! ??? ,</p>\\n]",
+    "tests.test_port.test_fixtures::test_typographer[7-copyright (Lower)-(c)\\n-<p>\\xa9</p>\\n]",
+    "tests.test_port.test_fixtures::test_typographer[77-dupes-ellipsis-!... ?... ,... !!!!!!.... ????.... ,,...\\n-<p>!.. ?.. ,\\u2026 !!!.. ???.. ,\\u2026</p>\\n]",
+    "tests.test_port.test_fixtures::test_typographer[85-dashes-input11-expected11]"
+  ],
+  "test_files": [
+    "tests/test_port/fixtures/issue-fixes.md",
+    "tests/test_port/test_fixtures.py"
+  ],
+  "python": "3.11",
+  "n_before_pass": 154,
+  "n_after_pass": 155,
+  "stability": {
+    "runs": 3,
+    "f2p_dropped": 0,
+    "p2p_dropped": 0
+  },
+  "pip_freeze": [
+    "certifi==2026.10.23",
+    "charset-normalizer==3.5.2",
+    "coverage==7.17.3",
+    "freezegun==1.5.5",
+    "idna==3.20",
+    "iniconfig==2.3.1",
+    "mdurl==0.1.2",
+    "mock==5.2.0",
+    "nose==1.3.7",
+    "packaging==26.3",
+    "pip==24.0",
+    "pluggy==1.7.0",
+    "Pygments==2.21.0",
+    "pytest==9.2.0",
+    "pytest-asyncio==1.5.0",
+    "pytest-cov==7.1.0",
+    "pytest-datadir==1.9.0",
+    "pytest-mock==3.17.0",
+    "pytest-regressions==2.11.0",
+    "python-dateutil==4.0.0",
+    "PyYAML==6.0.3",
+    "requests==2.34.2",
+    "requests-mock==1.12.1",
+    "responses==0.26.3",
+    "setuptools==79.0.1",
+    "typing_extensions==4.16.0",
+    "tzdata==2026.6",
+    "urllib3==2.8.0",
+    "wheel==0.46.3"
+  ],
+  "reference": {
+    "schema": 1,
+    "advisory": {
+      "id": "PYSEC-2023-24",
+      "summary": "",
+      "details": "Denial of service could be caused to markdown-it-py, before v2.2.0, if an attacker was allowed to force null assertions with specially crafted input.",
+      "aliases": [
+        "CVE-2023-26303",
+        "GHSA-vrjv-mxr7-vjf8"
+      ],
+      "published": "2023-02-23T00:15:00Z",
+      "modified": "2026-06-10T17:02:03.248247640Z",
+      "severity": null,
+      "cwe_ids": [],
+      "affected": [
+        {
+          "package": "markdown-it-py",
+          "ranges": [
+            {
+              "type": "GIT",
+              "repo": "https://github.com/executablebooks/markdown-it-py",
+              "events": [
+                {
+                  "introduced": "0"
+                },
+                {
+                  "fixed": "ae03c6107dfa18e648f6fdd1280f5b89092d5d49"
+                }
+              ]
+            },
+            {
+              "type": "ECOSYSTEM",
+              "events": [
+                {
+                  "introduced": "0"
+                },
+                {
+                  "fixed": "2.2.0"
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "references": [
+        {
+          "type": "FIX",
+          "url": "https://github.com/executablebooks/markdown-it-py/commit/ae03c6107dfa18e648f6fdd1280f5b89092d5d49"
+        },
+        {
+          "type": "ADVISORY",
+          "url": "https://github.com/advisories/GHSA-vrjv-mxr7-vjf8"
+        }
+      ],
+      "source": "https://api.osv.dev/v1/vulns/PYSEC-2023-24",
+      "related_advisories": [],
+      "status": "ok"
+    },
+    "fix_commit": {
+      "status": "ok",
+      "sha": "ae03c6107dfa18e648f6fdd1280f5b89092d5d49",
+      "authored_at": "2023-02-22T05:56:39+01:00",
+      "committed_at": "2023-02-22T05:56:39+01:00",
+      "message": "🐛 FIX: CVE-2023-26303 (#246)\n\nFix unnecessary asserts, leading to crashes",
+      "url": "https://github.com/executablebooks/markdown-it-py/commit/ae03c6107dfa18e648f6fdd1280f5b89092d5d49"
+    },
+    "pull_requests": [
+      {
+        "status": "ok",
+        "number": 246,
+        "url": "https://github.com/executablebooks/markdown-it-py/pull/246",
+        "title": "🐛 FIX: CVE-2023-26303",
+        "body": "Fix unnecessary asserts, leading to crashes",
+        "merged_at": "2023-02-22T04:56:40Z",
+        "merge_commit_sha": "ae03c6107dfa18e648f6fdd1280f5b89092d5d49"
+      }
+    ],
+    "pull_requests_status": "ok",
+    "enriched_at": "2026-11-13T22:57:05+00:00",
+    "note": "Human-written context from OSV and the project's git history. Answer-bearing: never include in model prompts."
+  }
+}

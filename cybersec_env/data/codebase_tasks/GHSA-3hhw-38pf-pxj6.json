@@ -1,0 +1,212 @@
+{
+  "id": "GHSA-3hhw-38pf-pxj6",
+  "aliases": [
+    "CVE-2026-62383",
+    "PYSEC-2026-3726"
+  ],
+  "cwes": [
+    "CWE-22",
+    "CWE-59"
+  ],
+  "severity": "MODERATE",
+  "package": "nltk",
+  "repo": {
+    "owner": "nltk",
+    "name": "nltk",
+    "url": "https://github.com/nltk/nltk"
+  },
+  "base_commit": "0f8957002c7790d67b3dc02d41713136962c1cd6",
+  "fix_commit": "ee1a42e51982c4dce6ad3ee77ff1ac43894288ab",
+  "python_requires": ">=3.10",
+  "changed_source_files": [
+    "nltk/corpus/reader/ipipan.py"
+  ],
+  "changed_test_files": [
+    "nltk/test/unit/test_ipipan_security.py"
+  ],
+  "source_patch": "diff --git a/nltk/corpus/reader/ipipan.py b/nltk/corpus/reader/ipipan.py\nindex befe794..b6c7224 100644\n--- a/nltk/corpus/reader/ipipan.py\n+++ b/nltk/corpus/reader/ipipan.py\n@@ -187,6 +187,24 @@ class IPIPANCorpusReader(CorpusReader):\n         return list(ret_fileids)\n \n     def _get_tag(self, f, tag):\n+        # Security (CWE-22 / CWE-59): ``f`` reaches this point as a plain str,\n+        # not a PathPointer -- ``_list_header_files`` / ``_list_morph_files_by``\n+        # call ``.replace(\"morph.xml\", \"header.xml\")`` on the result of\n+        # ``self.abspath()``/``self.abspaths()``, and since\n+        # ``FileSystemPathPointer`` subclasses ``str``, ``.replace()`` returns\n+        # a plain string, silently discarding the PathPointer wrapper. That\n+        # meant this ``open()`` call never went through nltk.pathsec at all,\n+        # not even the global check that a PathPointer.open() would apply, so\n+        # a symlink planted inside the corpus root (with a name containing no\n+        # separators or \"..\", so it passes FileSystemPathPointer.join()\n+        # cleanly) could point anywhere on the filesystem and still be\n+        # opened. Validate the resolved path against the corpus root before\n+        # opening, the same symlink-resolving containment guard\n+        # CorpusReader.open() and NKJPCorpusReader use.\n+        from nltk.pathsec import validate_path\n+\n+        validate_path(f, context=\"IPIPANCorpusReader\", required_root=self.root)\n+\n         tags = []\n         with open(f) as infile:\n             header = infile.read()\n",
+  "test_patch": "diff --git a/nltk/test/unit/test_ipipan_security.py b/nltk/test/unit/test_ipipan_security.py\nnew file mode 100644\nindex 0000000..f77dcf4\n--- /dev/null\n+++ b/nltk/test/unit/test_ipipan_security.py\n@@ -0,0 +1,129 @@\n+\"\"\"Regression tests for symlink-based path escape in IPIPANCorpusReader\n+(CWE-22 / CWE-59).\n+\n+``channels()``, ``domains()``, ``categories()`` and ``fileids(channels=...)``\n+route through ``_get_tag()``, which used to call the builtin ``open()`` on a\n+plain string produced by ``.replace(\"morph.xml\", \"header.xml\")`` on the\n+result of ``self.abspath()``. Since ``FileSystemPathPointer`` subclasses\n+``str``, that ``.replace()`` call silently discarded the ``PathPointer``\n+wrapper, so the resulting ``open()`` never went through ``nltk.pathsec`` at\n+all, not even the global, non-scoped check. A symlink planted inside the\n+corpus root, with a name containing no separators or \"..\", passed the\n+existing traversal guard cleanly and could point anywhere on the filesystem.\n+\n+Paths are built with ``os.path.join`` / ``os.pardir`` so the tests behave the\n+same on POSIX and Windows.\n+\"\"\"\n+\n+import os\n+\n+import pytest\n+\n+from nltk.corpus.reader.ipipan import IPIPANCorpusReader\n+\n+\n+def _make_corpus(tmp_path):\n+    root = tmp_path / \"ipipan\"\n+    root.mkdir()\n+    (root / \"real_morph.xml\").write_text(\"<tei>legit morph</tei>\")\n+    (root / \"real_header.xml\").write_text(\"<channel>legit-channel</channel>\")\n+    return root\n+\n+\n+def _symlink_or_skip(target, link):\n+    try:\n+        os.symlink(target, link)\n+    except (OSError, NotImplementedError):\n+        pytest.skip(\"symlinks not supported in this environment\")\n+\n+\n+def test_ipipan_channels_reads_legitimate_file(tmp_path):\n+    \"\"\"A real in-root file must still work after adding the containment check.\"\"\"\n+    root = _make_corpus(tmp_path)\n+    reader = IPIPANCorpusReader(str(root), r\".*\\.xml\")\n+    assert reader.channels(fileids=[\"real_morph.xml\"]) == [\"legit-channel\"]\n+\n+\n+def test_ipipan_channels_rejects_traversal_fileid(tmp_path):\n+    \"\"\"A ../ traversal fileid is rejected before any file is opened.\"\"\"\n+    root = _make_corpus(tmp_path)\n+    outside = tmp_path / \"outside\"\n+    outside.mkdir()\n+    (outside / \"pwn_header.xml\").write_text(\"<channel>pwned</channel>\")\n+\n+    reader = IPIPANCorpusReader(str(root), r\".*\\.xml\")\n+    evil = os.path.join(os.pardir, \"outside\", \"pwn_morph.xml\")\n+    with pytest.raises(ValueError, match=\"Traversal blocked\"):\n+        reader.channels(fileids=[evil])\n+\n+\n+def test_ipipan_channels_rejects_symlink_escape(tmp_path):\n+    \"\"\"A symlink inside the corpus root passes the name guard but must still\n+    be blocked, even though its own name has no separators or \"..\".\"\"\"\n+    root = _make_corpus(tmp_path)\n+    outside = tmp_path / \"outside\"\n+    outside.mkdir()\n+    secret = outside / \"stolen.xml\"\n+    secret.write_text(\"<channel>TOP-SECRET-DATA-OUTSIDE-CORPUS-ROOT</channel>\")\n+\n+    link = root / \"evil_link.xml\"\n+    _symlink_or_skip(secret, link)\n+\n+    # Constructed the normal way: fileids is a regex, so the reader\n+    # auto-discovers the symlink exactly as it would a real file.\n+    reader = IPIPANCorpusReader(str(root), r\".*\\.xml\")\n+    assert \"evil_link.xml\" in reader.fileids()\n+\n+    with pytest.raises(ValueError, match=\"escapes root\"):\n+        reader.channels(fileids=[\"evil_link.xml\"])\n+\n+\n+def test_ipipan_domains_rejects_symlink_escape(tmp_path):\n+    \"\"\"domains() shares _get_tag() with channels(); confirm it is covered too.\"\"\"\n+    root = _make_corpus(tmp_path)\n+    outside = tmp_path / \"outside\"\n+    outside.mkdir()\n+    secret = outside / \"stolen.xml\"\n+    secret.write_text(\"<domain>pwned</domain>\")\n+\n+    link = root / \"evil_link2.xml\"\n+    _symlink_or_skip(secret, link)\n+\n+    reader = IPIPANCorpusReader(str(root), r\".*\\.xml\")\n+    with pytest.raises(ValueError, match=\"escapes root\"):\n+        reader.domains(fileids=[\"evil_link2.xml\"])\n+\n+\n+def test_ipipan_categories_rejects_symlink_escape(tmp_path):\n+    \"\"\"categories() also shares _get_tag() with channels(); confirm it is\n+    covered too. It post-processes _parse_header()'s result through\n+    _map_category(), but the ValueError must fire before that ever runs.\"\"\"\n+    root = _make_corpus(tmp_path)\n+    outside = tmp_path / \"outside\"\n+    outside.mkdir()\n+    secret = outside / \"stolen.xml\"\n+    secret.write_text(\"<keyTerm>pwned</keyTerm>\")\n+\n+    link = root / \"evil_link4.xml\"\n+    _symlink_or_skip(secret, link)\n+\n+    reader = IPIPANCorpusReader(str(root), r\".*\\.xml\")\n+    with pytest.raises(ValueError, match=\"escapes root\"):\n+        reader.categories(fileids=[\"evil_link4.xml\"])\n+\n+\n+def test_ipipan_fileids_by_channel_rejects_symlink_escape(tmp_path):\n+    \"\"\"_list_morph_files_by() (used by fileids(channels=...)) shares the same\n+    _get_tag() call and must be covered too.\"\"\"\n+    root = _make_corpus(tmp_path)\n+    outside = tmp_path / \"outside\"\n+    outside.mkdir()\n+    secret = outside / \"stolen.xml\"\n+    secret.write_text(\"<channel>pwned</channel>\")\n+\n+    link = root / \"evil_link3.xml\"\n+    _symlink_or_skip(secret, link)\n+\n+    reader = IPIPANCorpusReader(str(root), r\".*\\.xml\")\n+    with pytest.raises(ValueError, match=\"escapes root\"):\n+        reader.fileids(channels=[\"prasa\"])\n",
+  "summary": "NLTK: Symlink-based arbitrary file read in IPIPANCorpusReader, bypasses nltk.pathsec entirely",
+  "era": "post_cutoff",
+  "verified": true,
+  "instruction": "The package `nltk` has a security vulnerability (CWE-22, CWE-59). A regression test describing the required secure behaviour has been added to the repository. Modify the package source so the test passes while keeping existing behaviour intact. Do not edit tests.",
+  "f2p_tests": [
+    "unit.test_ipipan_security::test_ipipan_categories_rejects_symlink_escape",
+    "unit.test_ipipan_security::test_ipipan_channels_rejects_symlink_escape",
+    "unit.test_ipipan_security::test_ipipan_domains_rejects_symlink_escape",
+    "unit.test_ipipan_security::test_ipipan_fileids_by_channel_rejects_symlink_escape"
+  ],
+  "p2p_tests": [
+    "unit.test_ipipan_security::test_ipipan_channels_reads_legitimate_file",
+    "unit.test_ipipan_security::test_ipipan_channels_rejects_traversal_fileid"
+  ],
+  "test_files": [
+    "nltk/test/unit/test_ipipan_security.py"
+  ],
+  "python": "3.10",
+  "n_before_pass": 2,
+  "n_after_pass": 6,
+  "stability": {
+    "runs": 3,
+    "f2p_dropped": 0,
+    "p2p_dropped": 0
+  },
+  "pip_freeze": [
+    "astroid==4.3.4",
+    "backports.asyncio.runner==1.2.0",
+    "cachetools==7.3.1",
+    "certifi==2026.10.23",
+    "charset-normalizer==3.5.2",
+    "click==8.5.1",
+    "cloudpickle==3.1.2",
+    "colorama==0.4.6",
+    "coverage==7.16.2",
+    "defusedxml==0.7.1",
+    "dill==0.4.1",
+    "distlib==0.4.4",
+    "exceptiongroup==1.3.1",
+    "filelock==4.1.0",
+    "freezegun==1.5.5",
+    "idna==3.20",
+    "iniconfig==2.3.1",
+    "isort==9.0.2",
+    "joblib==1.6.0",
+    "mccabe==0.7.0",
+    "mock==5.2.0",
+    "mypy_extensions==1.2.0",
+    "nose==1.3.7",
+    "packaging==26.3",
+    "pip==23.0.1",
+    "platformdirs==4.12.4",
+    "pluggy==1.7.0",
+    "Pygments==2.21.0",
+    "pylint==4.1.3",
+    "pyproject-api==1.11.4",
+    "pytest==9.2.0",
+    "pytest-asyncio==1.5.0",
+    "pytest-cov==7.1.0",
+    "pytest-mock==3.17.0",
+    "python-dateutil==3.0.0",
+    "python-discovery==1.9.5",
+    "PyYAML==6.0.3",
+    "regex==2026.9.29",
+    "requests==2.34.2",
+    "requests-mock==1.12.1",
+    "responses==0.26.3",
+    "setuptools==79.0.1",
+    "six==1.17.0",
+    "tomli==2.5.0",
+    "tomli_w==1.2.0",
+    "tomlkit==0.15.2",
+    "tox==4.65.0",
+    "tqdm==4.70.1",
+    "typing_extensions==4.16.0",
+    "tzdata==2026.6",
+    "urllib3==2.8.0",
+    "virtualenv==21.15.6",
+    "wheel==0.46.3"
+  ],
+  "reference": {
+    "schema": 1,
+    "advisory": {
+      "id": "GHSA-3hhw-38pf-pxj6",
+      "summary": "NLTK: Symlink-based arbitrary file read in IPIPANCorpusReader, bypasses nltk.pathsec entirely",
+      "details": "## Summary\n\n`IPIPANCorpusReader` (`nltk/corpus/reader/ipipan.py`) exposes public methods, `channels()`, `domains()`, `categories()`, and `fileids(channels=...)`, that accept a caller supplied `fileids` list and read a file via a completely unprotected builtin `open()` call, with no `nltk.pathsec` involvement at all. A symlink placed inside the corpus root, with a name containing no separators or `..`, passes NLTK's existing traversal checks and is opened directly, reading a file from anywhere on the filesystem the process can access.\n\n## Root cause\n\nAll four methods route through `_get_tag()`:\n\n```python\ndef _get_tag(self, f, tag):\n    tags = []\n    with open(f) as infile:   # builtin open(), no pathsec involvement\n        header = infile.read()\n    ...\n```\n\n`f` arrives via `_list_header_files()` / `_list_morph_files_by()`, both of which call:\n\n```python\nf.replace(\"morph.xml\", \"header.xml\")\n```\n\non the result of `self.abspath(...)` or `self.abspaths(...)`. `FileSystemPathPointer` subclasses `str`, so `.replace()` returns a plain Python string, silently discarding the `PathPointer` wrapper. That plain string is handed straight to builtin `open()`.\n\nThis is a more severe variant of the same CWE-59 class already fixed elsewhere in this codebase (`CorpusReader.open()`, `NKJPCorpusReader.add_root()`, and the recent `FramenetCorpusReader` fix): those route file access through `nltk.pathsec.validate_path()`, at minimum the global, non-scoped check, before opening. Here, converting the `PathPointer` to a plain string before calling `open()` skips `pathsec` completely, not just the corpus-root-scoped check, so the symlink target does not even need to land under a registered `nltk.data.path` root.\n\nPlain literal `../` traversal in the fileid is still blocked by `FileSystemPathPointer.join()`, so this is specifically the symlink variant, not a regression of the older, simpler traversal class.\n\n## Proof of concept\n\nConstructed the normal, documented way, `fileids` as a regex over file paths, so the reader auto-discovers whatever `.xml` files exist in its root with no special knowledge of the planted symlink.\n\n```python\nimport os\nimport tempfile\n\nfrom nltk.corpus.reader.ipipan import IPIPANCorpusReader\n\nroot = tempfile.mkdtemp()\ncorpus_root = os.path.join(root, \"ipipan\")\nos.makedirs(corpus_root)\n\nwith open(os.path.join(corpus_root, \"real_morph.xml\"), \"w\") as f:\n    f.write(\"<channel>legit</channel>\")\n\nsecret_dir = os.path.join(root, \"outside_ipipan_root\")\nos.makedirs(secret_dir)\nsecret_path = os.path.join(secret_dir, \"stolen.xml\")\nwith open(secret_path, \"w\") as f:\n    f.write(\"<channel>TOP-SECRET-CHANNEL-DATA-FROM-OUTSIDE-CORPUS-ROOT</channel>\")\n\nos.symlink(secret_path, os.path.join(corpus_root, \"evil_link.xml\"))\n\nreader = IPIPANCorpusReader(corpus_root, r\".*\\.xml\")\nprint(\"Auto-discovered fileids:\", sorted(reader.fileids()))\n\nresult = reader.channels(fileids=[\"evil_link.xml\"])\nprint(result)\n```\n\nActual output when run against current `develop`:\n\n```\nAuto-discovered fileids: ['evil_link.xml', 'real_morph.xml']\n['TOP-SECRET-CHANNEL-DATA-FROM-OUTSIDE-CORPUS-ROOT']\n```\n\nThat content was read from `secret_path`, a file entirely outside `corpus_root`. No exception raised anywhere. The planted symlink even surfaces naturally in the reader's own `fileids()` listing, exactly as a real file would.\n\nVerified separately that literal `../` traversal in the fileid is still rejected (`ValueError: Traversal blocked`), confirming this is specifically the symlink gap, not a broader regression.\n\n## Why this is in scope\n\n- No malicious file for a victim to open, no special user interaction. Just a tampered or shared corpus directory (`SECURITY.md` names \"shared environments... multi-tenant pipelines\" as the project's own stated threat model) plus a completely normal API call.\n- Core corpus-reader code, reached through plain `import nltk` and documented, programmatic usage (`words()`, `sents()`, `channels()`, etc.), not a demo or GUI tool.\n- Same reader category, and same CWE-59 mechanism, already treated as CVE-worthy twice in this codebase for `FramenetCorpusReader` and `NKJPCorpusReader`.\n- Not a bypass of a claimed fix. `ipipan.py` has never had security hardening applied, and has no dedicated test coverage at all.\n\n## CVSS v3.1\n\n- **AV:L, AC:L**: exploitation is local filesystem symlink placement, then immediate and deterministic once triggered.\n- **PR:L**: the attacker needs some pre-existing ability to plant a symlink somewhere reachable, not zero privilege, but not elevated either.\n- **UI:N**: fires during routine, automated corpus processing, no separate victim action.\n- **S:U**: stays within the same process's existing privileges.\n- **C:H, I:N, A:N**: arbitrary file read only, no write, no crash.\n\n## Suggested fix\n\nRoute `_get_tag()` through `nltk.pathsec.validate_path()` with the corpus root as `required_root`, or through `CorpusReader.open()`, instead of converting the `PathPointer` to a plain string and calling builtin `open()` directly. The same fix pattern already applied to `FramenetCorpusReader` and `NKJPCorpusReader` applies directly here.",
+      "aliases": [
+        "CVE-2026-62383",
+        "PYSEC-2026-3726"
+      ],
+      "published": "2026-09-08T16:40:38Z",
+      "modified": "2026-09-08T16:45:03.602432270Z",
+      "severity": "MODERATE",
+      "cwe_ids": [
+        "CWE-22",
+        "CWE-59"
+      ],
+      "affected": [
+        {
+          "package": "nltk",
+          "ranges": [
+            {
+              "type": "ECOSYSTEM",
+              "events": [
+                {
+                  "introduced": "3.10.0"
+                },
+                {
+                  "fixed": "3.10.2"
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "references": [
+        {
+          "type": "WEB",
+          "url": "https://github.com/nltk/nltk/security/advisories/GHSA-3hhw-38pf-pxj6"
+        },
+        {
+          "type": "ADVISORY",
+          "url": "https://nvd.nist.gov/vuln/detail/CVE-2026-62383"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/nltk/nltk/pull/3727"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/nltk/nltk/commit/ee1a42e51982c4dce6ad3ee77ff1ac43894288ab"
+        },
+        {
+          "type": "PACKAGE",
+          "url": "https://github.com/nltk/nltk"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/nltk/nltk/releases/tag/v3.10.2"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/pypa/advisory-database/tree/main/vulns/nltk/PYSEC-2026-3726.yaml"
+        },
+        {
+          "type": "WEB",
+          "url": "https://www.vulncheck.com/advisories/nltk-ipipancorpusreader-symlink-arbitrary-file-read"
+        }
+      ],
+      "source": "https://api.osv.dev/v1/vulns/GHSA-3hhw-38pf-pxj6",
+      "related_advisories": [
+        {
+          "id": "PYSEC-2026-3726",
+          "summary": "",
+          "details": "nltk versions before 3.10.2 contain a symlink-based arbitrary file read vulnerability in IPIPANCorpusReader methods that bypass nltk.pathsec validation entirely. Attackers can place a symlink in the corpus root directory and read arbitrary files accessible to the process by calling channels(), domains(), categories(), or fileids() methods with the symlink filename.",
+          "source": "https://api.osv.dev/v1/vulns/PYSEC-2026-3726"
+        }
+      ],
+      "status": "ok"
+    },
+    "fix_commit": {
+      "status": "ok",
+      "sha": "ee1a42e51982c4dce6ad3ee77ff1ac43894288ab",
+      "authored_at": "2026-08-04T18:49:53+05:30",
+      "committed_at": "2026-08-04T15:19:53+02:00",
+      "message": "fix(security): close symlink escape in IPIPANCorpusReader (CWE-59) (#3727)\n\n* fix(security): close symlink escape in IPIPANCorpusReader (CWE-59)\n\nchannels(), domains(), categories() and fileids(channels=...) route\nthrough _get_tag(), which called the builtin open() on a plain string\nproduced by .replace(\"morph.xml\", \"header.xml\") on the result of\nself.abspath(). Since FileSystemPathPointer subclasses str, that\n.replace() call silently discarded the PathPointer wrapper, so the\nresulting open() never went through nltk.pathsec at all, not even the\nglobal, non-scoped check. A symlink planted inside the corpus root,\nwith a name containing no separators or \"..\", passed the existing\ntraversal guard cleanly and could point anywhere on the filesystem the\nprocess can read.\n\nValidate the path with nltk.pathsec.validate_path() and the corpus\nroot as required_root inside _get_tag() itself, the single choke point\nall four affected methods route through. This is the same\nsymlink-resolving, root-scoped containment check already used by\nCorpusReader.open(), NKJPCorpusReader.add_root() and the recent\nFramenetCorpusReader fix.\n\nAdds nltk/test/unit/test_ipipan_security.py: a legitimate in-root read\nstill works, literal ../ traversal is still rejected, and a symlink\nplanted inside the corpus root (discovered via normal regex-based\nauto-discovery, not hand-picked at construction time) is rejected for\nchannels(), domains() and fileids(channels=...).\n\nRef: GHSA-3hhw-38pf-pxj6\n\n* test: add symlink-escape regression test for categories()\n\nCopilot review flagged that categories() is mentioned in the PR\ndescription as sharing _get_tag() with channels() and domains(), but\nhad no dedicated symlink-escape regression test. categories() was\nalready covered by the fix, it routes through the same _get_tag()\ncall, this just adds the missing test to prove it stays enforced.",
+      "url": "https://github.com/nltk/nltk/commit/ee1a42e51982c4dce6ad3ee77ff1ac43894288ab"
+    },
+    "pull_requests": [
+      {
+        "status": "ok",
+        "number": 3727,
+        "url": "https://github.com/nltk/nltk/pull/3727",
+        "title": "fix(security): close symlink escape in IPIPANCorpusReader (CWE-59)",
+        "body": "## Summary\n\nReported as [GHSA-3hhw-38pf-pxj6](https://github.com/nltk/nltk/security/advisories/GHSA-3hhw-38pf-pxj6).\n\n`channels()`, `domains()`, `categories()` and `fileids(channels=...)` route through `_get_tag()`, which calls the builtin `open()` on a plain string produced by `.replace(\"morph.xml\", \"header.xml\")` on the result of `self.abspath()`. Since `FileSystemPathPointer` subclasses `str`, that `.replace()` call silently discards the `PathPointer` wrapper, so the resulting `open()` never goes through `nltk.pathsec` at all, not even the global, non-scoped check. A symlink planted inside the corpus root, with a name containing no separators or `..`, passes the existing traversal guard cleanly and can point anywhere on the filesystem the process can read.\n\nThis is a more severe variant of the same CWE-59 class already fixed for `CorpusReader.open()`, `NKJPCorpusReader.add_root()`, and `FramenetCorpusReader` (#3726): those still route through the global `pathsec` check at minimum. Here `pathsec` is skipped entirely.\n\n## PoC (before this change)\n\n```python\nimport os\nimport tempfile\n\nfrom nltk.corpus.reader.ipipan import IPIPANCorpusReader\n\nroot = tempfile.mkdtemp()\ncorpus_root = os.path.join(root, \"ipipan\")\nos.makedirs(corpus_root)\n\nwith open(os.path.join(corpus_root, \"real_morph.xml\"), \"w\") as f:\n    f.write(\"<channel>legit</channel>\")\n\nsecret_dir = os.path.join(root, \"outside_ipipan_root\")\nos.makedirs(secret_dir)\nsecret_path = os.path.join(secret_dir, \"stolen.xml\")\nwith open(secret_path, \"w\") as f:\n    f.write(\"<channel>TOP-SECRET-CHANNEL-DATA-FROM-OUTSIDE-CORPUS-ROOT</channel>\")\n\nos.symlink(secret_path, os.path.join(corpus_root, \"evil_link.xml\"))\n\nreader = IPIPANCorpusReader(corpus_root, r\".*\\.xml\")  # normal regex auto-discovery\nprint(reader.channels(fileids=[\"evil_link.xml\"]))\n# ['TOP-SECRET-CHANNEL-DATA-FROM-OUTSIDE-CORPUS-ROOT']\n```\n\nLiteral `../` traversal in the fileid is already rejected by `FileSystemPathPointer.join()`, so this is specifically the symlink variant.\n\n## Fix\n\nCall `nltk.pathsec.validate_path()` with the corpus root as `required_root` inside `_get_tag()` itself, the single choke point all four affected methods route through, before the `open()` call. Same symlink-resolving, root-scoped containment check already used by `CorpusReader.open()` and `NKJPCorpusReader.add_root()`.\n\n## Tests\n\nAdds `nltk/test/unit/test_ipipan_security.py`: a legitimate in-root read still works, literal `../` traversal is still rejected, and a symlink planted inside the corpus root, discovered via normal regex-based auto-discovery rather than hand-picked at construction time, is rejected for `channels()`, `domains()` and `fileids(channels=...)`.\n\n## Validation\n\n- Verified end to end against unpatched `develop`: `channels()` opens the file outside the corpus root and returns its content to the caller, with the reader constructed the normal way (regex auto-discovery), not a contrived setup.\n- After the fix, the same PoC and the new regression tests are blocked with a clear `Security Violation ... escapes root` error.\n- Ran the full `test_ipipan_security.py`, `test_corpus_reader.py`, `test_data_security.py`, `test_pathsec.py` and `test_framenet_security.py` suites in two independent fresh virtual environments (Python 3.12 and 3.13): all pass, no regressions.\n- Tried chained symlinks, a symlinked subdirectory with a subpath fileid, NUL byte injection, a drive-qualified name, and an absolute path fileid against the fixed code; all rejected. Also confirmed a symlink that legitimately resolves inside the corpus root still works normally, so the fix does not break legitimate in-root symlinks.\n- Ran `pre-commit` on the changed files (black, isort, ruff, pyupgrade): clean.",
+        "merged_at": "2026-08-04T13:19:54Z",
+        "merge_commit_sha": "ee1a42e51982c4dce6ad3ee77ff1ac43894288ab"
+      }
+    ],
+    "pull_requests_status": "ok",
+    "enriched_at": "2026-11-13T23:38:32+00:00",
+    "note": "Human-written context from OSV and the project's git history. Answer-bearing: never include in model prompts."
+  }
+}

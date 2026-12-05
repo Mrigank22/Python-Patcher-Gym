@@ -1,0 +1,262 @@
+{
+  "id": "GHSA-3hv7-mjh2-fv65",
+  "aliases": [
+    "CVE-2026-103261"
+  ],
+  "cwes": [
+    "CWE-770"
+  ],
+  "severity": "MODERATE",
+  "package": "tornado",
+  "repo": {
+    "owner": "tornadoweb",
+    "name": "tornado",
+    "url": "https://github.com/tornadoweb/tornado"
+  },
+  "base_commit": "b798f8322a15ba8b6ef725d698d1037024139714",
+  "fix_commit": "03945136ea9746eccf61caf88edae39642e59c93",
+  "python_requires": ">= 3.9",
+  "changed_source_files": [
+    "tornado/httputil.py"
+  ],
+  "changed_test_files": [
+    "tornado/test/httputil_test.py"
+  ],
+  "source_patch": "diff --git a/tornado/httputil.py b/tornado/httputil.py\nindex b80c796..6a5db23 100644\n--- a/tornado/httputil.py\n+++ b/tornado/httputil.py\n@@ -550,7 +550,19 @@ class HTTPServerRequest:\n \n         if uri is not None:\n             self.path, sep, self.query = uri.partition(\"?\")\n-        self.arguments = parse_qs_bytes(self.query, keep_blank_values=True)\n+        try:\n+            self.arguments = parse_qs_bytes(\n+                self.query,\n+                keep_blank_values=True,\n+                # The query string is bounded by max_header_size, but parsing\n+                # is expensive enough per field to be worth limiting. Use the\n+                # same limit as a urlencoded body. This reads the global\n+                # config because HTTPServerRequest has no access to the\n+                # per-connection configuration; see set_parse_body_config.\n+                max_num_fields=_DEFAULT_PARSE_BODY_CONFIG.urlencoded.max_arguments,\n+            )\n+        except Exception as e:\n+            raise HTTPInputError(\"Invalid query string: %s\" % e) from e\n         self.query_arguments = copy.deepcopy(self.arguments)\n         self.body_arguments = {}  # type: Dict[str, List[bytes]]\n \n",
+  "test_patch": "diff --git a/tornado/test/httputil_test.py b/tornado/test/httputil_test.py\nindex afb1587..0e9d5c4 100644\n--- a/tornado/test/httputil_test.py\n+++ b/tornado/test/httputil_test.py\n@@ -11,6 +11,7 @@ from tornado.httputil import (\n     HTTPInputError,\n     HTTPFile,\n     ParseMultipartConfig,\n+    _DEFAULT_PARSE_BODY_CONFIG,\n )\n from tornado.escape import utf8, native_str\n from tornado.log import gen_log\n@@ -658,6 +659,20 @@ class HTTPServerRequestTest(unittest.TestCase):\n         )\n         self.assertNotIn(\"Canary\", repr(request))\n \n+    def test_query_arguments_within_limit(self):\n+        n = _DEFAULT_PARSE_BODY_CONFIG.urlencoded.max_arguments\n+        request = HTTPServerRequest(uri=\"/?\" + \"&\".join(\"a=%d\" % i for i in range(n)))\n+        self.assertEqual(len(request.arguments[\"a\"]), n)\n+\n+    def test_max_query_arguments(self):\n+        # The query string is subject to the same limit on the number of\n+        # arguments as a urlencoded body: parsing is superlinear enough in\n+        # the number of fields to be worth bounding.\n+        n = _DEFAULT_PARSE_BODY_CONFIG.urlencoded.max_arguments + 1\n+        with self.assertRaises(HTTPInputError) as cm:\n+            HTTPServerRequest(uri=\"/?\" + \"&\".join(\"a=%d\" % i for i in range(n)))\n+        self.assertIn(\"Max number of fields exceeded\", str(cm.exception))\n+\n \n class ParseRequestStartLineTest(unittest.TestCase):\n     METHOD = \"GET\"\n",
+  "summary": "Tornado: Unbounded query-string argument count allows event-loop-stalling DoS",
+  "era": "post_cutoff",
+  "verified": true,
+  "instruction": "The package `tornado` has a security vulnerability (CWE-770). A regression test describing the required secure behaviour has been added to the repository. Modify the package source so the test passes while keeping existing behaviour intact. Do not edit tests.",
+  "f2p_tests": [
+    "tornado.test.httputil_test.HTTPServerRequestTest::test_max_query_arguments"
+  ],
+  "p2p_tests": [
+    "tornado.test.httputil_test.FormatTimestampTest::test_other_aware_datetime",
+    "tornado.test.httputil_test.FormatTimestampTest::test_struct_time",
+    "tornado.test.httputil_test.FormatTimestampTest::test_time_tuple",
+    "tornado.test.httputil_test.FormatTimestampTest::test_unix_time_float",
+    "tornado.test.httputil_test.FormatTimestampTest::test_unix_time_int",
+    "tornado.test.httputil_test.FormatTimestampTest::test_utc_aware_datetime",
+    "tornado.test.httputil_test.FormatTimestampTest::test_utc_naive_datetime",
+    "tornado.test.httputil_test.FormatTimestampTest::test_utc_naive_datetime_deprecated",
+    "tornado.test.httputil_test.HTTPHeadersTest::test_continuation",
+    "tornado.test.httputil_test.HTTPHeadersTest::test_copy",
+    "tornado.test.httputil_test.HTTPHeadersTest::test_forbidden_ascii_characters",
+    "tornado.test.httputil_test.HTTPHeadersTest::test_invalid_header_names",
+    "tornado.test.httputil_test.HTTPHeadersTest::test_linear_performance",
+    "tornado.test.httputil_test.HTTPHeadersTest::test_multi_line",
+    "tornado.test.httputil_test.HTTPHeadersTest::test_optional_cr",
+    "tornado.test.httputil_test.HTTPHeadersTest::test_pickle_roundtrip",
+    "tornado.test.httputil_test.HTTPHeadersTest::test_setdefault",
+    "tornado.test.httputil_test.HTTPHeadersTest::test_string",
+    "tornado.test.httputil_test.HTTPHeadersTest::test_unicode_newlines",
+    "tornado.test.httputil_test.HTTPHeadersTest::test_unicode_whitespace",
+    "tornado.test.httputil_test.HTTPServerRequestTest::test_body_is_a_byte_string",
+    "tornado.test.httputil_test.HTTPServerRequestTest::test_default_constructor",
+    "tornado.test.httputil_test.HTTPServerRequestTest::test_query_arguments_within_limit",
+    "tornado.test.httputil_test.HTTPServerRequestTest::test_repr_does_not_contain_headers",
+    "tornado.test.httputil_test.MultipartFormDataTest::test_boundary_starts_and_ends_with_quotes",
+    "tornado.test.httputil_test.MultipartFormDataTest::test_content_disposition_header_without_name_parameter",
+    "tornado.test.httputil_test.MultipartFormDataTest::test_data_after_final_boundary",
+    "tornado.test.httputil_test.MultipartFormDataTest::test_disposition_param_linear_performance",
+    "tornado.test.httputil_test.MultipartFormDataTest::test_file_upload",
+    "tornado.test.httputil_test.MultipartFormDataTest::test_invalid_chars",
+    "tornado.test.httputil_test.MultipartFormDataTest::test_invalid_content_disposition",
+    "tornado.test.httputil_test.MultipartFormDataTest::test_line_does_not_end_with_correct_line_break",
+    "tornado.test.httputil_test.MultipartFormDataTest::test_missing_headers",
+    "tornado.test.httputil_test.MultipartFormDataTest::test_multipart_config",
+    "tornado.test.httputil_test.MultipartFormDataTest::test_non_ascii_filename_raw",
+    "tornado.test.httputil_test.MultipartFormDataTest::test_non_ascii_filename_rfc5987",
+    "tornado.test.httputil_test.MultipartFormDataTest::test_special_filenames",
+    "tornado.test.httputil_test.MultipartFormDataTest::test_unquoted_names",
+    "tornado.test.httputil_test.ParseCookieTest::test_cookie_edgecases",
+    "tornado.test.httputil_test.ParseCookieTest::test_invalid_cookies",
+    "tornado.test.httputil_test.ParseCookieTest::test_python_cookies",
+    "tornado.test.httputil_test.ParseCookieTest::test_unquote",
+    "tornado.test.httputil_test.ParseCookieTest::test_unquote_large",
+    "tornado.test.httputil_test.ParseRequestStartLineTest::test_parse_request_start_line",
+    "tornado.test.httputil_test.QsParseTest::test_parsing",
+    "tornado.test.httputil_test.TestUrlConcat::test_url_concat_dict_params",
+    "tornado.test.httputil_test.TestUrlConcat::test_url_concat_encode_args",
+    "tornado.test.httputil_test.TestUrlConcat::test_url_concat_mult_params",
+    "tornado.test.httputil_test.TestUrlConcat::test_url_concat_multi_same_params",
+    "tornado.test.httputil_test.TestUrlConcat::test_url_concat_multi_same_query_params",
+    "tornado.test.httputil_test.TestUrlConcat::test_url_concat_no_params",
+    "tornado.test.httputil_test.TestUrlConcat::test_url_concat_no_query_params",
+    "tornado.test.httputil_test.TestUrlConcat::test_url_concat_none_params",
+    "tornado.test.httputil_test.TestUrlConcat::test_url_concat_q_with_no_trailing_amp",
+    "tornado.test.httputil_test.TestUrlConcat::test_url_concat_trailing_amp",
+    "tornado.test.httputil_test.TestUrlConcat::test_url_concat_trailing_q",
+    "tornado.test.httputil_test.TestUrlConcat::test_url_concat_with_frag",
+    "tornado.test.httputil_test.UrlEncodedDataTest::test_max_arguments",
+    "tornado.test.httputil_test.UrlEncodedDataTest::test_urlencoded_data"
+  ],
+  "test_files": [
+    "tornado/test/httputil_test.py"
+  ],
+  "python": "3.9",
+  "n_before_pass": 59,
+  "n_after_pass": 60,
+  "stability": {
+    "runs": 3,
+    "f2p_dropped": 0,
+    "p2p_dropped": 0
+  },
+  "pip_freeze": [
+    "alabaster==0.7.16",
+    "Babel==2.15.0",
+    "backports.asyncio.runner==1.2.0",
+    "black==24.4.2",
+    "build==1.2.1",
+    "cachetools==5.5.2",
+    "certifi==2024.7.4",
+    "chardet==5.2.0",
+    "charset-normalizer==3.3.2",
+    "click==8.1.7",
+    "colorama==0.4.6",
+    "distlib==0.3.8",
+    "docutils==0.20.1",
+    "exceptiongroup==1.3.1",
+    "filelock==3.18.0",
+    "flake8==7.0.0",
+    "freezegun==1.5.5",
+    "idna==3.7",
+    "imagesize==1.4.1",
+    "importlib_metadata==8.7.1",
+    "iniconfig==2.1.0",
+    "Jinja2==3.1.6",
+    "MarkupSafe==2.1.5",
+    "mccabe==0.7.0",
+    "mock==5.2.0",
+    "mypy==1.10.0",
+    "mypy-extensions==1.0.0",
+    "nose==1.3.7",
+    "packaging==25.0",
+    "pathspec==0.12.1",
+    "pip==23.0.1",
+    "pip-tools==7.4.1",
+    "platformdirs==4.3.8",
+    "pluggy==1.5.0",
+    "pycodestyle==2.11.1",
+    "pyflakes==3.2.0",
+    "Pygments==2.18.0",
+    "pyproject-api==1.9.1",
+    "pyproject_hooks==1.1.0",
+    "pytest==8.4.2",
+    "pytest-asyncio==1.2.0",
+    "pytest-mock==3.15.1",
+    "python-dateutil==3.0.0",
+    "PyYAML==6.0.3",
+    "requests==2.32.3",
+    "requests-mock==1.12.1",
+    "responses==0.26.3",
+    "setuptools==79.0.1",
+    "six==1.17.0",
+    "snowballstemmer==2.2.0",
+    "Sphinx==7.3.7",
+    "sphinx-rtd-theme==2.0.0",
+    "sphinxcontrib-applehelp==1.0.8",
+    "sphinxcontrib-devhelp==1.0.6",
+    "sphinxcontrib-htmlhelp==2.0.5",
+    "sphinxcontrib-jquery==4.1",
+    "sphinxcontrib-jsmath==1.0.1",
+    "sphinxcontrib-qthelp==1.0.7",
+    "sphinxcontrib-serializinghtml==1.1.10",
+    "tomli==2.5.0",
+    "tox==4.26.0",
+    "types-pycurl==7.45.3.20240421",
+    "typing_extensions==4.12.2",
+    "tzdata==2026.6",
+    "urllib3==2.2.2",
+    "virtualenv==20.31.2",
+    "wheel==0.43.0",
+    "zipp==3.23.1"
+  ],
+  "reference": {
+    "schema": 1,
+    "advisory": {
+      "id": "GHSA-3hv7-mjh2-fv65",
+      "summary": "Tornado: Unbounded query-string argument count allows event-loop-stalling DoS",
+      "details": "## Summary\n\n`HTTPServerRequest.__init__` in `tornado/httputil.py` parses the URL query string via\n`parse_qs_bytes()` with no field-count limit — while the sibling POST-body parsing path\n(`parse_body_arguments`) received a `max_num_fields=1000` cap added earlier in this exact\nsame release (v6.5.8, commit `8d6363ed`), explicitly to bound parsing cost for the identical\nunderlying primitive. This leaves the query-string path with the resource-exhaustion exposure\nthe body-path fix was meant to close.\n\n**File**: `tornado/httputil.py`, line 553 (`HTTPServerRequest.__init__`)\n\n### Root Cause\n\n```python\n# tornado/httputil.py:553 (before fix)\nself.arguments = parse_qs_bytes(self.query, keep_blank_values=True)\n```\n\nCompare with the POST-body path fixed one commit earlier in the same release:\n\n```python\n# tornado/httputil.py:1038-1041\nuri_arguments = parse_qs_bytes(\n    body,\n    keep_blank_values=True,\n    max_num_fields=config.urlencoded.max_arguments,  # default 1000\n)\n```\n\nBoth call sites funnel through the same `tornado.escape.parse_qs_bytes` (a thin wrapper over\n`urllib.parse.parse_qs`), which is exactly why `max_num_fields` was added to\n`urllib.parse.parse_qsl` upstream — to let frameworks bound field count. The fix was applied\nonly to the body path; the query-string path was missed.\n\nThe request line + headers together are capped at `max_header_size` (default 65536 bytes), so\nthis is not literally unbounded, but a single ~64KB request line can carry thousands of short\n`key=value` pairs — far beyond the 1000-field limit the maintainer judged appropriate for the\nstructurally identical body case.\n\n### Attack Scenario\n\n1. Attacker sends a `GET` request whose query string is packed with thousands of short fields\n   (e.g. `k0=1&k1=1&...&k7799=1`, ~61KB), fitting comfortably under `max_header_size`. No\n   authentication, cookies, or prior state required.\n2. Tornado accepts and parses this with no field-count cap, unlike the equivalent POST-body\n   request (which is correctly rejected with 400 once >1000 fields are present).\n3. Parsing thousands of fields is CPU work performed synchronously inside Tornado's\n   single-threaded `IOLoop`. Several such requests in flight concurrently stall the event\n   loop, delaying processing of *all* other connections on that loop — not just the\n   attacker's own request.\n\n### Verification (dynamic, local reproduction against v6.5.8)\n\nRan the unmodified v6.5.8 source directly (no external dependencies needed) with a minimal\n`tornado.web.Application` on `127.0.0.1:8888`.\n\n- Identical 7800-field/~61KB payload sent as GET query string → `200 OK`; sent as POST body\n  (`application/x-www-form-urlencoded`) → `400 Bad Request` (correctly rejected by the\n  existing `max_num_fields` body-path limit). This confirms the asymmetry directly.\n- Per-request parse cost: baseline (`/?a=1`) averaged 1.86ms; the 7800-field query string\n  averaged 25.1ms (~13x).\n- Event-loop-blocking amplification (raw-socket test, isolating server-side stall from\n  client overhead): with 10 sequential baseline probe requests fired with no load, average\n  latency was 1.47ms (max 5.9ms). With 5 concurrent 61KB/7800-field requests in flight,\n  the same baseline probes averaged 13.0ms (max 118.1ms) — an **8.9x average slowdown** for\n  unrelated clients, produced by ~305KB of unauthenticated attacker traffic.\n\n### Impact\n\nAll Tornado servers/applications are affected — this triggers on every request with a query\nstring, independent of application/handler logic. An unauthenticated, unprivileged remote\nattacker can measurably degrade response times for all other clients sharing the same\n`IOLoop`, using a small amount of bandwidth and no special conditions. This is an\navailability/DoS concern; no confidentiality or integrity impact.\n\n### Recommended Fix\n\n```python\n# tornado/httputil.py — HTTPServerRequest.__init__\nif uri is not None:\n    self.path, sep, self.query = uri.partition(\"?\")\ntry:\n    self.arguments = parse_qs_bytes(\n        self.query,\n        keep_blank_values=True,\n        max_num_fields=_DEFAULT_PARSE_BODY_CONFIG.urlencoded.max_arguments,\n    )\nexcept ValueError as e:\n    raise HTTPInputError(\"Invalid query string: %s\" % e) from e\n```\n\nThis reuses the existing `ParseUrlEncodedConfig.max_arguments` default (1000) via the\nmodule's `_DEFAULT_PARSE_BODY_CONFIG`, matching the POST-body limit and honoring any global\noverride via `set_parse_body_config()`. The `try/except` is necessary because — unlike\n`parse_body_arguments`, which already wraps its call and converts `ValueError` into a clean\n`HTTPInputError`/400 — the query-string call site currently has no such handling, so without\nit, a request exceeding the limit would raise an uncaught `ValueError` instead of a clean 400.\n\nVerified: with the fix applied, requests with ≤1000 query-string fields are unaffected;\nrequests with >1000 fields are rejected with `400 Bad Request` (consistent with the POST-body\nbehavior); Tornado's own `httputil_test` and `web_test` suites (256 tests) pass unchanged.",
+      "aliases": [
+        "CVE-2026-103261"
+      ],
+      "published": "2026-09-30T23:49:25Z",
+      "modified": "2026-10-02T03:56:09.601689224Z",
+      "severity": "MODERATE",
+      "cwe_ids": [
+        "CWE-770"
+      ],
+      "affected": [
+        {
+          "package": "tornado",
+          "ranges": [
+            {
+              "type": "ECOSYSTEM",
+              "events": [
+                {
+                  "introduced": "0"
+                },
+                {
+                  "fixed": "6.5.9"
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "references": [
+        {
+          "type": "WEB",
+          "url": "https://github.com/tornadoweb/tornado/security/advisories/GHSA-3hv7-mjh2-fv65"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/tornadoweb/tornado/pull/3719"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/tornadoweb/tornado/commit/03945136ea9746eccf61caf88edae39642e59c93"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/tornadoweb/tornado/commit/8a61dd6005f42733015160f3c23a2bcffe200542"
+        },
+        {
+          "type": "PACKAGE",
+          "url": "https://github.com/tornadoweb/tornado"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/tornadoweb/tornado/releases/tag/v6.5.9"
+        }
+      ],
+      "source": "https://api.osv.dev/v1/vulns/GHSA-3hv7-mjh2-fv65",
+      "related_advisories": [],
+      "status": "ok"
+    },
+    "fix_commit": {
+      "status": "ok",
+      "sha": "03945136ea9746eccf61caf88edae39642e59c93",
+      "authored_at": "2026-09-13T03:32:19Z",
+      "committed_at": "2026-09-13T03:32:19Z",
+      "message": "httputil: Apply the argument count limit to query strings\n\nparse_body_arguments limits the number of fields in a urlencoded body\n(added in 6.5.8), but HTTPServerRequest.__init__ parsed the query string\nwith no such limit, so the same superlinear parsing cost was reachable\nthrough the request line instead of the body.\n\nMeasured on the unpatched code, a query string with 400k fields took\n3.2s of CPU to parse. In the default configuration the request line is\nbounded by max_header_size (64KB), which caps this at roughly 12,700\narguments and ~47ms per request, but that is still an order of magnitude\npast the limit the body path enforces, and applications are free to\nraise max_header_size.\n\nPass the same max_arguments limit here. Over-limit query strings now\nraise HTTPInputError, which the server already turns into a 400.\n\nThe limit is read from the global _DEFAULT_PARSE_BODY_CONFIG because\nHTTPServerRequest has no access to any per-connection configuration.\nThis is the same limitation the body path already has in practice:\n_parse_body calls parse_body_arguments without a config, so the body\nlimit is likewise only adjustable through set_parse_body_config.\n\nCo-Authored-By: Claude Opus 5 <<email>>\nClaude-Session: https://claude.ai/code/session_01JD7LUuFMdyPJB1Dwdq6fPg",
+      "url": "https://github.com/tornadoweb/tornado/commit/03945136ea9746eccf61caf88edae39642e59c93"
+    },
+    "pull_requests": [
+      {
+        "status": "ok",
+        "number": 3719,
+        "url": "https://github.com/tornadoweb/tornado/pull/3719",
+        "title": "Release 6.5.9",
+        "body": "",
+        "merged_at": "2026-09-14T17:19:46Z",
+        "merge_commit_sha": "75ef8b1cfa0e658aceb17c5a810ad1c74dc69bc7"
+      }
+    ],
+    "pull_requests_status": "ok",
+    "enriched_at": "2026-11-14T00:21:14+00:00",
+    "note": "Human-written context from OSV and the project's git history. Answer-bearing: never include in model prompts."
+  }
+}

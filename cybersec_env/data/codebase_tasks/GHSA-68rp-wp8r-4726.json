@@ -1,0 +1,298 @@
+{
+  "id": "GHSA-68rp-wp8r-4726",
+  "aliases": [
+    "CVE-2026-27205",
+    "PYSEC-2026-2151"
+  ],
+  "cwes": [
+    "CWE-524"
+  ],
+  "severity": "LOW",
+  "package": "flask",
+  "repo": {
+    "owner": "pallets",
+    "name": "flask",
+    "url": "https://github.com/pallets/flask"
+  },
+  "base_commit": "27be9338405382445a7cb01151e084559b98d602",
+  "fix_commit": "089cb86dd22bff589a4eafb7ab8e42dc357623b4",
+  "python_requires": ">=3.9",
+  "changed_source_files": [
+    "src/flask/app.py",
+    "src/flask/ctx.py",
+    "src/flask/sessions.py",
+    "src/flask/templating.py"
+  ],
+  "changed_test_files": [
+    "tests/test_basic.py"
+  ],
+  "source_patch": "diff --git a/src/flask/app.py b/src/flask/app.py\nindex c6dd783..cc326db 100644\n--- a/src/flask/app.py\n+++ b/src/flask/app.py\n@@ -1318,8 +1318,8 @@ class Flask(App):\n                 for func in reversed(self.after_request_funcs[name]):\n                     response = self.ensure_sync(func)(response)\n \n-        if not self.session_interface.is_null_session(ctx.session):\n-            self.session_interface.save_session(self, ctx.session, response)\n+        if not self.session_interface.is_null_session(ctx._session):\n+            self.session_interface.save_session(self, ctx._session, response)\n \n         return response\n \ndiff --git a/src/flask/ctx.py b/src/flask/ctx.py\nindex 222e818..5f7b1f1 100644\n--- a/src/flask/ctx.py\n+++ b/src/flask/ctx.py\n@@ -324,7 +324,7 @@ class RequestContext:\n         except HTTPException as e:\n             self.request.routing_exception = e\n         self.flashes: list[tuple[str, str]] | None = None\n-        self.session: SessionMixin | None = session\n+        self._session: SessionMixin | None = session\n         # Functions that should be executed after the request on the response\n         # object.  These will be called before the regular \"after_request\"\n         # functions.\n@@ -351,7 +351,7 @@ class RequestContext:\n             self.app,\n             environ=self.request.environ,\n             request=self.request,\n-            session=self.session,\n+            session=self._session,\n         )\n \n     def match_request(self) -> None:\n@@ -364,6 +364,16 @@ class RequestContext:\n         except HTTPException as e:\n             self.request.routing_exception = e\n \n+    @property\n+    def session(self) -> SessionMixin:\n+        \"\"\"The session data associated with this request. Not available until\n+        this context has been pushed. Accessing this property, also accessed by\n+        the :data:`~flask.session` proxy, sets :attr:`.SessionMixin.accessed`.\n+        \"\"\"\n+        assert self._session is not None, \"The session has not yet been opened.\"\n+        self._session.accessed = True\n+        return self._session\n+\n     def push(self) -> None:\n         # Before we push the request context we have to ensure that there\n         # is an application context.\n@@ -381,12 +391,12 @@ class RequestContext:\n         # This allows a custom open_session method to use the request context.\n         # Only open a new session if this is the first time the request was\n         # pushed, otherwise stream_with_context loses the session.\n-        if self.session is None:\n+        if self._session is None:\n             session_interface = self.app.session_interface\n-            self.session = session_interface.open_session(self.app, self.request)\n+            self._session = session_interface.open_session(self.app, self.request)\n \n-            if self.session is None:\n-                self.session = session_interface.make_null_session(self.app)\n+            if self._session is None:\n+                self._session = session_interface.make_null_session(self.app)\n \n         # Match the request URL after loading the session, so that the\n         # session is available in custom URL converters.\ndiff --git a/src/flask/sessions.py b/src/flask/sessions.py\nindex 1841d88..ad35770 100644\n--- a/src/flask/sessions.py\n+++ b/src/flask/sessions.py\n@@ -43,10 +43,15 @@ class SessionMixin(MutableMapping[str, t.Any]):\n     #: ``True``.\n     modified = True\n \n-    #: Some implementations can detect when session data is read or\n-    #: written and set this when that happens. The mixin default is hard\n-    #: coded to ``True``.\n-    accessed = True\n+    accessed = False\n+    \"\"\"Indicates if the session was accessed, even if it was not modified. This\n+    is set when the session object is accessed through the request context,\n+    including the global :data:`.session` proxy. A ``Vary: cookie`` header will\n+    be added if this is ``True``.\n+\n+    .. versionchanged:: 3.1.3\n+        This is tracked by the request context.\n+    \"\"\"\n \n \n class SecureCookieSession(CallbackDict[str, t.Any], SessionMixin):\n@@ -65,34 +70,15 @@ class SecureCookieSession(CallbackDict[str, t.Any], SessionMixin):\n     #: will only be written to the response if this is ``True``.\n     modified = False\n \n-    #: When data is read or written, this is set to ``True``. Used by\n-    # :class:`.SecureCookieSessionInterface` to add a ``Vary: Cookie``\n-    #: header, which allows caching proxies to cache different pages for\n-    #: different users.\n-    accessed = False\n-\n     def __init__(\n         self,\n-        initial: c.Mapping[str, t.Any] | c.Iterable[tuple[str, t.Any]] | None = None,\n+        initial: c.Mapping[str, t.Any] | None = None,\n     ) -> None:\n         def on_update(self: te.Self) -> None:\n             self.modified = True\n-            self.accessed = True\n \n         super().__init__(initial, on_update)\n \n-    def __getitem__(self, key: str) -> t.Any:\n-        self.accessed = True\n-        return super().__getitem__(key)\n-\n-    def get(self, key: str, default: t.Any = None) -> t.Any:\n-        self.accessed = True\n-        return super().get(key, default)\n-\n-    def setdefault(self, key: str, default: t.Any = None) -> t.Any:\n-        self.accessed = True\n-        return super().setdefault(key, default)\n-\n \n class NullSession(SecureCookieSession):\n     \"\"\"Class used to generate nicer error messages if sessions are not\ndiff --git a/src/flask/templating.py b/src/flask/templating.py\nindex 16d480f..c5fb5b9 100644\n--- a/src/flask/templating.py\n+++ b/src/flask/templating.py\n@@ -22,8 +22,8 @@ if t.TYPE_CHECKING:  # pragma: no cover\n \n \n def _default_template_ctx_processor() -> dict[str, t.Any]:\n-    \"\"\"Default template context processor.  Injects `request`,\n-    `session` and `g`.\n+    \"\"\"Default template context processor.  Replaces the ``request`` and ``g``\n+    proxies with their concrete objects for faster access.\n     \"\"\"\n     appctx = _cv_app.get(None)\n     reqctx = _cv_request.get(None)\n@@ -32,7 +32,8 @@ def _default_template_ctx_processor() -> dict[str, t.Any]:\n         rv[\"g\"] = appctx.g\n     if reqctx is not None:\n         rv[\"request\"] = reqctx.request\n-        rv[\"session\"] = reqctx.session\n+        # The session proxy cannot be replaced, accessing it gets\n+        # RequestContext.session, which sets session.accessed.\n     return rv\n \n \n",
+  "test_patch": "diff --git a/tests/test_basic.py b/tests/test_basic.py\nindex c372a91..4b3374e 100644\n--- a/tests/test_basic.py\n+++ b/tests/test_basic.py\n@@ -20,6 +20,8 @@ from werkzeug.routing import BuildError\n from werkzeug.routing import RequestRedirect\n \n import flask\n+from flask.globals import request_ctx\n+from flask.testing import FlaskClient\n \n require_cpython_gc = pytest.mark.skipif(\n     python_implementation() != \"CPython\",\n@@ -231,27 +233,46 @@ def test_endpoint_decorator(app, client):\n     assert client.get(\"/foo/bar\").data == b\"bar\"\n \n \n-def test_session(app, client):\n-    @app.route(\"/set\", methods=[\"POST\"])\n-    def set():\n-        assert not flask.session.accessed\n-        assert not flask.session.modified\n+def test_session_accessed(app: flask.Flask, client: FlaskClient) -> None:\n+    @app.post(\"/\")\n+    def do_set():\n         flask.session[\"value\"] = flask.request.form[\"value\"]\n-        assert flask.session.accessed\n-        assert flask.session.modified\n         return \"value set\"\n \n-    @app.route(\"/get\")\n-    def get():\n-        assert not flask.session.accessed\n-        assert not flask.session.modified\n-        v = flask.session.get(\"value\", \"None\")\n-        assert flask.session.accessed\n-        assert not flask.session.modified\n-        return v\n-\n-    assert client.post(\"/set\", data={\"value\": \"42\"}).data == b\"value set\"\n-    assert client.get(\"/get\").data == b\"42\"\n+    @app.get(\"/\")\n+    def do_get():\n+        return flask.session.get(\"value\", \"None\")\n+\n+    @app.get(\"/nothing\")\n+    def do_nothing() -> str:\n+        return \"\"\n+\n+    with client:\n+        rv = client.get(\"/nothing\")\n+        assert \"cookie\" not in rv.vary\n+        assert not request_ctx._session.accessed\n+        assert not request_ctx._session.modified\n+\n+    with client:\n+        rv = client.post(data={\"value\": \"42\"})\n+        assert rv.text == \"value set\"\n+        assert \"cookie\" in rv.vary\n+        assert request_ctx._session.accessed\n+        assert request_ctx._session.modified\n+\n+    with client:\n+        rv = client.get()\n+        assert rv.text == \"42\"\n+        assert \"cookie\" in rv.vary\n+        assert request_ctx._session.accessed\n+        assert not request_ctx._session.modified\n+\n+    with client:\n+        rv = client.get(\"/nothing\")\n+        assert rv.text == \"\"\n+        assert \"cookie\" not in rv.vary\n+        assert not request_ctx._session.accessed\n+        assert not request_ctx._session.modified\n \n \n def test_session_path(app, client):\n",
+  "summary": "Flask session does not add `Vary: Cookie` header when accessed in some ways",
+  "era": "post_cutoff",
+  "verified": true,
+  "instruction": "The package `flask` has a security vulnerability (CWE-524). A regression test describing the required secure behaviour has been added to the repository. Modify the package source so the test passes while keeping existing behaviour intact. Do not edit tests.",
+  "f2p_tests": [
+    "tests.test_basic::test_session_accessed"
+  ],
+  "p2p_tests": [
+    "tests.test_basic::test_after_request_processing",
+    "tests.test_basic::test_app_freed_on_zero_refcount",
+    "tests.test_basic::test_baseexception_error_handling",
+    "tests.test_basic::test_before_after_request_order",
+    "tests.test_basic::test_before_request_and_routing_errors",
+    "tests.test_basic::test_build_error_handler",
+    "tests.test_basic::test_build_error_handler_reraise",
+    "tests.test_basic::test_disallow_string_for_allowed_methods",
+    "tests.test_basic::test_enctype_debug_helper",
+    "tests.test_basic::test_endpoint_decorator",
+    "tests.test_basic::test_error_handler_after_processor_error",
+    "tests.test_basic::test_error_handling",
+    "tests.test_basic::test_error_handling_processing",
+    "tests.test_basic::test_errorhandler_precedence",
+    "tests.test_basic::test_exception_propagation[DEBUG]",
+    "tests.test_basic::test_exception_propagation[None]",
+    "tests.test_basic::test_exception_propagation[PROPAGATE_EXCEPTIONS]",
+    "tests.test_basic::test_exception_propagation[TESTING]",
+    "tests.test_basic::test_extended_flashing",
+    "tests.test_basic::test_flashes",
+    "tests.test_basic::test_g_iteration_protocol",
+    "tests.test_basic::test_get_method_on_g",
+    "tests.test_basic::test_http_error_subclass_handling",
+    "tests.test_basic::test_inject_blueprint_url_defaults",
+    "tests.test_basic::test_json_dump_dataclass",
+    "tests.test_basic::test_jsonify_args_and_kwargs_check",
+    "tests.test_basic::test_jsonify_mimetype",
+    "tests.test_basic::test_jsonify_no_prettyprint[False]",
+    "tests.test_basic::test_jsonify_no_prettyprint[True]",
+    "tests.test_basic::test_make_response",
+    "tests.test_basic::test_make_response_with_response_instance",
+    "tests.test_basic::test_max_cookie_size",
+    "tests.test_basic::test_method_route[delete]",
+    "tests.test_basic::test_method_route[get]",
+    "tests.test_basic::test_method_route[patch]",
+    "tests.test_basic::test_method_route[post]",
+    "tests.test_basic::test_method_route[put]",
+    "tests.test_basic::test_method_route_no_methods",
+    "tests.test_basic::test_missing_session",
+    "tests.test_basic::test_multi_route_class_views",
+    "tests.test_basic::test_multi_route_rules",
+    "tests.test_basic::test_no_setup_after_first_request",
+    "tests.test_basic::test_nonascii_pathinfo",
+    "tests.test_basic::test_options_on_multiple_rules",
+    "tests.test_basic::test_options_work",
+    "tests.test_basic::test_provide_automatic_options_attr",
+    "tests.test_basic::test_provide_automatic_options_kwarg",
+    "tests.test_basic::test_request_dispatching",
+    "tests.test_basic::test_request_locals",
+    "tests.test_basic::test_request_preprocessing_early_return",
+    "tests.test_basic::test_request_processing",
+    "tests.test_basic::test_response_type_errors",
+    "tests.test_basic::test_response_types",
+    "tests.test_basic::test_route_decorator_custom_endpoint",
+    "tests.test_basic::test_routing_redirect_debugging",
+    "tests.test_basic::test_run_defaults",
+    "tests.test_basic::test_run_from_config[None-80-pocoo.org:8080-pocoo.org-80]",
+    "tests.test_basic::test_run_from_config[None-None-localhost:0-localhost-0]",
+    "tests.test_basic::test_run_from_config[None-None-localhost:8080-localhost-8080]",
+    "tests.test_basic::test_run_from_config[None-None-pocoo.org:8080-pocoo.org-8080]",
+    "tests.test_basic::test_run_from_config[localhost-0-localhost:8080-localhost-0]",
+    "tests.test_basic::test_run_from_config[localhost-80-pocoo.org:8080-localhost-80]",
+    "tests.test_basic::test_run_from_config[localhost-None-pocoo.org:8080-localhost-8080]",
+    "tests.test_basic::test_run_server_port",
+    "tests.test_basic::test_server_name_matching[False-False-default-default-default]",
+    "tests.test_basic::test_server_name_matching[False-True-default-abc-default]",
+    "tests.test_basic::test_server_name_matching[True-False-default-abc-<invalid>]",
+    "tests.test_basic::test_server_name_subdomain",
+    "tests.test_basic::test_session_cookie_setting",
+    "tests.test_basic::test_session_expiration",
+    "tests.test_basic::test_session_path",
+    "tests.test_basic::test_session_refresh_vary",
+    "tests.test_basic::test_session_secret_key_fallbacks",
+    "tests.test_basic::test_session_special_types",
+    "tests.test_basic::test_session_stored_last",
+    "tests.test_basic::test_session_using_application_root",
+    "tests.test_basic::test_session_using_samesite_attribute",
+    "tests.test_basic::test_session_using_session_settings",
+    "tests.test_basic::test_session_vary_cookie",
+    "tests.test_basic::test_static_files",
+    "tests.test_basic::test_static_folder_with_ending_slash",
+    "tests.test_basic::test_static_folder_with_pathlib_path",
+    "tests.test_basic::test_static_route_with_host_matching",
+    "tests.test_basic::test_static_url_empty_path",
+    "tests.test_basic::test_static_url_empty_path_default",
+    "tests.test_basic::test_static_url_path",
+    "tests.test_basic::test_static_url_path_with_ending_slash",
+    "tests.test_basic::test_subdomain_basic_support",
+    "tests.test_basic::test_subdomain_matching",
+    "tests.test_basic::test_subdomain_matching_other_name[False]",
+    "tests.test_basic::test_subdomain_matching_other_name[True]",
+    "tests.test_basic::test_subdomain_matching_with_ports",
+    "tests.test_basic::test_teardown_request_handler",
+    "tests.test_basic::test_teardown_request_handler_debug_mode",
+    "tests.test_basic::test_teardown_request_handler_error",
+    "tests.test_basic::test_trap_bad_request_key_error[False-None-True-True]",
+    "tests.test_basic::test_trap_bad_request_key_error[False-True-False-False]",
+    "tests.test_basic::test_trap_bad_request_key_error[True-None-False-True]",
+    "tests.test_basic::test_trapping_of_all_http_exceptions",
+    "tests.test_basic::test_url_for_passes_special_values_to_build_error_handler",
+    "tests.test_basic::test_url_generation",
+    "tests.test_basic::test_url_mapping",
+    "tests.test_basic::test_url_processors",
+    "tests.test_basic::test_user_error_handling",
+    "tests.test_basic::test_werkzeug_passthrough_errors[False-False-False-False]",
+    "tests.test_basic::test_werkzeug_passthrough_errors[False-False-False-True]",
+    "tests.test_basic::test_werkzeug_passthrough_errors[False-False-True-False]",
+    "tests.test_basic::test_werkzeug_passthrough_errors[False-False-True-True]",
+    "tests.test_basic::test_werkzeug_passthrough_errors[False-True-False-False]",
+    "tests.test_basic::test_werkzeug_passthrough_errors[False-True-False-True]",
+    "tests.test_basic::test_werkzeug_passthrough_errors[False-True-True-False]",
+    "tests.test_basic::test_werkzeug_passthrough_errors[False-True-True-True]",
+    "tests.test_basic::test_werkzeug_passthrough_errors[None-False-False-False]",
+    "tests.test_basic::test_werkzeug_passthrough_errors[None-False-False-True]",
+    "tests.test_basic::test_werkzeug_passthrough_errors[None-False-True-False]",
+    "tests.test_basic::test_werkzeug_passthrough_errors[None-False-True-True]",
+    "tests.test_basic::test_werkzeug_passthrough_errors[None-True-False-False]",
+    "tests.test_basic::test_werkzeug_passthrough_errors[None-True-False-True]",
+    "tests.test_basic::test_werkzeug_passthrough_errors[None-True-True-False]",
+    "tests.test_basic::test_werkzeug_passthrough_errors[None-True-True-True]",
+    "tests.test_basic::test_werkzeug_passthrough_errors[True-False-False-False]",
+    "tests.test_basic::test_werkzeug_passthrough_errors[True-False-False-True]",
+    "tests.test_basic::test_werkzeug_passthrough_errors[True-False-True-False]",
+    "tests.test_basic::test_werkzeug_passthrough_errors[True-False-True-True]",
+    "tests.test_basic::test_werkzeug_passthrough_errors[True-True-False-False]",
+    "tests.test_basic::test_werkzeug_passthrough_errors[True-True-False-True]",
+    "tests.test_basic::test_werkzeug_passthrough_errors[True-True-True-False]",
+    "tests.test_basic::test_werkzeug_passthrough_errors[True-True-True-True]",
+    "tests.test_basic::test_werkzeug_routing"
+  ],
+  "test_files": [
+    "tests/test_basic.py"
+  ],
+  "python": "3.9",
+  "n_before_pass": 129,
+  "n_after_pass": 130,
+  "stability": {
+    "runs": 3,
+    "f2p_dropped": 0,
+    "p2p_dropped": 0
+  },
+  "pip_freeze": [
+    "backports.asyncio.runner==1.2.0",
+    "blinker==1.9.0",
+    "certifi==2026.10.23",
+    "charset-normalizer==3.5.2",
+    "click==8.1.8",
+    "exceptiongroup==1.3.1",
+    "freezegun==1.5.5",
+    "idna==3.20",
+    "importlib_metadata==8.7.1",
+    "iniconfig==2.1.0",
+    "itsdangerous==2.2.0",
+    "Jinja2==3.1.6",
+    "MarkupSafe==3.0.4",
+    "mock==5.2.0",
+    "nose==1.3.7",
+    "packaging==26.3",
+    "pip==23.0.1",
+    "pluggy==1.6.0",
+    "Pygments==2.21.0",
+    "pytest==8.4.2",
+    "pytest-asyncio==1.2.0",
+    "pytest-mock==3.15.1",
+    "python-dateutil==3.0.0",
+    "PyYAML==6.0.3",
+    "requests==2.32.5",
+    "requests-mock==1.12.1",
+    "responses==0.26.3",
+    "setuptools==79.0.1",
+    "six==1.17.0",
+    "tomli==2.5.0",
+    "typing_extensions==4.16.0",
+    "tzdata==2026.6",
+    "urllib3==2.6.3",
+    "Werkzeug==3.1.9",
+    "wheel==0.45.1",
+    "zipp==3.23.1"
+  ],
+  "reference": {
+    "schema": 1,
+    "advisory": {
+      "id": "GHSA-68rp-wp8r-4726",
+      "summary": "Flask session does not add `Vary: Cookie` header when accessed in some ways",
+      "details": "When the `session` object is accessed, Flask should set the `Vary: Cookie` header. This instructs caches not to cache the response, as it may contain information specific to a logged in user. This is handled in most cases, but some forms of access such as the Python `in` operator were overlooked.\n\nThe severity depends on the application's use of the session, and the cache's behavior regarding cookies. The risk depends on all these conditions being met.\n\n1. The application must be hosted behind a caching proxy that does not ignore responses with cookies.\n2. The application does not set a `Cache-Control` header to indicate that a page is private or should not be cached.\n3. The application accesses the session in a way that does not access the values, only the keys, and does not mutate the session.",
+      "aliases": [
+        "CVE-2026-27205",
+        "PYSEC-2026-2151"
+      ],
+      "published": "2026-02-19T20:45:41Z",
+      "modified": "2026-09-10T03:49:54.354981590Z",
+      "severity": "LOW",
+      "cwe_ids": [
+        "CWE-524"
+      ],
+      "affected": [
+        {
+          "package": "flask",
+          "ranges": [
+            {
+              "type": "ECOSYSTEM",
+              "events": [
+                {
+                  "introduced": "0"
+                },
+                {
+                  "fixed": "3.1.3"
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "references": [
+        {
+          "type": "WEB",
+          "url": "https://github.com/pallets/flask/security/advisories/GHSA-68rp-wp8r-4726"
+        },
+        {
+          "type": "ADVISORY",
+          "url": "https://nvd.nist.gov/vuln/detail/CVE-2026-27205"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/pallets/flask/commit/089cb86dd22bff589a4eafb7ab8e42dc357623b4"
+        },
+        {
+          "type": "PACKAGE",
+          "url": "https://github.com/pallets/flask"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/pallets/flask/releases/tag/3.1.3"
+        }
+      ],
+      "source": "https://api.osv.dev/v1/vulns/GHSA-68rp-wp8r-4726",
+      "related_advisories": [
+        {
+          "id": "PYSEC-2026-2151",
+          "summary": "",
+          "details": "Flask is a web server gateway interface (WSGI) web application framework. In versions 3.1.2 and below, when the session object is accessed, Flask should set the Vary: Cookie header., resulting in a Use of Cache Containing Sensitive Information vulnerability. The logic instructs caches not to cache the response, as it may contain information specific to a logged in user. This is handled in most cases, but some forms of access such as the Python in operator were overlooked. The severity and risk depend on the application being hosted behind a caching proxy that doesn't ignore responses with cookies, not setting a Cache-Control header to mark pages as private or non-cacheable, and accessing the session in a way that only touches keys without reading values or mutating the session. The issue has been fixed in version 3.1.3.",
+          "source": "https://api.osv.dev/v1/vulns/PYSEC-2026-2151"
+        }
+      ],
+      "status": "ok"
+    },
+    "fix_commit": {
+      "status": "ok",
+      "sha": "089cb86dd22bff589a4eafb7ab8e42dc357623b4",
+      "authored_at": "2026-02-18T19:35:58-08:00",
+      "committed_at": "2026-02-18T19:35:58-08:00",
+      "message": "Merge commit from fork\n\nrequest context tracks session access",
+      "url": "https://github.com/pallets/flask/commit/089cb86dd22bff589a4eafb7ab8e42dc357623b4"
+    },
+    "pull_requests": [],
+    "pull_requests_status": "ok",
+    "enriched_at": "2026-11-13T14:28:42+00:00",
+    "note": "Human-written context from OSV and the project's git history. Answer-bearing: never include in model prompts."
+  }
+}

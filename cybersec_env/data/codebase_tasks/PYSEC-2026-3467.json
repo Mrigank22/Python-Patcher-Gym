@@ -1,0 +1,164 @@
+{
+  "id": "PYSEC-2026-3467",
+  "aliases": [
+    "CVE-2026-54447",
+    "GHSA-wjhr-76vg-2hvc"
+  ],
+  "cwes": [
+    "unknown"
+  ],
+  "severity": "CVSS:3.1/AV:L/AC:L/PR:L/UI:N/S:C/C:H/I:H/A:N",
+  "package": "garminconnect",
+  "repo": {
+    "owner": "cyberjunky",
+    "name": "python-garminconnect",
+    "url": "https://github.com/cyberjunky/python-garminconnect"
+  },
+  "base_commit": "d8cf8f7a3a9cfd3e2559a04cc024a305a8922d91",
+  "fix_commit": "77a3837f1f79d486663c9646438e70e8319e1a48",
+  "python_requires": ">=3.12",
+  "changed_source_files": [
+    "garminconnect/client.py"
+  ],
+  "changed_test_files": [
+    "tests/test_token_permissions.py"
+  ],
+  "source_patch": "diff --git a/garminconnect/client.py b/garminconnect/client.py\nindex c11438a..ddda26b 100644\n--- a/garminconnect/client.py\n+++ b/garminconnect/client.py\n@@ -13,6 +13,7 @@ import contextlib\n import http.cookiejar\n import json\n import logging\n+import os\n import random\n import re\n import time\n@@ -1191,12 +1192,33 @@ class Client:\n         return json.dumps(data)\n \n     def dump(self, path: str) -> None:\n-        \"\"\"Write tokens safely to disk.\"\"\"\n+        \"\"\"Write tokens safely to disk with owner-only permissions.\n+\n+        The token file contains the DI refresh token, which grants persistent\n+        account access. It is written as 0o600 inside a 0o700 directory so a\n+        permissive process umask can't leave it world-readable on a shared host\n+        (GHSA-wjhr-76vg-2hvc).\n+        \"\"\"\n         p = Path(path).expanduser()\n         if p.is_dir() or not p.name.endswith(\".json\"):\n             p = p / \"garmin_tokens.json\"\n-        p.parent.mkdir(parents=True, exist_ok=True)\n-        p.write_text(self.dumps())\n+        p.parent.mkdir(mode=0o700, parents=True, exist_ok=True)\n+        # mkdir's mode is subject to umask and a no-op if the dir already\n+        # exists; chmod enforces 0o700 unconditionally.\n+        with contextlib.suppress(OSError):\n+            p.parent.chmod(0o700)\n+        # Open with O_CREAT mode 0o600 (and O_NOFOLLOW where available so a\n+        # pre-planted symlink can't redirect the write) instead of write_text,\n+        # which would create the file under the umask first.\n+        flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC\n+        if hasattr(os, \"O_NOFOLLOW\"):\n+            flags |= os.O_NOFOLLOW\n+        fd = os.open(p, flags, 0o600)\n+        with os.fdopen(fd, \"w\", encoding=\"utf-8\") as token_file:\n+            token_file.write(self.dumps())\n+        # Enforce 0o600 even if the file pre-existed with looser permissions.\n+        with contextlib.suppress(OSError):\n+            p.chmod(0o600)\n \n     def load(self, path: str) -> None:\n         try:\n",
+  "test_patch": "diff --git a/tests/test_token_permissions.py b/tests/test_token_permissions.py\nnew file mode 100644\nindex 0000000..2d2b894\n--- /dev/null\n+++ b/tests/test_token_permissions.py\n@@ -0,0 +1,78 @@\n+\"\"\"Security regression tests for token-store file permissions.\n+\n+Guards against GHSA-wjhr-76vg-2hvc: ``Client.dump()`` must write the token\n+file (which holds the DI refresh token) owner-only (0o600) inside an\n+owner-only directory (0o700), regardless of the process umask, so it can't be\n+left world-readable on a shared host.\n+\n+POSIX-only — file mode bits are not meaningful on Windows.\n+\"\"\"\n+\n+import os\n+import stat\n+import sys\n+from pathlib import Path\n+\n+import pytest\n+\n+from garminconnect.client import Client\n+\n+pytestmark = pytest.mark.skipif(sys.platform == \"win32\", reason=\"POSIX file modes only\")\n+\n+\n+def _make_client() -> Client:\n+    c = Client()\n+    c.di_token = \"ACCESS_TOKEN_EXAMPLE\"\n+    c.di_refresh_token = \"REFRESH_TOKEN_EXAMPLE\"\n+    c.di_client_id = \"CLIENT_ID_EXAMPLE\"\n+    return c\n+\n+\n+def _mode(path) -> int:\n+    return stat.S_IMODE(Path(path).stat().st_mode)\n+\n+\n+def test_dump_creates_owner_only_token_file(tmp_path):\n+    \"\"\"Under a permissive umask the token file must still be 0o600.\"\"\"\n+    old_umask = os.umask(0o022)\n+    try:\n+        token_dir = tmp_path / \"tokens\"\n+        _make_client().dump(str(token_dir))\n+        token_file = token_dir / \"garmin_tokens.json\"\n+\n+        assert _mode(token_file) == 0o600, oct(_mode(token_file))\n+        assert _mode(token_dir) == 0o700, oct(_mode(token_dir))\n+        # World/group bits must be clear\n+        assert not (_mode(token_file) & (stat.S_IRWXG | stat.S_IRWXO))\n+        assert not (_mode(token_dir) & (stat.S_IRWXG | stat.S_IRWXO))\n+    finally:\n+        os.umask(old_umask)\n+\n+\n+def test_dump_tightens_preexisting_loose_permissions(tmp_path):\n+    \"\"\"A pre-existing world-readable dir/file is tightened on dump.\"\"\"\n+    old_umask = os.umask(0o022)\n+    try:\n+        token_dir = tmp_path / \"tokens\"\n+        token_dir.mkdir(mode=0o755)\n+        token_file = token_dir / \"garmin_tokens.json\"\n+        token_file.write_text(\"{}\")\n+        token_file.chmod(0o644)\n+\n+        _make_client().dump(str(token_dir))\n+\n+        assert _mode(token_file) == 0o600, oct(_mode(token_file))\n+        assert _mode(token_dir) == 0o700, oct(_mode(token_dir))\n+    finally:\n+        os.umask(old_umask)\n+\n+\n+def test_dump_explicit_json_path(tmp_path):\n+    \"\"\"A direct ``*.json`` path is also written owner-only.\"\"\"\n+    old_umask = os.umask(0o022)\n+    try:\n+        token_file = tmp_path / \"store\" / \"garmin_tokens.json\"\n+        _make_client().dump(str(token_file))\n+        assert _mode(token_file) == 0o600, oct(_mode(token_file))\n+    finally:\n+        os.umask(old_umask)\n",
+  "summary": "garminconnect Has Insecure Permission Assignment for Garmin OAuth Token Store",
+  "era": "post_cutoff",
+  "verified": true,
+  "instruction": "The package `garminconnect` has a security vulnerability (unknown). A regression test describing the required secure behaviour has been added to the repository. Modify the package source so the test passes while keeping existing behaviour intact. Do not edit tests.",
+  "f2p_tests": [
+    "tests.test_token_permissions::test_dump_creates_owner_only_token_file",
+    "tests.test_token_permissions::test_dump_explicit_json_path",
+    "tests.test_token_permissions::test_dump_tightens_preexisting_loose_permissions"
+  ],
+  "p2p_tests": [],
+  "test_files": [
+    "tests/test_token_permissions.py"
+  ],
+  "python": "3.12",
+  "n_before_pass": 0,
+  "n_after_pass": 3,
+  "stability": {
+    "runs": 3,
+    "f2p_dropped": 0,
+    "p2p_dropped": 0
+  },
+  "pip_freeze": [
+    "certifi==2026.10.23",
+    "cffi==2.1.1",
+    "charset-normalizer==3.5.2",
+    "coverage==7.17.3",
+    "curl_cffi==0.17.0",
+    "freezegun==1.5.5",
+    "idna==3.20",
+    "iniconfig==2.3.1",
+    "mock==5.2.0",
+    "nose==1.3.7",
+    "packaging==26.3",
+    "pip==25.0.1",
+    "pluggy==1.7.0",
+    "pycparser==3.12",
+    "Pygments==2.21.0",
+    "pytest==9.2.0",
+    "pytest-asyncio==1.5.0",
+    "pytest-mock==3.17.0",
+    "pytest-vcr==1.0.2",
+    "python-dateutil==4.0.0",
+    "PyYAML==6.0.3",
+    "requests==2.34.2",
+    "requests-mock==1.12.1",
+    "responses==0.26.3",
+    "typing_extensions==4.16.0",
+    "tzdata==2026.6",
+    "ua-generator==2.1.8",
+    "urllib3==2.8.0",
+    "vcrpy==9.4.2",
+    "wrapt==2.5.2"
+  ],
+  "reference": {
+    "schema": 1,
+    "advisory": {
+      "id": "PYSEC-2026-3467",
+      "summary": "garminconnect Has Insecure Permission Assignment for Garmin OAuth Token Store",
+      "details": "## Insecure Permission Assignment for Garmin OAuth Token Store\n\n### Summary\n\n`garminconnect` (≤ 0.3.4) wrote its OAuth token store to disk without restricting file-system permissions. Under the default Linux umask (`022`) the token file `garmin_tokens.json` was created world-readable (`0o644`). The file contains the DI **refresh token**, so any other local user on a shared host could read it and obtain persistent, unauthorized access to the victim's Garmin Connect account.\n\n- **Severity:** High\n- **Weakness:** CWE-732 (Incorrect Permission Assignment for Critical Resource)\n- **Affected versions:** `<= 0.3.4`\n- **Patched version:** `0.3.5`\n\n### Details\n\n`Client.dump()` created the token directory and file with no `mode` argument, leaving permissions entirely to the process umask:\n\n```python\ndef dump(self, path: str) -> None:\n    p = Path(path).expanduser()\n    if p.is_dir() or not p.name.endswith(\".json\"):\n        p = p / \"garmin_tokens.json\"\n    p.parent.mkdir(parents=True, exist_ok=True)   # no mode=\n    p.write_text(self.dumps())                     # no permission restriction\n```\n\nThe serialized payload includes `di_token`, `di_refresh_token`, and `di_client_id`. The call is in the core library (`Garmin.login(tokenstore=...)` persists tokens this way), and all shipped usage examples default the token store to `~/.garminconnect`.\n\nUnder `umask 022` the resulting permissions were:\n\n- token directory → `0o755`\n- `garmin_tokens.json` → `0o644` (world-readable)\n\nA separate, unprivileged user on the same machine could read the file with a plain `open()` — no elevated privileges required — and extract the refresh token.\n\n### Impact\n\nLocal credential theft / privilege escalation on multi-user Linux or macOS hosts running under a permissive umask. The stolen refresh token can be exchanged for fresh access tokens via Garmin's OAuth endpoint, granting ongoing access to the victim's account (health/fitness data, activity history, device management) until the token is revoked.\n\n### Patch\n\nFixed in **0.3.5** (commit `77a3837`). `dump()` now creates the directory as `0o700` and writes the token file as `0o600` regardless of umask — using `os.open(..., O_CREAT|O_WRONLY|O_TRUNC, 0o600)` with `O_NOFOLLOW` where available, plus a defensive `chmod` that also tightens a pre-existing loose file:\n\n```python\np.parent.mkdir(mode=0o700, parents=True, exist_ok=True)\nwith contextlib.suppress(OSError):\n    p.parent.chmod(0o700)\nflags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC\nif hasattr(os, \"O_NOFOLLOW\"):\n    flags |= os.O_NOFOLLOW\nfd = os.open(p, flags, 0o600)\nwith os.fdopen(fd, \"w\", encoding=\"utf-8\") as f:\n    f.write(self.dumps())\nwith contextlib.suppress(OSError):\n    p.chmod(0o600)\n```\n\nVerified under `umask 022`: directory `0o700`, file `0o600`, no group/other access.\n\n### Workarounds\n\nIf you cannot upgrade immediately, restrict the token store manually and keep it owner-only:\n\n```bash\nchmod 700 ~/.garminconnect\nchmod 600 ~/.garminconnect/garmin_tokens.json\n```\n\n### Remediation\n\n1. **Upgrade** to `garminconnect >= 0.3.5`:\n   ```bash\n   pip install --upgrade garminconnect\n   ```\n2. **Fix any token file already on disk** — upgrading only tightens permissions\n   on the *next* write, so an existing world-readable file stays exposed until\n   then:\n   ```bash\n   chmod 600 ~/.garminconnect/garmin_tokens.json\n   # or remove it and log in again to mint a fresh token store\n   ```\n3. **If the file was exposed on a shared host, treat the refresh token as\n   compromised.** Re-authenticate (delete the token store and log in again) so\n   a new token is issued; consider the previously stored token potentially\n   read by others until rotated.\n\n### Credit\n\nReported by **EQSTLab** via a private security advisory. garminconnect thanks them for the detailed, responsible disclosure.",
+      "aliases": [
+        "CVE-2026-54447",
+        "GHSA-wjhr-76vg-2hvc"
+      ],
+      "published": "2026-07-23T11:41:45.189927Z",
+      "modified": "2026-07-23T15:00:12.561702450Z",
+      "severity": null,
+      "cwe_ids": [],
+      "affected": [
+        {
+          "package": "garminconnect",
+          "ranges": [
+            {
+              "type": "ECOSYSTEM",
+              "events": [
+                {
+                  "introduced": "0"
+                },
+                {
+                  "fixed": "0.3.5"
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "references": [
+        {
+          "type": "WEB",
+          "url": "https://github.com/cyberjunky/python-garminconnect/security/advisories/GHSA-wjhr-76vg-2hvc"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/cyberjunky/python-garminconnect/commit/77a3837f1f79d486663c9646438e70e8319e1a48"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/cyberjunky/python-garminconnect/commit/f74174a5647e1af78eca1f8f3a0aa5dc5a899947"
+        },
+        {
+          "type": "PACKAGE",
+          "url": "https://github.com/cyberjunky/python-garminconnect"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/cyberjunky/python-garminconnect/releases/tag/0.3.5"
+        },
+        {
+          "type": "PACKAGE",
+          "url": "https://pypi.org/project/garminconnect"
+        },
+        {
+          "type": "ADVISORY",
+          "url": "https://github.com/advisories/GHSA-wjhr-76vg-2hvc"
+        },
+        {
+          "type": "ADVISORY",
+          "url": "https://nvd.nist.gov/vuln/detail/CVE-2026-54447"
+        }
+      ],
+      "source": "https://api.osv.dev/v1/vulns/PYSEC-2026-3467",
+      "related_advisories": [],
+      "status": "ok"
+    },
+    "fix_commit": {
+      "status": "ok",
+      "sha": "77a3837f1f79d486663c9646438e70e8319e1a48",
+      "authored_at": "2026-06-04T12:45:27+02:00",
+      "committed_at": "2026-06-04T12:45:27+02:00",
+      "message": "fix: write token store with owner-only permissions (GHSA-wjhr-76vg-2hvc)\n\nClient.dump() created the token directory and file under the process\numask, leaving garmin_tokens.json world-readable (0o644) on a default\nLinux umask of 022. The file holds the DI refresh token, so any local\nuser on a shared host could read it and gain persistent access to the\nvictim's Garmin Connect account (CWE-732).\n\nWrite the directory as 0o700 and the token file as 0o600:\n- mkdir(mode=0o700) + unconditional chmod (mkdir mode is umask-masked\n  and a no-op on existing dirs)\n- os.open(O_CREAT|O_WRONLY|O_TRUNC, 0o600) with O_NOFOLLOW where\n  available, instead of write_text (which would create under the umask),\n  so a pre-planted symlink can't redirect the write\n- final chmod(0o600) to tighten a pre-existing loose file\n\nAdds POSIX regression tests asserting 0o600/0o700 under umask 022,\nincluding the pre-existing-loose-perms and explicit-.json-path cases.\n\nCo-Authored-By: Claude Opus 4.8 (1M context) <<email>>",
+      "url": "https://github.com/cyberjunky/python-garminconnect/commit/77a3837f1f79d486663c9646438e70e8319e1a48"
+    },
+    "pull_requests": [],
+    "pull_requests_status": "ok",
+    "enriched_at": "2026-11-14T12:35:43+00:00",
+    "note": "Human-written context from OSV and the project's git history. Answer-bearing: never include in model prompts."
+  }
+}

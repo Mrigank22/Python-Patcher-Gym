@@ -1,0 +1,171 @@
+{
+  "id": "GHSA-x3vf-39hj-gxr4",
+  "aliases": [
+    "CVE-2025-68463",
+    "PYSEC-2026-1221"
+  ],
+  "cwes": [
+    "CWE-611"
+  ],
+  "severity": "MODERATE",
+  "package": "biopython",
+  "repo": {
+    "owner": "biopython",
+    "name": "biopython",
+    "url": "https://github.com/biopython/biopython"
+  },
+  "base_commit": "ead54d7b2cca66226681ee37e355f7aa783881f2",
+  "fix_commit": "736c96f37b190732ecca9da80ad0cb9d4967214d",
+  "python_requires": ">=3.10",
+  "changed_source_files": [
+    "Bio/Entrez/Parser.py"
+  ],
+  "changed_test_files": [
+    "Tests/test_Entrez_parser.py"
+  ],
+  "source_patch": "diff --git a/Bio/Entrez/Parser.py b/Bio/Entrez/Parser.py\nindex baed1cc..4e7bab9 100644\n--- a/Bio/Entrez/Parser.py\n+++ b/Bio/Entrez/Parser.py\n@@ -354,7 +354,7 @@ class DataHandler(metaclass=DataHandlerMeta):\n         self.dtd_urls = []\n         self.element = None\n         self.level = 0\n-        self.secure = False\n+        self.bypass_url_security = False\n         self.data = []\n         self.attributes = None\n         self.allowed_tags = None\n@@ -1081,21 +1081,20 @@ class DataHandler(metaclass=DataHandlerMeta):\n             handle.write(text)\n             handle.close()\n \n-    def verify_security(self, url):\n-        \"\"\"Check if the url is from a trustable sournce.\"\"\"\n-        if not self.secure:\n+    def verify_security(self, url, verify_hostname=True):\n+        \"\"\"Check if the given URL is from a trustable source.\n+\n+        When ``self.bypass_url_security`` evaluates to ``True``,\n+        all URL security checks will be skipped.\n+        \"\"\"\n+        if not self.bypass_url_security:\n             parts = urlparse(url)\n             scheme = parts.scheme\n             hostname = parts.hostname\n-            hostnames = (\n-                \"www.ncbi.nlm.nih.gov\",\n-                \"dtd.nlm.nih.gov\",\n-                \"eutils.ncbi.nlm.nih.gov\",\n-            )\n-            if scheme != \"https\" or hostname not in hostnames:\n-                raise ValueError(f\"expected secure URL to NCBI, found {url}\")\n-            # Trust URLs linked from NCBI\n-            self.secure = True\n+            if scheme != \"https\" or (\n+                verify_hostname and not hostname.endswith(\".nlm.nih.gov\")\n+            ):\n+                raise ValueError(f\"Expected secure URL to NCBI, found {url!r}\")\n \n     def externalEntityRefHandler(self, context, base, systemId, publicId):\n         \"\"\"Handle external entity reference in order to cache DTD locally.\n@@ -1125,27 +1124,42 @@ class DataHandler(metaclass=DataHandlerMeta):\n             url = source.rstrip(\"/\") + \"/\" + systemId\n         else:\n             raise ValueError(\"Unexpected URL scheme %r\" % urlinfo.scheme)\n+\n+        # NOTE: This trusts any external references from a trusted parent,\n+        #       even if these external references go to unknown hosts,\n+        #       e.g. when NCBI starts referencing things on a new host\n+        #       from existing DTD files.\n+        #       Needs to be checked *prior* to appending to ``self.dtd_urls``.\n+        self.verify_security(url, verify_hostname=not self.dtd_urls)\n+\n+        # NOTE: Since ``self.dtd_urls`` being non-empty has security\n+        #       consequences with the check above, we use a ``finally`` wrap\n+        #       here, in order to guarantee that push and pop are matched.\n         self.dtd_urls.append(url)\n-        self.verify_security(url)\n-        # First, try to load the local version of the DTD file\n-        location, filename = os.path.split(systemId)\n-        handle = self.open_dtd_file(filename)\n-        if not handle:\n-            # DTD is not available as a local file. Try accessing it through\n-            # the internet instead.\n-            try:\n-                handle = urlopen(url)\n-            except OSError:\n-                raise RuntimeError(f\"Failed to access {filename} at {url}\") from None\n-            text = handle.read()\n+        try:\n+            # First, try to load the local version of the DTD file\n+            location, filename = os.path.split(systemId)\n+            handle = self.open_dtd_file(filename)\n+            if not handle:\n+                # DTD is not available as a local file. Try accessing it through\n+                # the internet instead.\n+                try:\n+                    handle = urlopen(url)\n+                except OSError:\n+                    raise RuntimeError(\n+                        f\"Failed to access {filename} at {url}\"\n+                    ) from None\n+                text = handle.read()\n+                handle.close()\n+                self.save_dtd_file(filename, text)\n+                handle = BytesIO(text)\n+\n+            parser = self.parser.ExternalEntityParserCreate(context)\n+            parser.ElementDeclHandler = self.elementDecl\n+            parser.ParseFile(handle)\n             handle.close()\n-            self.save_dtd_file(filename, text)\n-            handle = BytesIO(text)\n-\n-        parser = self.parser.ExternalEntityParserCreate(context)\n-        parser.ElementDeclHandler = self.elementDecl\n-        parser.ParseFile(handle)\n-        handle.close()\n-        self.dtd_urls.pop()\n+        finally:\n+            self.dtd_urls.pop()\n+\n         self.parser.StartElementHandler = self.startElementHandler\n         return 1\n",
+  "test_patch": "diff --git a/Tests/test_Entrez_parser.py b/Tests/test_Entrez_parser.py\nindex abd611b..62636cc 100644\n--- a/Tests/test_Entrez_parser.py\n+++ b/Tests/test_Entrez_parser.py\n@@ -9,6 +9,8 @@ import os\n import pickle\n import unittest\n from io import BytesIO\n+from textwrap import dedent\n+from unittest.mock import call, Mock\n \n from Bio import Entrez\n from Bio import StreamModeError\n@@ -8867,6 +8869,48 @@ We designed and generated pulmonary imaging biomarker pipelines to facilitate hi\n         self.assertRaises(CorruptedXMLError, next, records)\n \n \n+class UrlSecurityCheckTest(unittest.TestCase):\n+    \"\"\"Test for DTD and XSL URL validation.\"\"\"\n+\n+    def test_continued_url_security_checking(self):\n+        content = dedent(\n+            \"\"\"\\\n+                <?xml version=\"1.0\" encoding=\"UTF-8\"?>\n+                <!DOCTYPE BlastOutput PUBLIC \"-//NCBI//NCBI BlastOutput/EN\" \"https://www.ncbi.nlm.nih.gov/dtd/NCBI_BlastOutput.dtd\">\n+                <IPGReportSet xmlns:xsi=\"https://www.w3.org/2001/XMLSchema-instance\" xsi:noNamespaceSchemaLocation=\"https://host.invalid/404.dtd\" />\n+                <!--                                                                                                ^^^^^^^^^^^^^^^^^^^^^^^^^^^^ -->\n+            \"\"\"\n+        ).encode(\"utf-8\")\n+\n+        handler = Entrez.Parser.DataHandler(\n+            validate=True, escape=False, ignore_errors=False\n+        )\n+        handler.verify_security = Mock(side_effect=handler.verify_security)\n+\n+        with self.assertRaises(ValueError) as caught:\n+            handler.read(BytesIO(content))\n+\n+        self.assertIn(\"Expected secure URL to NCBI\", caught.exception.args[0])\n+        self.assertEqual(\n+            handler.verify_security.call_args_list,\n+            [\n+                call(\n+                    \"https://www.ncbi.nlm.nih.gov/dtd/NCBI_BlastOutput.dtd\",\n+                    verify_hostname=True,\n+                ),\n+                call(\n+                    \"https://www.ncbi.nlm.nih.gov/dtd/NCBI_Entity.mod.dtd\",\n+                    verify_hostname=False,\n+                ),\n+                call(\n+                    \"https://www.ncbi.nlm.nih.gov/dtd/NCBI_BlastOutput.mod.dtd\",\n+                    verify_hostname=False,\n+                ),\n+                call(\"https://host.invalid/404.dtd\"),\n+            ],\n+        )\n+\n+\n if __name__ == \"__main__\":\n     runner = unittest.TextTestRunner(verbosity=2)\n     unittest.main(testRunner=runner)\n",
+  "summary": "Biopython is vulnerable to doctype XML external entity (XXE) injection through Bio.Entrez",
+  "era": "post_cutoff",
+  "verified": true,
+  "instruction": "The package `biopython` has a security vulnerability (CWE-611). A regression test describing the required secure behaviour has been added to the repository. Modify the package source so the test passes while keeping existing behaviour intact. Do not edit tests.",
+  "f2p_tests": [
+    "Tests.test_Entrez_parser.UrlSecurityCheckTest::test_continued_url_security_checking"
+  ],
+  "p2p_tests": [
+    "Tests.test_Entrez_parser.EFetchTest::test_truncated_xml"
+  ],
+  "test_files": [
+    "Tests/test_Entrez_parser.py"
+  ],
+  "python": "3.10",
+  "n_before_pass": 1,
+  "n_after_pass": 2,
+  "stability": {
+    "runs": 3,
+    "f2p_dropped": 0,
+    "p2p_dropped": 0
+  },
+  "pip_freeze": [
+    "backports.asyncio.runner==1.2.0",
+    "certifi==2026.10.23",
+    "charset-normalizer==3.5.2",
+    "exceptiongroup==1.3.1",
+    "freezegun==1.5.5",
+    "idna==3.20",
+    "iniconfig==2.3.1",
+    "mock==5.2.0",
+    "nose==1.3.7",
+    "numpy==2.2.6",
+    "packaging==26.3",
+    "pip==23.0.1",
+    "pluggy==1.7.0",
+    "Pygments==2.21.0",
+    "pytest==9.2.0",
+    "pytest-asyncio==1.5.0",
+    "pytest-mock==3.17.0",
+    "python-dateutil==3.0.0",
+    "PyYAML==6.0.3",
+    "requests==2.34.2",
+    "requests-mock==1.12.1",
+    "responses==0.26.3",
+    "setuptools==79.0.1",
+    "six==1.17.0",
+    "tomli==2.5.0",
+    "typing_extensions==4.16.0",
+    "tzdata==2026.6",
+    "urllib3==2.8.0",
+    "wheel==0.46.3"
+  ],
+  "reference": {
+    "schema": 1,
+    "advisory": {
+      "id": "GHSA-x3vf-39hj-gxr4",
+      "summary": "Biopython is vulnerable to doctype XML external entity (XXE) injection through Bio.Entrez",
+      "details": "Bio.Entrez in Biopython through 1.86 allows doctype XXE.",
+      "aliases": [
+        "CVE-2025-68463",
+        "PYSEC-2026-1221"
+      ],
+      "published": "2025-12-18T06:30:13Z",
+      "modified": "2026-07-07T17:56:50.047071590Z",
+      "severity": "MODERATE",
+      "cwe_ids": [
+        "CWE-611"
+      ],
+      "affected": [
+        {
+          "package": "biopython",
+          "ranges": [
+            {
+              "type": "ECOSYSTEM",
+              "events": [
+                {
+                  "introduced": "0"
+                },
+                {
+                  "last_affected": "1.86"
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "references": [
+        {
+          "type": "ADVISORY",
+          "url": "https://nvd.nist.gov/vuln/detail/CVE-2025-68463"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/biopython/biopython/issues/5109"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/biopython/biopython/commit/736c96f37b190732ecca9da80ad0cb9d4967214d"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/biopython/biopython"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/biopython/biopython/blob/master/NEWS.rst"
+        },
+        {
+          "type": "WEB",
+          "url": "https://pypi.org/project/biopython/1.87"
+        },
+        {
+          "type": "WEB",
+          "url": "http://www.openwall.com/lists/oss-security/2026/05/08/16"
+        }
+      ],
+      "source": "https://api.osv.dev/v1/vulns/GHSA-x3vf-39hj-gxr4",
+      "related_advisories": [],
+      "status": "ok"
+    },
+    "fix_commit": {
+      "status": "ok",
+      "sha": "736c96f37b190732ecca9da80ad0cb9d4967214d",
+      "authored_at": "2026-02-25T02:17:48+01:00",
+      "committed_at": "2026-02-25T10:17:48+09:00",
+      "message": "Fix `Entrez.Parser.DataHandler` URL security check continuity (related to #5109 and #5114) (#5148)\n\n* Bio/Entrez/Parser.py: Do not stop checking URLs after first success\n\nPreviously, one passed check from DataHandler.verify_security\nwould disabled checks for any consecutive requests to URLs,\nindependent of URL scheme and target host.\n\n* Bio/Entrez/Parser.py: Rename flag .secure to .bypass_url_security\n\n.. to better communicate what is doing\n\n* Bio/Entrez/Parser.py: Fix DataHandler.verify_security docstring\n\n* Bio/Entrez/Parser.py: Improve DataHandler.verify_security error message\n\n* Bio/Entrez/Parser.py: Add host jats.nlm.nih.gov to trusted URL hosts\n\nThis URL is used by two existing tests:\nhttps://jats.nlm.nih.gov/archiving/1.3/JATS-archivearticle1-3-mathml3.dtd\n\n* Tests/test_Entrez_parser.py: Cover DataHandler.verify_security continuity\n\n* CONTRIB.rst|NEWS.rst: Add myself as a contributor for Biopython 1.87\n\n* Bio/Entrez/Parser.py: Trust all *.nlm.nih.gov domains\n\n.. to allow changes on subdomain level in the future\n\nCo-authored-by: Peter Cock <<email>>\n\n* Bio/Entrez/Parser.py: Trust external references from NCBI files\n\nGeneral idea by Michiel de Hoon.\n\n* Bio/Entrez/Parser.py: Improve DataHandler.verify_security docstring\n\nCo-authored-by: Peter Cock <<email>>\n\n---------\n\nCo-authored-by: Peter Cock <<email>>",
+      "url": "https://github.com/biopython/biopython/commit/736c96f37b190732ecca9da80ad0cb9d4967214d"
+    },
+    "pull_requests": [
+      {
+        "status": "ok",
+        "number": 5148,
+        "url": "https://github.com/biopython/biopython/pull/5148",
+        "title": "Fix `Entrez.Parser.DataHandler` URL security check continuity (related to #5109 and #5114)",
+        "body": "<!--- Please read each of the following items and confirm by replacing\r\n !--the [ ] with a [X] --->\r\n\r\n- [x] I hereby agree to dual licence this ~and any previous contributions~ under both\r\nthe _Biopython License Agreement_ **AND** the _BSD 3-Clause License_.\r\n\r\n- [x] I have read the ``CONTRIBUTING.rst`` file, have run ``pre-commit``\r\nlocally, and understand that continuous integration checks will be used to\r\nconfirm the Biopython unit tests and style checks pass with these changes.\r\n\r\n- [x] I have added my name to the alphabetical contributors listings in the files\r\n``NEWS.rst`` and ``CONTRIB.rst`` as part of this pull request, am listed\r\nalready, or do not wish to be listed. (*This acknowledgement is optional.*)\r\n\r\n<!--- Briefly describe the changes included in this pull request below\r\n !--- starting with 'Closes #...' if appropriate --->\r\n\r\nCloses #5109, follow-up to #5114\r\n\r\nCC @peterjc ",
+        "merged_at": "2026-02-25T01:17:49Z",
+        "merge_commit_sha": "736c96f37b190732ecca9da80ad0cb9d4967214d"
+      }
+    ],
+    "pull_requests_status": "ok",
+    "enriched_at": "2026-11-13T13:47:23+00:00",
+    "note": "Human-written context from OSV and the project's git history. Answer-bearing: never include in model prompts."
+  }
+}

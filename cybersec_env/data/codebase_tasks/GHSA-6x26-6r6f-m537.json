@@ -1,0 +1,245 @@
+{
+  "id": "GHSA-6x26-6r6f-m537",
+  "aliases": [
+    "CVE-2026-53500",
+    "PYSEC-2026-3617"
+  ],
+  "cwes": [
+    "CWE-1333"
+  ],
+  "severity": "HIGH",
+  "package": "thumbor",
+  "repo": {
+    "owner": "thumbor",
+    "name": "thumbor",
+    "url": "https://github.com/thumbor/thumbor"
+  },
+  "base_commit": "8b6250998baaf807d7a912e2e23dc25248d64f16",
+  "fix_commit": "68876715350c6c8f49c324e5515e64908830aed7",
+  "python_requires": ">=3.10",
+  "changed_source_files": [
+    "thumbor/config.py",
+    "thumbor/loaders/__init__.py",
+    "thumbor/loaders/http_loader.py",
+    "thumbor/server.py"
+  ],
+  "changed_test_files": [
+    "tests/loaders/test_http_loader.py",
+    "tests/test_server.py"
+  ],
+  "source_patch": "diff --git a/thumbor/config.py b/thumbor/config.py\nindex 0d9b041..ca77201 100755\n--- a/thumbor/config.py\n+++ b/thumbor/config.py\n@@ -67,7 +67,15 @@ Config.define(\n Config.define(\n     \"ALLOWED_SOURCES\",\n     [],\n-    \"Allowed domains for the http loader to download. These are regular expressions.\",\n+    (\n+        \"Allowed sources for the HTTP loader. Each entry is matched against the \"\n+        \"request hostname. Plain strings are matched literally (dots are NOT \"\n+        \"wildcards). Regex-like strings are accepted only for backward \"\n+        \"compatibility and log a warning; use compiled patterns for new \"\n+        \"regular expressions: \"\n+        \"re.compile(r'.*\\\\.mydomain\\\\.com'). Example: \"\n+        \"ALLOWED_SOURCES = ['images.mydomain.com', re.compile(r'cdn[0-9]+\\\\.example\\\\.com')]\"\n+    ),\n     \"Imaging\",\n )\n Config.define(\ndiff --git a/thumbor/loaders/__init__.py b/thumbor/loaders/__init__.py\nindex 8ce4623..8db1ce3 100644\n--- a/thumbor/loaders/__init__.py\n+++ b/thumbor/loaders/__init__.py\n@@ -7,7 +7,44 @@\n # http://www.opensource.org/licenses/mit-license\n # Copyright (c) 2011 globo.com thumbor@googlegroups.com\n \n-from typing import Dict\n+import re\n+from typing import Dict, Pattern\n+\n+from thumbor.utils import logger\n+\n+LEGACY_ALLOWED_SOURCE_REGEX_MARKERS = re.compile(\n+    r\"(\\\\|[\\^\\$\\*\\+\\?\\{\\}\\[\\]\\(\\)\\|])\"\n+)\n+WARNED_LEGACY_ALLOWED_SOURCE_REGEXES = set()\n+\n+\n+def looks_like_legacy_allowed_source_regex(pattern):\n+    return isinstance(pattern, str) and bool(\n+        LEGACY_ALLOWED_SOURCE_REGEX_MARKERS.search(pattern)\n+    )\n+\n+\n+def warn_legacy_allowed_source_regex(pattern):\n+    if pattern in WARNED_LEGACY_ALLOWED_SOURCE_REGEXES:\n+        return\n+\n+    WARNED_LEGACY_ALLOWED_SOURCE_REGEXES.add(pattern)\n+    logger.warning(\n+        \"ALLOWED_SOURCES regex strings are deprecated; \"\n+        \"use re.compile(%r) instead.\",\n+        pattern,\n+    )\n+\n+\n+def warn_legacy_allowed_sources(allowed_sources):\n+    for pattern in allowed_sources or []:\n+        if isinstance(  # pylint: disable=isinstance-second-argument-not-valid-type\n+            pattern, Pattern\n+        ):\n+            continue\n+\n+        if looks_like_legacy_allowed_source_regex(pattern):\n+            warn_legacy_allowed_source_regex(pattern)\n \n \n class LoaderResult:\ndiff --git a/thumbor/loaders/http_loader.py b/thumbor/loaders/http_loader.py\nindex 3f79842..d85bf47 100644\n--- a/thumbor/loaders/http_loader.py\n+++ b/thumbor/loaders/http_loader.py\n@@ -15,7 +15,11 @@ from urllib.parse import quote, unquote, urlparse\n \n import tornado.httpclient\n \n-from thumbor.loaders import LoaderResult\n+from thumbor.loaders import (\n+    LoaderResult,\n+    looks_like_legacy_allowed_source_regex,\n+    warn_legacy_allowed_source_regex,\n+)\n from thumbor.utils import logger\n \n try:\n@@ -61,9 +65,13 @@ def validate(context, url, normalize_url_func=_normalize_url):\n             pattern, Pattern\n         ):\n             match = url\n-        else:\n+        elif looks_like_legacy_allowed_source_regex(pattern):\n+            warn_legacy_allowed_source_regex(pattern)\n             pattern = f\"^{pattern}$\"\n             match = res.hostname\n+        else:\n+            pattern = f\"^{re.escape(pattern)}$\"\n+            match = res.hostname\n \n         if re.match(pattern, match):\n             return True\ndiff --git a/thumbor/server.py b/thumbor/server.py\nindex 734d158..294bbef 100755\n--- a/thumbor/server.py\n+++ b/thumbor/server.py\n@@ -26,6 +26,7 @@ from thumbor.config import Config\n from thumbor.console import get_server_parameters\n from thumbor.context import Context\n from thumbor.importer import Importer\n+from thumbor.loaders import warn_legacy_allowed_sources\n from thumbor.signal_handler import setup_signal_handler\n \n \n@@ -86,6 +87,8 @@ def validate_config(config, server_parameters):\n         # Error on Image.open when image pixel count is above MAX_IMAGE_PIXELS\n         warnings.simplefilter(\"error\", Image.DecompressionBombWarning)\n \n+    warn_legacy_allowed_sources(config.ALLOWED_SOURCES)\n+\n     if config.USE_GIFSICLE_ENGINE:\n         server_parameters.gifsicle_path = which(\"gifsicle\")\n \n",
+  "test_patch": "diff --git a/tests/loaders/test_http_loader.py b/tests/loaders/test_http_loader.py\nindex 0deb249..a00c07d 100644\n--- a/tests/loaders/test_http_loader.py\n+++ b/tests/loaders/test_http_loader.py\n@@ -13,6 +13,7 @@\n import re\n import time\n from os.path import abspath, dirname, join\n+from unittest import mock\n from urllib.parse import quote\n \n import tornado.web\n@@ -22,6 +23,7 @@ from tornado.testing import gen_test\n \n import thumbor.loaders.http_loader as loader\n from tests.base import TestCase\n+from thumbor import loaders\n from thumbor.config import Config\n from thumbor.context import Context\n from thumbor.loaders import LoaderResult\n@@ -139,6 +141,71 @@ class ValidateUrlTestCase(TestCase):\n             loader.validate(ctx, \"http://s.glbimg.com/logo.jpg\")\n         ).to_be_true()\n \n+    def test_dot_in_string_pattern_is_literal(self):\n+        \"\"\"Dots in plain-string patterns must not act as regex wildcards.\n+\n+        e.g. \"s.glbimg.com\" must not match \"sXglbimgYcom\".\n+        \"\"\"\n+        config = Config()\n+        config.ALLOWED_SOURCES = [\"s.glbimg.com\"]\n+        ctx = Context(None, config, None)\n+        expect(\n+            loader.validate(ctx, \"http://s.glbimg.com/logo.jpg\")\n+        ).to_be_true()\n+        expect(\n+            loader.validate(ctx, \"http://sXglbimgYcom/logo.jpg\")\n+        ).to_be_false()\n+        expect(\n+            loader.validate(ctx, \"http://sAglbimg.com/logo.jpg\")\n+        ).to_be_false()\n+\n+    def test_legacy_regex_string_pattern_still_works(self):\n+        loaders.WARNED_LEGACY_ALLOWED_SOURCE_REGEXES.clear()\n+        config = Config()\n+        config.ALLOWED_SOURCES = [r\".+\\.glbimg\\.com\"]\n+        ctx = Context(None, config, None)\n+        expect(\n+            loader.validate(ctx, \"http://s.glbimg.com/logo.jpg\")\n+        ).to_be_true()\n+        expect(\n+            loader.validate(ctx, \"http://media.glbimg.com/logo.jpg\")\n+        ).to_be_true()\n+        expect(\n+            loader.validate(ctx, \"http://sXglbimgYcom/logo.jpg\")\n+        ).to_be_false()\n+\n+    def test_legacy_regex_string_pattern_logs_warning_once(self):\n+        loaders.WARNED_LEGACY_ALLOWED_SOURCE_REGEXES.clear()\n+        config = Config()\n+        config.ALLOWED_SOURCES = [r\".+\\.glbimg\\.com\"]\n+        ctx = Context(None, config, None)\n+\n+        with mock.patch.object(loaders.logger, \"warning\") as warning:\n+            loader.validate(ctx, \"http://s.glbimg.com/logo.jpg\")\n+            loader.validate(ctx, \"http://media.glbimg.com/logo.jpg\")\n+\n+        expect(warning.call_count).to_equal(1)\n+        expect(\n+            \"ALLOWED_SOURCES regex strings\" in warning.call_args[0][0]\n+        ).to_be_true()\n+\n+    def test_allows_compiled_regex_pattern(self):\n+        \"\"\"Compiled patterns should work as real regexes.\"\"\"\n+        config = Config()\n+        config.ALLOWED_SOURCES = [\n+            re.compile(r\"https?://cdn[0-9]+\\.example\\.com/.*\")\n+        ]\n+        ctx = Context(None, config, None)\n+        expect(\n+            loader.validate(ctx, \"http://cdn1.example.com/img.jpg\")\n+        ).to_be_true()\n+        expect(\n+            loader.validate(ctx, \"https://cdn99.example.com/img.jpg\")\n+        ).to_be_true()\n+        expect(\n+            loader.validate(ctx, \"http://cdnXX.example.com/img.jpg\")\n+        ).to_be_false()\n+\n     def test_without_allowed_sources(self):\n         config = Config()\n         config.ALLOWED_SOURCES = []\ndiff --git a/tests/test_server.py b/tests/test_server.py\nindex 0a168e4..20f6f20 100644\n--- a/tests/test_server.py\n+++ b/tests/test_server.py\n@@ -116,6 +116,20 @@ class ServerTestCase(TestCase):\n         validate_config(conf, server_parameters)\n         expect(server_parameters.security_key).to_equal(\"something\")\n \n+    @mock.patch.object(thumbor.server, \"warn_legacy_allowed_sources\")\n+    def test_validate_config_warns_about_legacy_allowed_sources(\n+        self, warning_mock\n+    ):\n+        server_parameters = mock.Mock(security_key=None)\n+        conf = Config(\n+            SECURITY_KEY=\"something\",\n+            ALLOWED_SOURCES=[r\".+\\.glbimg\\.com\"],\n+        )\n+\n+        validate_config(conf, server_parameters)\n+\n+        warning_mock.assert_called_once_with(conf.ALLOWED_SOURCES)\n+\n     @mock.patch.object(thumbor.server, \"which\")\n     def test_validate_gifsicle_path(self, which_mock):\n         server_parameters = mock.Mock(security_key=None)\n",
+  "summary": "Thumbor treats ALLOWED_SOURCES string patterns as unescaped regex, allowing hostname bypass via wildcard dot",
+  "era": "post_cutoff",
+  "verified": true,
+  "instruction": "The package `thumbor` has a security vulnerability (CWE-1333). A regression test describing the required secure behaviour has been added to the repository. Modify the package source so the test passes while keeping existing behaviour intact. Do not edit tests.",
+  "f2p_tests": [
+    "tests.loaders.test_http_loader.ValidateUrlTestCase::test_dot_in_string_pattern_is_literal",
+    "tests.loaders.test_http_loader.ValidateUrlTestCase::test_legacy_regex_string_pattern_logs_warning_once",
+    "tests.loaders.test_http_loader.ValidateUrlTestCase::test_legacy_regex_string_pattern_still_works",
+    "tests.test_server.ServerTestCase::test_validate_config_warns_about_legacy_allowed_sources"
+  ],
+  "p2p_tests": [
+    "tests.loaders.test_http_loader.HttpLoaderTestCase::test_load_not_found",
+    "tests.loaders.test_http_loader.HttpLoaderTestCase::test_load_with_callback",
+    "tests.loaders.test_http_loader.HttpLoaderTestCase::test_load_with_utf8_url",
+    "tests.loaders.test_http_loader.HttpLoaderWithHeadersForwardingTestCase::test_load_with_all_headers",
+    "tests.loaders.test_http_loader.HttpLoaderWithHeadersForwardingTestCase::test_load_with_empty_accept",
+    "tests.loaders.test_http_loader.HttpLoaderWithHeadersForwardingTestCase::test_load_with_some_excluded_headers",
+    "tests.loaders.test_http_loader.HttpLoaderWithHeadersForwardingTestCase::test_load_with_some_headers",
+    "tests.loaders.test_http_loader.HttpLoaderWithUserAgentForwardingTestCase::test_load_with_default_user_agent",
+    "tests.loaders.test_http_loader.HttpLoaderWithUserAgentForwardingTestCase::test_load_with_user_agent",
+    "tests.loaders.test_http_loader.HttpTimeoutLoaderTestCase::test_load_without_curl_but_speed_timeout",
+    "tests.loaders.test_http_loader.NormalizeUrlTestCase::test_should_normalize_quoted_url",
+    "tests.loaders.test_http_loader.NormalizeUrlTestCase::test_should_normalize_url",
+    "tests.loaders.test_http_loader.ReturnContentTestCase::test_return_body_if_valid",
+    "tests.loaders.test_http_loader.ReturnContentTestCase::test_return_none_on_error",
+    "tests.loaders.test_http_loader.ReturnContentTestCase::test_return_upstream_error_on_body_empty",
+    "tests.loaders.test_http_loader.ReturnContentTestCase::test_return_upstream_error_on_body_none",
+    "tests.loaders.test_http_loader.ValidateUrlTestCase::test_allows_compiled_regex_pattern",
+    "tests.loaders.test_http_loader.ValidateUrlTestCase::test_with_allowed_sources",
+    "tests.loaders.test_http_loader.ValidateUrlTestCase::test_without_allowed_sources",
+    "tests.test_server.ServerTestCase::test_can_configure_log_from_config",
+    "tests.test_server.ServerTestCase::test_can_configure_log_from_dict_config",
+    "tests.test_server.ServerTestCase::test_can_get_config_from_path",
+    "tests.test_server.ServerTestCase::test_can_get_config_with_env_enabled",
+    "tests.test_server.ServerTestCase::test_can_get_value_as_integer",
+    "tests.test_server.ServerTestCase::test_can_import_default_modules",
+    "tests.test_server.ServerTestCase::test_can_import_with_custom_error_handler_class",
+    "tests.test_server.ServerTestCase::test_can_run_main",
+    "tests.test_server.ServerTestCase::test_can_run_server_with_default_params",
+    "tests.test_server.ServerTestCase::test_can_run_server_with_fd",
+    "tests.test_server.ServerTestCase::test_can_run_server_with_fd_non_blocking",
+    "tests.test_server.ServerTestCase::test_can_run_server_with_multiple_processes",
+    "tests.test_server.ServerTestCase::test_can_run_server_with_unix_socket",
+    "tests.test_server.ServerTestCase::test_get_application",
+    "tests.test_server.ServerTestCase::test_get_context",
+    "tests.test_server.ServerTestCase::test_run_server_returns_server",
+    "tests.test_server.ServerTestCase::test_validate_config_security_key",
+    "tests.test_server.ServerTestCase::test_validate_config_security_key_from_config",
+    "tests.test_server.ServerTestCase::test_validate_gifsicle_path",
+    "tests.test_server.ServerTestCase::test_validate_null_gifsicle_path"
+  ],
+  "test_files": [
+    "tests/loaders/test_http_loader.py",
+    "tests/test_server.py"
+  ],
+  "python": "3.10",
+  "n_before_pass": 39,
+  "n_after_pass": 43,
+  "stability": {
+    "runs": 3,
+    "f2p_dropped": 0,
+    "p2p_dropped": 0
+  },
+  "pip_freeze": [
+    "astroid==4.3.4",
+    "async-timeout==5.0.1",
+    "build==1.6.1",
+    "certifi==2026.10.23",
+    "cfgv==3.5.0",
+    "charset-normalizer==3.5.2",
+    "click==8.5.1",
+    "click-option-group==0.5.9",
+    "colorama==0.4.6",
+    "coverage==7.16.2",
+    "derpconf==0.8.4",
+    "dill==0.4.1",
+    "distlib==0.4.4",
+    "exceptiongroup==1.3.1",
+    "execnet==2.1.2",
+    "filelock==4.1.0",
+    "flake8==7.4.1",
+    "freezegun==1.5.5",
+    "identify==2.6.20",
+    "idna==3.20",
+    "iniconfig==2.3.1",
+    "isort==8.0.1",
+    "JpegIPTC==1.5",
+    "libthumbor==2.0.2",
+    "mccabe==0.7.0",
+    "mock==5.2.0",
+    "nodeenv==1.12.0",
+    "nose==1.3.7",
+    "numpy==2.2.6",
+    "opencv-python-headless==4.14.0.94",
+    "packaging==26.3",
+    "piexif==1.1.3",
+    "pillow==12.3.0",
+    "pip==23.0.1",
+    "platformdirs==4.12.4",
+    "pluggy==1.7.0",
+    "pre_commit==4.6.2",
+    "preggy==1.4.4",
+    "pycodestyle==2.15.0",
+    "pyflakes==4.0.3",
+    "pylint==4.1.3",
+    "pyproject_hooks==1.3.3",
+    "pyres==1.5",
+    "pyssim==0.7.1",
+    "pytest==7.4.4",
+    "pytest-asyncio==0.23.8",
+    "pytest-cov==7.1.0",
+    "pytest-mock==3.17.0",
+    "pytest-tldr==0.2.6",
+    "pytest-xdist==3.8.0",
+    "python-dateutil==3.0.0",
+    "python-discovery==1.9.5",
+    "pytz==2026.6",
+    "PyWavelets==1.8.0",
+    "PyYAML==6.0.3",
+    "redis==5.0.1",
+    "remotecv==5.2.0",
+    "requests==2.34.2",
+    "requests-mock==1.12.1",
+    "responses==0.26.3",
+    "scipy==1.15.3",
+    "sentry-sdk==1.45.1",
+    "setproctitle==1.3.8",
+    "setuptools==79.0.1",
+    "simplejson==4.3.0",
+    "six==1.17.0",
+    "statsd==4.0.1",
+    "thumbor-plugins-gifv==0.1.5",
+    "tomli==2.5.0",
+    "tomlkit==0.15.2",
+    "tornado==6.5.10",
+    "typing_extensions==4.16.0",
+    "tzdata==2026.6",
+    "Unidecode==1.4.0",
+    "urllib3==2.8.0",
+    "virtualenv==21.15.6",
+    "webcolors==1.13",
+    "wheel==0.46.3",
+    "yanc==0.3.3"
+  ],
+  "reference": {
+    "schema": 1,
+    "advisory": {
+      "id": "GHSA-6x26-6r6f-m537",
+      "summary": "Thumbor treats ALLOWED_SOURCES string patterns as unescaped regex, allowing hostname bypass via wildcard dot",
+      "details": "## Summary\n\nThe `ALLOWED_SOURCES` configuration is meant to restrict which hosts Thumbor's HTTP loader may fetch images from. Plain-string entries in that list (the overwhelming majority of real-world and documented configurations) are passed directly to `re.match()` without escaping. Because `.` is a regex wildcard, every dot in a domain name becomes a bypass vector: `s.glbimg.com` silently matches `sXglbimgYcom`, `sAglbimg.com`, and any other hostname that differs only at a dot position. This undermines the primary SSRF defence that `ALLOWED_SOURCES` is intended to provide.\n\n## Affected component\n\n`thumbor/loaders/http_loader.py` — `validate()`\n\n## Proof of concept\n\n```python\nimport re\nfrom thumbor.config import Config\nfrom thumbor.context import Context\nfrom thumbor.loaders import http_loader as loader\n\nconfig = Config()\nconfig.ALLOWED_SOURCES = [\"s.glbimg.com\"]   # typical user config\nctx = Context(None, config, None)\n\n# These should be blocked — both return True due to the unescaped dot\nprint(loader.validate(ctx, \"http://sXglbimgYcom/secret.jpg\"))  # True ← bypass\nprint(loader.validate(ctx, \"http://sAglbimg.com/secret.jpg\"))  # True ← bypass\n\n# Legitimate origin — correctly allowed\nprint(loader.validate(ctx, \"http://s.glbimg.com/logo.jpg\"))    # True ← correct\n```\n\n## Root cause\n\n`thumbor/loaders/http_loader.py` (before fix):\n\n```python\nfor pattern in context.config.ALLOWED_SOURCES:\n    if isinstance(pattern, Pattern):\n        match = url\n    else:\n        pattern = f\"^{pattern}$\"   # <-- dots not escaped, act as regex wildcard\n        match = res.hostname\n\n    if re.match(pattern, match):\n        return True\n```\n\n## Impact\n\nAn attacker who can influence the image source URL passed to Thumbor can fetch images from arbitrary hosts, bypassing the `ALLOWED_SOURCES` allowlist.\n\n**Preconditions:**\n\n- `ALLOWED_SOURCES` contains at least one plain-string entry (the common case; all official documentation examples use plain strings).\n- The attacker can supply or influence the image URL — true whenever  `ALLOW_UNSAFE_URL = True` (the default), or when the application forwards user input to a signed URL endpoint.\n\n## Fix\n\nApply `re.escape()` to plain-string patterns before compiling them, so every\ncharacter is matched literally:\n\n```python\nelse:\n    pattern = f\"^{re.escape(pattern)}$\"   # dots and other metacharacters are now literal\n    match = res.hostname\n```\n\nThis is a one-call addition with no breaking change for correctly written configurations. Users who need real regular-expression behaviour should supply a compiled pattern (`re.compile(r\"s\\.glbimg\\.com\")`), which is already handled by the existing `isinstance(pattern, Pattern)` branch and is unaffected by this change.\n\nThe `ALLOWED_SOURCES` docstring in `config.py` was also updated to document the two-mode behaviour explicitly.",
+      "aliases": [
+        "CVE-2026-53500",
+        "PYSEC-2026-3617"
+      ],
+      "published": "2026-07-31T18:36:03Z",
+      "modified": "2026-08-04T14:40:34.274877182Z",
+      "severity": "HIGH",
+      "cwe_ids": [
+        "CWE-1333"
+      ],
+      "affected": [
+        {
+          "package": "thumbor",
+          "ranges": [
+            {
+              "type": "ECOSYSTEM",
+              "events": [
+                {
+                  "introduced": "0"
+                },
+                {
+                  "fixed": "7.8.0"
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "references": [
+        {
+          "type": "WEB",
+          "url": "https://github.com/thumbor/thumbor/security/advisories/GHSA-6x26-6r6f-m537"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/thumbor/thumbor/commit/68876715350c6c8f49c324e5515e64908830aed7"
+        },
+        {
+          "type": "PACKAGE",
+          "url": "https://github.com/thumbor/thumbor"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/thumbor/thumbor/releases/tag/7.8.0"
+        }
+      ],
+      "source": "https://api.osv.dev/v1/vulns/GHSA-6x26-6r6f-m537",
+      "related_advisories": [],
+      "status": "ok"
+    },
+    "fix_commit": {
+      "status": "ok",
+      "sha": "68876715350c6c8f49c324e5515e64908830aed7",
+      "authored_at": "2026-05-30T18:31:20-03:00",
+      "committed_at": "2026-05-30T20:04:25-03:00",
+      "message": "fix(http_loader): harden ALLOWED_SOURCES pattern handling\n\nTreat plain string ALLOWED_SOURCES entries as literal hostnames by escaping\nthem before matching, so dots do not behave as regex wildcards.\n\nKeep backward compatibility for legacy regex-like strings by detecting regex\nmarkers, warning once, and matching them as before. Compiled re.Pattern\nentries continue to match the normalized full URL.\n\nUpdate docs/config text and tests for literal strings, legacy regex strings,\ncompiled regexes, and startup warnings.",
+      "url": "https://github.com/thumbor/thumbor/commit/68876715350c6c8f49c324e5515e64908830aed7"
+    },
+    "pull_requests": [],
+    "pull_requests_status": "ok",
+    "enriched_at": "2026-11-13T22:46:21+00:00",
+    "note": "Human-written context from OSV and the project's git history. Answer-bearing: never include in model prompts."
+  }
+}

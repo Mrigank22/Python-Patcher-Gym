@@ -1,0 +1,285 @@
+{
+  "id": "PYSEC-2022-43002",
+  "aliases": [
+    "CVE-2022-4314",
+    "GHSA-g594-55mp-f6q8"
+  ],
+  "cwes": [
+    "unknown"
+  ],
+  "severity": "",
+  "package": "rdiffweb",
+  "repo": {
+    "owner": "ikus060",
+    "name": "rdiffweb",
+    "url": "https://github.com/ikus060/rdiffweb"
+  },
+  "base_commit": "979ab34bdb37b644a7d742323e3249f5db463354",
+  "fix_commit": "b2df3679564d0daa2856213bb307d3e34bd89a25",
+  "python_requires": "",
+  "changed_source_files": [
+    "rdiffweb/core/librdiff.py",
+    "rdiffweb/core/model/_repo.py",
+    "rdiffweb/core/rdw_templating.py"
+  ],
+  "changed_test_files": [
+    "rdiffweb/controller/tests/test_page_admin_users.py",
+    "rdiffweb/core/model/tests/test_user.py",
+    "rdiffweb/core/tests/test_librdiff.py"
+  ],
+  "source_patch": "diff --git a/rdiffweb/core/librdiff.py b/rdiffweb/core/librdiff.py\nindex 65e90b9..3669d8d 100644\n--- a/rdiffweb/core/librdiff.py\n+++ b/rdiffweb/core/librdiff.py\n@@ -845,21 +845,16 @@ class RdiffRepo(object):\n \n     \"\"\"Represent one rdiff-backup repository.\"\"\"\n \n-    def __init__(self, user_root, path, encoding):\n-        if isinstance(user_root, str):\n-            user_root = os.fsencode(user_root)\n-        if isinstance(path, str):\n-            path = os.fsencode(path)\n-        assert isinstance(user_root, bytes)\n-        assert isinstance(path, bytes)\n-        assert encoding\n+    def __init__(self, full_path, encoding):\n+        assert encoding, 'encoding is required'\n         self._encoding = encodings.search_function(encoding)\n-        assert self._encoding\n-        self.path = path.strip(b\"/\")\n-        if self.path:\n-            self.full_path = os.path.normpath(os.path.join(user_root, self.path))\n-        else:\n-            self.full_path = os.path.normpath(user_root)\n+        assert self._encoding, 'encoding must be a valid charset'\n+\n+        # Validate and sanitize the full_path\n+        assert full_path, 'full path is required'\n+        self.full_path = os.fsencode(full_path) if isinstance(full_path, str) else full_path\n+        assert os.path.isabs(self.full_path), 'full_path must be absolute path'\n+        self.full_path = os.path.normpath(self.full_path)\n \n         # The location of rdiff-backup-data directory.\n         self._data_path = os.path.join(self.full_path, RDIFF_BACKUP_DATA)\n@@ -1087,10 +1082,8 @@ class RdiffRepo(object):\n         assert isinstance(path, bytes)\n         path = path.strip(b'/')\n         if path in [b'.', b'']:\n-            # For repository we use either path if defined or the directory base name\n-            if not self.path:\n-                return self._decode(unquote(os.path.basename(self.full_path)))\n-            return self._decode(unquote(self.path))\n+            # For repository the directory base name\n+            return self._decode(unquote(os.path.basename(self.full_path)))\n         else:\n             # For path, we use the dir name\n             return self._decode(unquote(os.path.basename(path)))\ndiff --git a/rdiffweb/core/model/_repo.py b/rdiffweb/core/model/_repo.py\nindex a09c0fe..2431490 100644\n--- a/rdiffweb/core/model/_repo.py\n+++ b/rdiffweb/core/model/_repo.py\n@@ -133,14 +133,14 @@ class RepoObject(Base, RdiffRepo):\n \n     @orm.reconstructor\n     def __init_on_load__(self):\n-        RdiffRepo.__init__(\n-            self, self.user.user_root, self.repopath, encoding=self.encoding or RepoObject.DEFAULT_REPO_ENCODING\n-        )\n-\n-    @property\n-    def displayname(self):\n-        # Repository displayName is the \"repopath\" too.\n-        return self.repopath.strip('/')\n+        # RdiffRepo required an absolute full path, When the user_root is invalid, let generate an invalid full path.\n+        if not self.user.user_root:\n+            full_path = os.path.join('/user_has_an_empty_user_root/', self.repopath.strip('/'))\n+        elif not os.path.isabs(self.user.user_root):\n+            full_path = os.path.join('/user_has_a_relative_user_root/', self.repopath.strip('/'))\n+        else:\n+            full_path = os.path.join(self.user.user_root, self.repopath.strip('/'))\n+        RdiffRepo.__init__(self, full_path, encoding=self.encoding or RepoObject.DEFAULT_REPO_ENCODING)\n \n     @property\n     def name(self):\ndiff --git a/rdiffweb/core/rdw_templating.py b/rdiffweb/core/rdw_templating.py\nindex 7410066..07f8dd8 100644\n--- a/rdiffweb/core/rdw_templating.py\n+++ b/rdiffweb/core/rdw_templating.py\n@@ -167,12 +167,12 @@ def url_for(*args, **kwargs):\n     for chunk in args:\n         if not chunk:\n             continue\n-        if hasattr(chunk, 'owner') and hasattr(chunk, 'path'):\n+        if hasattr(chunk, 'owner') and hasattr(chunk, 'repopath'):\n             # This is a RepoObject\n             path += \"/\"\n             path += chunk.owner\n             path += \"/\"\n-            path += rdw_helpers.quote_url(chunk.path.strip(b\"/\"))\n+            path += rdw_helpers.quote_url(chunk.repopath.strip(\"/\"))\n         elif hasattr(chunk, 'path'):\n             # This is a DirEntry\n             if chunk.path:\n",
+  "test_patch": "diff --git a/rdiffweb/controller/tests/test_page_admin_users.py b/rdiffweb/controller/tests/test_page_admin_users.py\nindex b437d67..55e8a1c 100644\n--- a/rdiffweb/controller/tests/test_page_admin_users.py\n+++ b/rdiffweb/controller/tests/test_page_admin_users.py\n@@ -396,12 +396,8 @@ class AbstractAdminTest(rdiffweb.test.WebCase):\n         self.assertInBody(\"Cannot edit user `invalid`: user doesn&#39;t exists\")\n \n     def test_user_invalid_root(self):\n-        # Delete all user's\n-        for user in UserObject.query.all():\n-            if user.username != self.USERNAME:\n-                user.delete().commit()\n         # Change the user's root\n-        user = UserObject.get_user('admin')\n+        user = UserObject.get_user(self.USERNAME)\n         user.user_root = \"/invalid\"\n         user.commit()\n         self.getPage(\"/admin/users\")\ndiff --git a/rdiffweb/core/model/tests/test_user.py b/rdiffweb/core/model/tests/test_user.py\nindex 497e073..4db6c6d 100644\n--- a/rdiffweb/core/model/tests/test_user.py\n+++ b/rdiffweb/core/model/tests/test_user.py\n@@ -433,6 +433,26 @@ class UserObjectTest(rdiffweb.test.WebCase):\n         userobj.expire()\n         self.assertEqual([''], sorted([r.name for r in userobj.repo_objs]))\n \n+    def test_refresh_repos_with_empty_userroot(self):\n+        # Given a user with valid repositories relative to root\n+        userobj = UserObject.get_user(self.USERNAME)\n+        for repo in userobj.repo_objs:\n+            repo.repopath = self.testcases[1:] + '/' + repo.repopath\n+            repo.add().commit()\n+        userobj.user_root = '/'\n+        userobj.add().commit()\n+        self.assertEqual(['interrupted', 'ok'], sorted([r.status[0] for r in userobj.repo_objs]))\n+        # When updating it's userroot directory to an empty value\n+        userobj.user_root = ''\n+        userobj.add().commit()\n+        UserObject.session.expire_all()\n+        # Then close session\n+        cherrypy.tools.db.on_end_resource()\n+        # Then repo status is \"broken\"\n+        userobj = UserObject.get_user(self.USERNAME)\n+        self.assertFalse(userobj.valid_user_root())\n+        self.assertEqual(['failed', 'failed'], [r.status[0] for r in userobj.repo_objs])\n+\n \n class UserObjectWithAdminPassword(rdiffweb.test.WebCase):\n \ndiff --git a/rdiffweb/core/tests/test_librdiff.py b/rdiffweb/core/tests/test_librdiff.py\nindex 6b53cef..6b2bc7d 100644\n--- a/rdiffweb/core/tests/test_librdiff.py\n+++ b/rdiffweb/core/tests/test_librdiff.py\n@@ -52,7 +52,7 @@ from rdiffweb.core.librdiff import (\n class MockRdiffRepo(RdiffRepo):\n     def __init__(self):\n         p = bytes(pkg_resources.resource_filename('rdiffweb.core', 'tests'), encoding='utf-8')  # @UndefinedVariable\n-        RdiffRepo.__init__(self, os.path.dirname(p), os.path.basename(p), encoding='utf-8')\n+        RdiffRepo.__init__(self, p, encoding='utf-8')\n         self.root_path = MockDirEntry(self)\n \n \n@@ -221,7 +221,7 @@ class RdiffRepoTest(unittest.TestCase):\n         # Define location of testcases\n         self.testcases_dir = os.path.normpath(os.path.join(self.temp_dir, 'testcases'))\n         self.testcases_dir = self.testcases_dir.encode('utf8')\n-        self.repo = RdiffRepo(self.temp_dir, b'testcases', encoding='utf-8')\n+        self.repo = RdiffRepo(os.path.join(self.temp_dir, 'testcases'), encoding='utf-8')\n \n     def tearDown(self):\n         shutil.rmtree(self.temp_dir.encode('utf8'), True)\n@@ -230,14 +230,13 @@ class RdiffRepoTest(unittest.TestCase):\n         self.assertEqual('testcases', self.repo.display_name)\n \n     def test_init_with_absolute(self):\n-        self.repo = RdiffRepo(self.temp_dir, '/testcases', encoding='utf-8')\n+        self.repo = RdiffRepo(os.path.join(self.temp_dir, '/testcases'), encoding='utf-8')\n         self.assertEqual('testcases', self.repo.display_name)\n \n     def test_init_with_invalid(self):\n-        self.repo = RdiffRepo(self.temp_dir, 'invalid', encoding='utf-8')\n+        self.repo = RdiffRepo(os.path.join(self.temp_dir, 'invalid'), encoding='utf-8')\n         self.assertEqual('failed', self.repo.status[0])\n         self.assertEqual(None, self.repo.last_backup_date)\n-        self.assertEqual(b'invalid', self.repo.path)\n         self.assertEqual('invalid', self.repo.display_name)\n \n     @parameterized.expand(\n@@ -534,7 +533,7 @@ class RdiffRepoTest(unittest.TestCase):\n             0000,\n         )\n         # Create repo again to query status\n-        self.repo = RdiffRepo(self.temp_dir, b'testcases', encoding='utf-8')\n+        self.repo = RdiffRepo(os.path.join(self.temp_dir, 'testcases'), encoding='utf-8')\n         status = self.repo.status\n         self.assertEqual('failed', status[0])\n \n@@ -545,7 +544,7 @@ class RdiffRepoTest(unittest.TestCase):\n         # Change the permissions of the files.\n         os.chmod(os.path.join(self.testcases_dir, b'rdiff-backup-data'), 0000)\n         # Query status.\n-        self.repo = RdiffRepo(self.temp_dir, b'testcases', encoding='utf-8')\n+        self.repo = RdiffRepo(os.path.join(self.temp_dir, 'testcases'), encoding='utf-8')\n         status = self.repo.status\n         self.assertEqual('failed', status[0])\n         # Make sure history entry doesn't raise error\n",
+  "summary": "",
+  "era": "recent",
+  "verified": true,
+  "instruction": "The package `rdiffweb` has a security vulnerability (unknown). A regression test describing the required secure behaviour has been added to the repository. Modify the package source so the test passes while keeping existing behaviour intact. Do not edit tests.",
+  "f2p_tests": [
+    "rdiffweb.core.tests.test_librdiff.FileStatisticsEntryTest::test_get_mirror_size",
+    "rdiffweb.core.tests.test_librdiff.FileStatisticsEntryTest::test_get_mirror_size_gzip",
+    "rdiffweb.core.tests.test_librdiff.FileStatisticsEntryTest::test_get_source_size",
+    "rdiffweb.core.tests.test_librdiff.FileStatisticsEntryTest::test_get_source_size_gzip",
+    "rdiffweb.core.tests.test_librdiff.LogEntryTest::test_errors_tail_0_with_uncompress",
+    "rdiffweb.core.tests.test_librdiff.LogEntryTest::test_errors_tail_1_with_compress",
+    "rdiffweb.core.tests.test_librdiff.RdiffDirEntryTest::test_change_dates",
+    "rdiffweb.core.tests.test_librdiff.RdiffDirEntryTest::test_change_dates_with_exists",
+    "rdiffweb.core.tests.test_librdiff.RdiffDirEntryTest::test_display_name",
+    "rdiffweb.core.tests.test_librdiff.RdiffDirEntryTest::test_file_size",
+    "rdiffweb.core.tests.test_librdiff.RdiffDirEntryTest::test_file_size_without_stats",
+    "rdiffweb.core.tests.test_librdiff.RdiffDirEntryTest::test_init",
+    "rdiffweb.core.tests.test_librdiff.RdiffRepoTest::test_backup_log",
+    "rdiffweb.core.tests.test_librdiff.RdiffRepoTest::test_error_log_range",
+    "rdiffweb.core.tests.test_librdiff.RdiffRepoTest::test_fstat_00_with_root",
+    "rdiffweb.core.tests.test_librdiff.RdiffRepoTest::test_fstat_01_with_dir",
+    "rdiffweb.core.tests.test_librdiff.RdiffRepoTest::test_fstat_02_with_dir_utf8_char",
+    "rdiffweb.core.tests.test_librdiff.RdiffRepoTest::test_fstat_03_with_dir",
+    "rdiffweb.core.tests.test_librdiff.RdiffRepoTest::test_fstat_04_with_file",
+    "rdiffweb.core.tests.test_librdiff.RdiffRepoTest::test_fstat_05_with_broken_symlink",
+    "rdiffweb.core.tests.test_librdiff.RdiffRepoTest::test_fstat_06_with_char_to_quote",
+    "rdiffweb.core.tests.test_librdiff.RdiffRepoTest::test_fstat_07_with_char_to_quote",
+    "rdiffweb.core.tests.test_librdiff.RdiffRepoTest::test_fstat_08_with_char_to_quote",
+    "rdiffweb.core.tests.test_librdiff.RdiffRepoTest::test_fstat_09_with_loop_symlink",
+    "rdiffweb.core.tests.test_librdiff.RdiffRepoTest::test_fstat_10_with_subdir_symlink",
+    "rdiffweb.core.tests.test_librdiff.RdiffRepoTest::test_fstat_outside_repo",
+    "rdiffweb.core.tests.test_librdiff.RdiffRepoTest::test_init",
+    "rdiffweb.core.tests.test_librdiff.RdiffRepoTest::test_init_with_absolute",
+    "rdiffweb.core.tests.test_librdiff.RdiffRepoTest::test_init_with_invalid",
+    "rdiffweb.core.tests.test_librdiff.RdiffRepoTest::test_listdir_0_with_root",
+    "rdiffweb.core.tests.test_librdiff.RdiffRepoTest::test_listdir_1_with_children_utf8_char",
+    "rdiffweb.core.tests.test_librdiff.RdiffRepoTest::test_listdir_2_with_dir_utf8_char",
+    "rdiffweb.core.tests.test_librdiff.RdiffRepoTest::test_listdir_3_with_dir",
+    "rdiffweb.core.tests.test_librdiff.RdiffRepoTest::test_listdir_4_with_file",
+    "rdiffweb.core.tests.test_librdiff.RdiffRepoTest::test_listdir_5_with_broken_symlink",
+    "rdiffweb.core.tests.test_librdiff.RdiffRepoTest::test_listdir_6_with_loop_symlink",
+    "rdiffweb.core.tests.test_librdiff.RdiffRepoTest::test_listdir_7_with_subdir_symlink",
+    "rdiffweb.core.tests.test_librdiff.RdiffRepoTest::test_listdir_attributes",
+    "rdiffweb.core.tests.test_librdiff.RdiffRepoTest::test_listdir_outside_repo",
+    "rdiffweb.core.tests.test_librdiff.RdiffRepoTest::test_restore_log",
+    "rdiffweb.core.tests.test_librdiff.RdiffRepoTest::test_session_statistics_00_with_idx_1",
+    "rdiffweb.core.tests.test_librdiff.RdiffRepoTest::test_session_statistics_01_with_idx_2",
+    "rdiffweb.core.tests.test_librdiff.RdiffRepoTest::test_session_statistics_02_with_idx_3",
+    "rdiffweb.core.tests.test_librdiff.RdiffRepoTest::test_session_statistics_03_with_neg_idx_1",
+    "rdiffweb.core.tests.test_librdiff.RdiffRepoTest::test_session_statistics_04_with_date",
+    "rdiffweb.core.tests.test_librdiff.RdiffRepoTest::test_session_statistics_05_with_slice_idx",
+    "rdiffweb.core.tests.test_librdiff.RdiffRepoTest::test_session_statistics_06_with_slice_date_start",
+    "rdiffweb.core.tests.test_librdiff.RdiffRepoTest::test_session_statistics_07_with_slice_date_start_stop",
+    "rdiffweb.core.tests.test_librdiff.RdiffRepoTest::test_session_statistics_08_with_slice_date_start_stop_exact_match",
+    "rdiffweb.core.tests.test_librdiff.RdiffRepoTest::test_session_statistics_09_with_slice_invalid_idx",
+    "rdiffweb.core.tests.test_librdiff.RdiffRepoTest::test_session_statistics_10_with_keyerror_date",
+    "rdiffweb.core.tests.test_librdiff.RdiffRepoTest::test_session_statistics_11_with_keyerror_int",
+    "rdiffweb.core.tests.test_librdiff.RdiffRepoTest::test_status",
+    "rdiffweb.core.tests.test_librdiff.RdiffRepoTest::test_status_access_denied_current_mirror",
+    "rdiffweb.core.tests.test_librdiff.RdiffRepoTest::test_status_access_denied_rdiff_backup_data",
+    "rdiffweb.core.tests.test_librdiff.RdiffRepoTest::test_unquote",
+    "rdiffweb.core.tests.test_librdiff.RdiffRepoTest::test_with_invalid",
+    "rdiffweb.core.tests.test_librdiff.RdiffRepoTest::test_with_rdiff_backup_data",
+    "rdiffweb.core.tests.test_librdiff.SessionStatisticsEntryTest::test_getattr"
+  ],
+  "p2p_tests": [
+    "rdiffweb.core.tests.test_librdiff.FileErrorTest::test_init",
+    "rdiffweb.core.tests.test_librdiff.IncrementEntryTest::test_extract_date",
+    "rdiffweb.core.tests.test_librdiff.IncrementEntryTest::test_init",
+    "rdiffweb.core.tests.test_librdiff.RdiffTimeTest::test_add",
+    "rdiffweb.core.tests.test_librdiff.RdiffTimeTest::test_compare",
+    "rdiffweb.core.tests.test_librdiff.RdiffTimeTest::test_init_0",
+    "rdiffweb.core.tests.test_librdiff.RdiffTimeTest::test_init_1_2014_11_05T21_04_30Z",
+    "rdiffweb.core.tests.test_librdiff.RdiffTimeTest::test_init_2_2014_11_05T16_04_30_05_00",
+    "rdiffweb.core.tests.test_librdiff.RdiffTimeTest::test_init_3_2014_11_05T23_04_30_02_00",
+    "rdiffweb.core.tests.test_librdiff.RdiffTimeTest::test_init_4_2014_11_05T23_04_30_02_00",
+    "rdiffweb.core.tests.test_librdiff.RdiffTimeTest::test_init_now",
+    "rdiffweb.core.tests.test_librdiff.RdiffTimeTest::test_int",
+    "rdiffweb.core.tests.test_librdiff.RdiffTimeTest::test_set_time",
+    "rdiffweb.core.tests.test_librdiff.RdiffTimeTest::test_str",
+    "rdiffweb.core.tests.test_librdiff.RdiffTimeTest::test_sub"
+  ],
+  "test_files": [
+    "rdiffweb/controller/tests/test_page_admin_users.py",
+    "rdiffweb/core/model/tests/test_user.py",
+    "rdiffweb/core/tests/test_librdiff.py"
+  ],
+  "python": "3.11",
+  "n_before_pass": 15,
+  "n_after_pass": 74,
+  "stability": {
+    "runs": 3,
+    "f2p_dropped": 0,
+    "p2p_dropped": 0
+  },
+  "pip_freeze": [
+    "annotated-doc==0.0.6",
+    "annotated-types==0.8.0",
+    "APScheduler==3.11.3",
+    "argon2-cffi==25.1.0",
+    "argon2-cffi-bindings==26.2.0",
+    "babel==2.18.0",
+    "backports.tarfile==1.2.0",
+    "cached-property==2.0.1",
+    "certifi==2026.10.23",
+    "cffi==2.1.1",
+    "charset-normalizer==3.5.2",
+    "cheroot==11.1.2",
+    "CherryPy==18.10.0",
+    "ConfigArgParse==1.9.0",
+    "distro==1.9.0",
+    "freezegun==1.5.5",
+    "humanfriendly==10.0",
+    "idna==3.20",
+    "iniconfig==2.3.1",
+    "jaraco.collections==5.2.1",
+    "jaraco.context==6.1.2",
+    "jaraco.functools==4.6.0",
+    "jaraco.text==4.3.0",
+    "Jinja2==3.1.6",
+    "ldap3==2.9.1",
+    "markdown-it-py==4.3.0",
+    "MarkupSafe==2.1.5",
+    "mdurl==0.1.2",
+    "mock==5.2.0",
+    "more-itertools==11.2.1",
+    "nose==1.3.7",
+    "packaging==26.3",
+    "parameterized==0.9.0",
+    "pip==24.0",
+    "pluggy==1.7.0",
+    "portend==3.2.1",
+    "psutil==7.2.2",
+    "pyasn1==0.6.5",
+    "pycparser==3.12",
+    "pydantic==2.14.3",
+    "pydantic_core==2.50.4",
+    "Pygments==2.21.0",
+    "pytest==9.2.0",
+    "pytest-asyncio==1.5.0",
+    "pytest-mock==3.17.0",
+    "python-dateutil==4.0.0",
+    "PyYAML==6.0.3",
+    "requests==2.34.2",
+    "requests-mock==1.12.1",
+    "responses==0.26.3",
+    "rich==15.0.0",
+    "setuptools==79.0.1",
+    "shellingham==1.5.4",
+    "SQLAlchemy==2.1.8",
+    "tempora==5.13.0",
+    "typer==0.29.1",
+    "typer-slim==0.24.0",
+    "typing-inspection==0.4.5",
+    "typing_extensions==4.16.0",
+    "tzdata==2026.6",
+    "tzlocal==5.4.5",
+    "urllib3==2.8.0",
+    "wheel==0.46.3",
+    "WTForms==2.3.3",
+    "zc.lockfile==4.1",
+    "zxcvbn==4.5.0"
+  ],
+  "reference": {
+    "schema": 1,
+    "advisory": {
+      "id": "PYSEC-2022-43002",
+      "summary": "",
+      "details": "Improper Privilege Management in GitHub repository ikus060/rdiffweb prior to 2.5.2.",
+      "aliases": [
+        "CVE-2022-4314",
+        "GHSA-g594-55mp-f6q8"
+      ],
+      "published": "2022-12-12T18:15:00Z",
+      "modified": "2026-06-10T17:02:34.012542376Z",
+      "severity": null,
+      "cwe_ids": [],
+      "affected": [
+        {
+          "package": "rdiffweb",
+          "ranges": [
+            {
+              "type": "GIT",
+              "repo": "https://github.com/ikus060/rdiffweb",
+              "events": [
+                {
+                  "introduced": "0"
+                },
+                {
+                  "fixed": "b2df3679564d0daa2856213bb307d3e34bd89a25"
+                }
+              ]
+            },
+            {
+              "type": "ECOSYSTEM",
+              "events": [
+                {
+                  "introduced": "0"
+                },
+                {
+                  "fixed": "2.5.2"
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "references": [
+        {
+          "type": "FIX",
+          "url": "https://github.com/ikus060/rdiffweb/commit/b2df3679564d0daa2856213bb307d3e34bd89a25"
+        },
+        {
+          "type": "EVIDENCE",
+          "url": "https://huntr.dev/bounties/b2dc504d-92ae-4221-a096-12ff223d95a8"
+        },
+        {
+          "type": "FIX",
+          "url": "https://huntr.dev/bounties/b2dc504d-92ae-4221-a096-12ff223d95a8"
+        },
+        {
+          "type": "WEB",
+          "url": "https://huntr.dev/bounties/b2dc504d-92ae-4221-a096-12ff223d95a8"
+        },
+        {
+          "type": "ADVISORY",
+          "url": "https://github.com/advisories/GHSA-g594-55mp-f6q8"
+        }
+      ],
+      "source": "https://api.osv.dev/v1/vulns/PYSEC-2022-43002",
+      "related_advisories": [
+        {
+          "id": "GHSA-g594-55mp-f6q8",
+          "summary": "Improper Privilege Management in rdiffweb",
+          "details": "Unauthorized access to settings update, logs , history, delete etc in GitHub repository ikus060/rdiffweb prior to 2.5.2.",
+          "source": "https://api.osv.dev/v1/vulns/GHSA-g594-55mp-f6q8"
+        }
+      ],
+      "status": "ok"
+    },
+    "fix_commit": {
+      "status": "ok",
+      "sha": "b2df3679564d0daa2856213bb307d3e34bd89a25",
+      "authored_at": "2022-11-24T13:21:05-05:00",
+      "committed_at": "2022-11-24T14:05:17-05:00",
+      "message": "Block repository access when user_root directory is empty or a relative path",
+      "url": "https://github.com/ikus060/rdiffweb/commit/b2df3679564d0daa2856213bb307d3e34bd89a25"
+    },
+    "pull_requests": [],
+    "pull_requests_status": "ok",
+    "enriched_at": "2026-11-13T17:57:58+00:00",
+    "note": "Human-written context from OSV and the project's git history. Answer-bearing: never include in model prompts."
+  }
+}

@@ -1,0 +1,180 @@
+{
+  "id": "GHSA-pq5p-34cr-23v9",
+  "aliases": [
+    "CVE-2025-61920",
+    "PYSEC-2026-1203"
+  ],
+  "cwes": [
+    "CWE-20",
+    "CWE-400",
+    "CWE-770"
+  ],
+  "severity": "HIGH",
+  "package": "authlib",
+  "repo": {
+    "owner": "authlib",
+    "name": "authlib",
+    "url": "https://github.com/authlib/authlib"
+  },
+  "base_commit": "75ad6d4d625613d9d6cbbb91f5b559e071d8493b",
+  "fix_commit": "867e3f87b072347a1ae9cf6983cc8bbf88447e5e",
+  "python_requires": ">=3.9",
+  "changed_source_files": [
+    "authlib/jose/rfc7515/jws.py",
+    "authlib/jose/util.py"
+  ],
+  "changed_test_files": [
+    "tests/jose/test_jws.py"
+  ],
+  "source_patch": "diff --git a/authlib/jose/rfc7515/jws.py b/authlib/jose/rfc7515/jws.py\nindex 3cb226b..65a7e97 100644\n--- a/authlib/jose/rfc7515/jws.py\n+++ b/authlib/jose/rfc7515/jws.py\n@@ -34,6 +34,8 @@ class JsonWebSignature:\n         ]\n     )\n \n+    MAX_CONTENT_LENGTH: int = 256000\n+\n     #: Defined available JWS algorithms in the registry\n     ALGORITHMS_REGISTRY = {}\n \n@@ -89,6 +91,9 @@ class JsonWebSignature:\n \n         .. _`Section 7.1`: https://tools.ietf.org/html/rfc7515#section-7.1\n         \"\"\"\n+        if len(s) > self.MAX_CONTENT_LENGTH:\n+            raise ValueError(\"Serialization is too long.\")\n+\n         try:\n             s = to_bytes(s)\n             signing_input, signature_segment = s.rsplit(b\".\", 1)\ndiff --git a/authlib/jose/util.py b/authlib/jose/util.py\nindex 3dfeec3..848b950 100644\n--- a/authlib/jose/util.py\n+++ b/authlib/jose/util.py\n@@ -7,6 +7,9 @@ from authlib.jose.errors import DecodeError\n \n \n def extract_header(header_segment, error_cls):\n+    if len(header_segment) > 256000:\n+        raise ValueError(\"Value of header is too long\")\n+\n     header_data = extract_segment(header_segment, error_cls, \"header\")\n \n     try:\n@@ -20,6 +23,9 @@ def extract_header(header_segment, error_cls):\n \n \n def extract_segment(segment, error_cls, name=\"payload\"):\n+    if len(segment) > 256000:\n+        raise ValueError(f\"Value of {name} is too long\")\n+\n     try:\n         return urlsafe_b64decode(segment)\n     except (TypeError, binascii.Error) as exc:\n",
+  "test_patch": "diff --git a/tests/jose/test_jws.py b/tests/jose/test_jws.py\nindex 76902c7..8eae4b5 100644\n--- a/tests/jose/test_jws.py\n+++ b/tests/jose/test_jws.py\n@@ -297,3 +297,20 @@ def test_ES256K_alg():\n     header, payload = data[\"header\"], data[\"payload\"]\n     assert payload == b\"hello\"\n     assert header[\"alg\"] == \"ES256K\"\n+\n+\n+def test_deserialize_exceeds_length():\n+    jws = JsonWebSignature()\n+    value = \"aa\" * 256000\n+\n+    # header exceeds length\n+    with pytest.raises(ValueError):\n+        jws.deserialize(value + \".\" + value + \".\" + value, \"\")\n+\n+    # payload exceeds length\n+    with pytest.raises(ValueError):\n+        jws.deserialize(\"eyJhbGciOiJIUzI1NiJ9.\" + value + \".\" + value, \"\")\n+\n+    # signature exceeds length\n+    with pytest.raises(ValueError):\n+        jws.deserialize(\"eyJhbGciOiJIUzI1NiJ9.YQ.\" + value, \"\")\n",
+  "summary": "Authlib is vulnerable to Denial of Service via Oversized JOSE Segments",
+  "era": "post_cutoff",
+  "verified": true,
+  "instruction": "The package `authlib` has a security vulnerability (CWE-20, CWE-400, CWE-770). A regression test describing the required secure behaviour has been added to the repository. Modify the package source so the test passes while keeping existing behaviour intact. Do not edit tests.",
+  "f2p_tests": [
+    "tests.jose.test_jws::test_deserialize_exceeds_length"
+  ],
+  "p2p_tests": [
+    "tests.jose.test_jws::test_ES256K_alg",
+    "tests.jose.test_jws::test_ES512_alg",
+    "tests.jose.test_jws::test_bad_signature",
+    "tests.jose.test_jws::test_compact_jws",
+    "tests.jose.test_jws::test_compact_none",
+    "tests.jose.test_jws::test_compact_rsa",
+    "tests.jose.test_jws::test_compact_rsa_pss",
+    "tests.jose.test_jws::test_fail_deserialize_json",
+    "tests.jose.test_jws::test_flattened_json_jws",
+    "tests.jose.test_jws::test_function_key",
+    "tests.jose.test_jws::test_invalid_alg",
+    "tests.jose.test_jws::test_invalid_input",
+    "tests.jose.test_jws::test_nested_json_jws",
+    "tests.jose.test_jws::test_not_supported_alg",
+    "tests.jose.test_jws::test_serialize_json_empty_payload",
+    "tests.jose.test_jws::test_serialize_json_overwrite_header",
+    "tests.jose.test_jws::test_unprotected_crit_rejected_in_json_deserialize",
+    "tests.jose.test_jws::test_unprotected_crit_rejected_in_json_serialize",
+    "tests.jose.test_jws::test_validate_crit_header_with_deserialize",
+    "tests.jose.test_jws::test_validate_crit_header_with_serialize",
+    "tests.jose.test_jws::test_validate_header"
+  ],
+  "test_files": [
+    "tests/jose/test_jws.py"
+  ],
+  "python": "3.9",
+  "n_before_pass": 21,
+  "n_after_pass": 22,
+  "stability": {
+    "runs": 3,
+    "f2p_dropped": 0,
+    "p2p_dropped": 0
+  },
+  "pip_freeze": [
+    "backports.asyncio.runner==1.2.0",
+    "certifi==2026.10.23",
+    "cffi==2.0.0",
+    "charset-normalizer==3.5.2",
+    "cryptography==50.0.2",
+    "exceptiongroup==1.3.1",
+    "freezegun==1.5.5",
+    "idna==3.20",
+    "iniconfig==2.1.0",
+    "mock==5.2.0",
+    "nose==1.3.7",
+    "packaging==26.3",
+    "pip==23.0.1",
+    "pluggy==1.6.0",
+    "pycparser==2.23",
+    "Pygments==2.21.0",
+    "pytest==8.4.2",
+    "pytest-asyncio==1.2.0",
+    "pytest-mock==3.15.1",
+    "python-dateutil==3.0.0",
+    "PyYAML==6.0.3",
+    "requests==2.32.5",
+    "requests-mock==1.12.1",
+    "responses==0.26.3",
+    "setuptools==79.0.1",
+    "six==1.17.0",
+    "tomli==2.5.0",
+    "typing_extensions==4.16.0",
+    "tzdata==2026.6",
+    "urllib3==2.6.3",
+    "wheel==0.45.1"
+  ],
+  "reference": {
+    "schema": 1,
+    "advisory": {
+      "id": "GHSA-pq5p-34cr-23v9",
+      "summary": "Authlib is vulnerable to Denial of Service via Oversized JOSE Segments",
+      "details": "**Summary**\nAuthlib’s JOSE implementation accepts unbounded JWS/JWT header and signature segments. A remote attacker can craft a token whose base64url‑encoded header or signature spans hundreds of megabytes. During verification, Authlib decodes and parses the full input before it is rejected, driving CPU and memory consumption to hostile levels and enabling denial of service.\n\n**Impact**\n\n- Attack vector: unauthenticated network attacker submits a malicious JWS/JWT.\n\n- Effect: base64 decode + JSON/crypto processing of huge buffers pegs CPU and allocates large amounts of RAM; a single request can exhaust service capacity.\n\n- Observed behaviour: on a test host, the legacy code verified a 500 MB header, consuming ~4 GB RSS and ~9 s CPU before failing.\n\n- Severity: High. CVSS v3.1: AV:N/AC:L/PR:N/UI:N/S:U/C:N/I:N/A:H (7.5).\n\nAffected Versions\nAuthlib ≤ 1.6.3 (and earlier) when verifying JWS/JWT tokens. Later snapshots with 256 KB header/signature limits are not affected.\n\n**Proof of concept**\n\nLocal demo (do not run against third-party systems):\nDownload [jws_segment_dos_demo.py](https://github.com/user-attachments/files/22450820/jws_segment_dos_demo.py) the PoC in direcotry authlib/\nRun following Command\n```\npython3 jws_segment_dos_demo.py --variant both --sizes \"500MB\" --fork-per-case\n\n```\nEnvironment: Python 3.13.6, Authlib 1.6.4, Linux x86_64, CPUs=8 \nSample output: Refined\n<img width=\"1295\" height=\"306\" alt=\"image\" src=\"https://github.com/user-attachments/assets/6dd8410f-bc36-4717-8cee-649bac9bf291\" />\n\n\n\n\nThe compilation script prints separate “[ATTACKER]” (token construction) and “[SERVER]” (Authlib verification) RSS deltas so defenders can distinguish client-side preparation from server-side amplification. Regression tests authlib/tests/dos/test_jose_dos.py further capture the issue; the saved original_util.py/original_jws.py reproductions still accept the malicious payload.\n\n**Remediation**\n\n- Apply the upstream patch that introduces decoded size limits:\n\n- MAX_HEADER_SEGMENT_BYTES = 256 KB\n\n- MAX_SIGNATURE_SEGMENT_BYTES = 256 KB\n\n- Enforce Limits in authlib/jose/util.extract_segment and _extract_signature.\n\n- Deploy the patched release immediately.\n\n- For additional defence in depth, reject JWS/JWT inputs above a few kilobytes at the proxy or WAF layer, and rate-limit verification endpoints.\n\n**Workarounds (temporary)**\n\n- Enforce input size limits before handing tokens to Authlib.\n\n- Use application-level throttling to reduce amplification risk.\n\n**Resources**\n\n- Demo script: jws_segment_dos_demo.py\n\n- Tests: authlib/tests/dos/test_jose_dos.py\n\n- OWASP JWT Cheat Sheet (DoS guidance)",
+      "aliases": [
+        "CVE-2025-61920",
+        "PYSEC-2026-1203"
+      ],
+      "published": "2025-10-10T20:26:43Z",
+      "modified": "2026-09-10T03:50:30.223430893Z",
+      "severity": "HIGH",
+      "cwe_ids": [
+        "CWE-20",
+        "CWE-400",
+        "CWE-770"
+      ],
+      "affected": [
+        {
+          "package": "authlib",
+          "ranges": [
+            {
+              "type": "ECOSYSTEM",
+              "events": [
+                {
+                  "introduced": "0"
+                },
+                {
+                  "fixed": "1.6.5"
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "references": [
+        {
+          "type": "WEB",
+          "url": "https://github.com/authlib/authlib/security/advisories/GHSA-pq5p-34cr-23v9"
+        },
+        {
+          "type": "ADVISORY",
+          "url": "https://nvd.nist.gov/vuln/detail/CVE-2025-61920"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/authlib/authlib/commit/867e3f87b072347a1ae9cf6983cc8bbf88447e5e"
+        },
+        {
+          "type": "PACKAGE",
+          "url": "https://github.com/authlib/authlib"
+        },
+        {
+          "type": "WEB",
+          "url": "https://lists.debian.org/debian-lts-announce/2025/10/msg00032.html"
+        }
+      ],
+      "source": "https://api.osv.dev/v1/vulns/GHSA-pq5p-34cr-23v9",
+      "related_advisories": [],
+      "status": "ok"
+    },
+    "fix_commit": {
+      "status": "ok",
+      "sha": "867e3f87b072347a1ae9cf6983cc8bbf88447e5e",
+      "authored_at": "2025-10-02T22:26:41+09:00",
+      "committed_at": "2025-10-02T22:26:41+09:00",
+      "message": "fix(jose): add size limitation to prevent DoS",
+      "url": "https://github.com/authlib/authlib/commit/867e3f87b072347a1ae9cf6983cc8bbf88447e5e"
+    },
+    "pull_requests": [],
+    "pull_requests_status": "ok",
+    "enriched_at": "2026-11-13T13:16:48+00:00",
+    "note": "Human-written context from OSV and the project's git history. Answer-bearing: never include in model prompts."
+  }
+}

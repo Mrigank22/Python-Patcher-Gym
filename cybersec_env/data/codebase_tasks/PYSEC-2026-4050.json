@@ -1,0 +1,220 @@
+{
+  "id": "PYSEC-2026-4050",
+  "aliases": [
+    "CVE-2026-9073",
+    "GHSA-7rcj-2493-83x3"
+  ],
+  "cwes": [
+    "unknown"
+  ],
+  "severity": "CVSS:3.1/AV:L/AC:L/PR:N/UI:N/S:U/C:H/I:N/A:N",
+  "package": "foreman-mcp-server",
+  "repo": {
+    "owner": "theforeman",
+    "name": "foreman-mcp-server",
+    "url": "https://github.com/theforeman/foreman-mcp-server"
+  },
+  "base_commit": "0ab639f7851996b4675863e87644159732527bda",
+  "fix_commit": "0f166d7e3e8ec554e669da17211fdffd14740e2f",
+  "python_requires": ">=3.12",
+  "changed_source_files": [
+    "src/foreman_mcp_server/middleware/logging.py"
+  ],
+  "changed_test_files": [
+    "tests/middleware/test_logging.py"
+  ],
+  "source_patch": "diff --git a/src/foreman_mcp_server/middleware/logging.py b/src/foreman_mcp_server/middleware/logging.py\nindex 3581bc7..fa2d253 100644\n--- a/src/foreman_mcp_server/middleware/logging.py\n+++ b/src/foreman_mcp_server/middleware/logging.py\n@@ -2,6 +2,21 @@ import logging\n \n from fastmcp.server.middleware import Middleware, MiddlewareContext\n \n+_SAFE_HEADERS = frozenset(\n+    {\n+        \"accept\",\n+        \"accept-encoding\",\n+        \"accept-language\",\n+        \"cache-control\",\n+        \"connection\",\n+        \"content-length\",\n+        \"content-type\",\n+        \"host\",\n+        \"mcp-session-id\",\n+        \"user-agent\",\n+    }\n+)\n+\n \n class LoggingMiddleware(Middleware):\n     \"\"\"Middleware that logs all MCP operations.\"\"\"\n@@ -33,16 +48,12 @@ class LoggingMiddleware(Middleware):\n         )\n \n     def _sanitize_headers(self, headers):\n-        \"\"\"Sanitize headers to avoid logging sensitive information.\"\"\"\n-        sanitized_headers = {}\n-        for key, value in headers.items():\n-            if key.lower() in [\n-                \"foreman_password\",\n-                \"foreman_token\",\n-                \"password\",\n-                \"token\",\n-            ]:\n-                sanitized_headers[key] = \"******\"\n-            else:\n-                sanitized_headers[key] = value\n-        return sanitized_headers\n+        \"\"\"Sanitize headers to avoid logging sensitive information.\n+\n+        Only headers in _SAFE_HEADERS have their values logged.\n+        All other header values are masked, though keys are always visible.\n+        \"\"\"\n+        return {\n+            key: value if key.lower() in _SAFE_HEADERS else \"******\"\n+            for key, value in headers.items()\n+        }\n",
+  "test_patch": "diff --git a/tests/middleware/test_logging.py b/tests/middleware/test_logging.py\nnew file mode 100644\nindex 0000000..5218496\n--- /dev/null\n+++ b/tests/middleware/test_logging.py\n@@ -0,0 +1,72 @@\n+from foreman_mcp_server.middleware.logging import _SAFE_HEADERS, LoggingMiddleware\n+\n+\n+class TestSanitizeHeaders:\n+    def setup_method(self):\n+        self.middleware = LoggingMiddleware()\n+\n+    def test_allowed_headers_pass_through(self):\n+        headers = {\n+            \"host\": \"foreman.example.com\",\n+            \"user-agent\": \"python/3.12\",\n+            \"content-type\": \"application/json\",\n+        }\n+        result = self.middleware._sanitize_headers(headers)\n+        assert result == headers\n+\n+    def test_sensitive_headers_are_masked(self):\n+        headers = {\n+            \"foreman_token\": \"secret-token-123\",\n+            \"foreman_username\": \"admin\",\n+            \"authorization\": \"Bearer abc\",\n+        }\n+        result = self.middleware._sanitize_headers(headers)\n+        assert result == {\n+            \"foreman_token\": \"******\",\n+            \"foreman_username\": \"******\",\n+            \"authorization\": \"******\",\n+        }\n+\n+    def test_case_insensitivity(self):\n+        headers = {\n+            \"Host\": \"foreman.example.com\",\n+            \"CONTENT-TYPE\": \"application/json\",\n+            \"Foreman_Token\": \"secret\",\n+        }\n+        result = self.middleware._sanitize_headers(headers)\n+        assert result[\"Host\"] == \"foreman.example.com\"\n+        assert result[\"CONTENT-TYPE\"] == \"application/json\"\n+        assert result[\"Foreman_Token\"] == \"******\"\n+\n+    def test_empty_headers(self):\n+        result = self.middleware._sanitize_headers({})\n+        assert result == {}\n+\n+    def test_mixed_headers(self):\n+        headers = {\n+            \"host\": \"foreman.example.com\",\n+            \"content-type\": \"application/json\",\n+            \"foreman_token\": \"secret-token\",\n+            \"foreman_username\": \"admin\",\n+            \"user-agent\": \"mcp-client/1.0\",\n+        }\n+        result = self.middleware._sanitize_headers(headers)\n+        assert result[\"host\"] == \"foreman.example.com\"\n+        assert result[\"content-type\"] == \"application/json\"\n+        assert result[\"user-agent\"] == \"mcp-client/1.0\"\n+        assert result[\"foreman_token\"] == \"******\"\n+        assert result[\"foreman_username\"] == \"******\"\n+\n+    def test_unknown_headers_are_masked(self):\n+        headers = {\n+            \"x-custom-secret\": \"some-value\",\n+            \"x-api-key\": \"key-123\",\n+        }\n+        result = self.middleware._sanitize_headers(headers)\n+        assert result == {\n+            \"x-custom-secret\": \"******\",\n+            \"x-api-key\": \"******\",\n+        }\n+\n+    def test_safe_headers_is_frozenset(self):\n+        assert isinstance(_SAFE_HEADERS, frozenset)\n",
+  "summary": "foreman-mcp-server Inserts Sensitive Information into Log File",
+  "era": "post_cutoff",
+  "verified": true,
+  "instruction": "The package `foreman-mcp-server` has a security vulnerability (unknown). A regression test describing the required secure behaviour has been added to the repository. Modify the package source so the test passes while keeping existing behaviour intact. Do not edit tests.",
+  "f2p_tests": [
+    "tests.middleware.test_logging.TestSanitizeHeaders::test_allowed_headers_pass_through",
+    "tests.middleware.test_logging.TestSanitizeHeaders::test_case_insensitivity",
+    "tests.middleware.test_logging.TestSanitizeHeaders::test_empty_headers",
+    "tests.middleware.test_logging.TestSanitizeHeaders::test_mixed_headers",
+    "tests.middleware.test_logging.TestSanitizeHeaders::test_safe_headers_is_frozenset",
+    "tests.middleware.test_logging.TestSanitizeHeaders::test_sensitive_headers_are_masked",
+    "tests.middleware.test_logging.TestSanitizeHeaders::test_unknown_headers_are_masked"
+  ],
+  "p2p_tests": [],
+  "test_files": [
+    "tests/middleware/test_logging.py"
+  ],
+  "python": "3.12",
+  "n_before_pass": 0,
+  "n_after_pass": 7,
+  "stability": {
+    "runs": 3,
+    "f2p_dropped": 0,
+    "p2p_dropped": 0
+  },
+  "pip_freeze": [
+    "aiofiles==25.1.0",
+    "annotated-types==0.7.0",
+    "anyio==4.13.0",
+    "apypie==0.8.0",
+    "attrs==26.1.0",
+    "Authlib==1.7.2",
+    "beartype==0.22.9",
+    "cachetools==7.1.4",
+    "certifi==2026.5.20",
+    "cffi==2.0.0",
+    "charset-normalizer==3.4.7",
+    "click==8.4.1",
+    "cryptography==48.0.0",
+    "cyclopts==4.16.1",
+    "diskcache==5.6.3",
+    "dnspython==2.8.0",
+    "docstring_parser==0.18.0",
+    "email-validator==2.3.0",
+    "exceptiongroup==1.3.1",
+    "fastmcp==2.13.3",
+    "freezegun==1.5.5",
+    "h11==0.16.0",
+    "httpcore==1.0.9",
+    "httpx==0.28.1",
+    "httpx-sse==0.4.3",
+    "idna==3.17",
+    "iniconfig==2.3.1",
+    "joserfc==1.6.8",
+    "jsonschema==4.25.1",
+    "jsonschema-path==0.5.0",
+    "jsonschema-specifications==2025.9.1",
+    "markdown-it-py==4.2.0",
+    "mcp==1.22.0",
+    "mdurl==0.1.2",
+    "mock==5.2.0",
+    "nose==1.3.7",
+    "openapi-pydantic==0.5.1",
+    "packaging==26.3",
+    "pathable==0.6.0",
+    "pathvalidate==3.3.1",
+    "pip==25.0.1",
+    "platformdirs==4.10.0",
+    "pluggy==1.7.0",
+    "py-key-value-aio==0.3.0",
+    "py-key-value-shared==0.3.0",
+    "pycparser==3.0",
+    "pydantic==2.13.4",
+    "pydantic-settings==2.14.1",
+    "pydantic_core==2.46.4",
+    "Pygments==2.20.0",
+    "PyJWT==2.13.0",
+    "pyperclip==1.11.0",
+    "pytest==9.2.0",
+    "pytest-asyncio==1.5.0",
+    "pytest-mock==3.17.0",
+    "python-dateutil==4.0.0",
+    "python-dotenv==1.2.2",
+    "python-multipart==0.0.29",
+    "PyYAML==6.0.3",
+    "referencing==0.37.0",
+    "requests==2.34.2",
+    "requests-mock==1.12.1",
+    "responses==0.26.3",
+    "rich==15.0.0",
+    "rich-rst==2.0.1",
+    "rpds-py==0.24.0",
+    "sse-starlette==3.4.4",
+    "starlette==1.2.0",
+    "typing-inspection==0.4.2",
+    "typing_extensions==4.15.0",
+    "tzdata==2026.6",
+    "urllib3==2.7.0",
+    "uvicorn==0.48.0",
+    "websockets==16.0"
+  ],
+  "reference": {
+    "schema": 1,
+    "advisory": {
+      "id": "PYSEC-2026-4050",
+      "summary": "foreman-mcp-server Inserts Sensitive Information into Log File",
+      "details": "A flaw was found in foreman-mcp-server. This component utilizes two distinct logging mechanisms that can expose sensitive session and authentication data. One mechanism logs session identifiers, which are treated as authentication credentials, at an informational level. The other, when debug logging is enabled, incompletely sanitizes HTTP request headers, leading to the cleartext logging of sensitive information such as authorization tokens and API keys. This vulnerability can result in a confidentiality breach, as sensitive authentication data is persisted in plain text within container logs, increasing the risk if logs are forwarded to a centralized platform.",
+      "aliases": [
+        "CVE-2026-9073",
+        "GHSA-7rcj-2493-83x3"
+      ],
+      "published": "2026-10-01T16:38:28.985087Z",
+      "modified": "2026-10-01T17:45:03.785318217Z",
+      "severity": null,
+      "cwe_ids": [],
+      "affected": [
+        {
+          "package": "foreman-mcp-server",
+          "ranges": [
+            {
+              "type": "ECOSYSTEM",
+              "events": [
+                {
+                  "introduced": "0"
+                },
+                {
+                  "last_affected": "0.4.2"
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "references": [
+        {
+          "type": "ADVISORY",
+          "url": "https://nvd.nist.gov/vuln/detail/CVE-2026-9073"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/theforeman/foreman-mcp-server/commit/0f166d7e3e8ec554e669da17211fdffd14740e2f"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/theforeman/foreman-mcp-server/commit/f9594e8127c77e0eed3ca482b540b88c391e8e44"
+        },
+        {
+          "type": "WEB",
+          "url": "https://access.redhat.com/errata/RHSA-2026:28405"
+        },
+        {
+          "type": "WEB",
+          "url": "https://access.redhat.com/errata/RHSA-2026:28438"
+        },
+        {
+          "type": "WEB",
+          "url": "https://access.redhat.com/security/cve/CVE-2026-9073"
+        },
+        {
+          "type": "WEB",
+          "url": "https://bugzilla.redhat.com/show_bug.cgi?id=2480151"
+        },
+        {
+          "type": "PACKAGE",
+          "url": "https://github.com/InfraMCP/foreman-mcp-server"
+        },
+        {
+          "type": "PACKAGE",
+          "url": "https://pypi.org/project/foreman-mcp-server"
+        },
+        {
+          "type": "ADVISORY",
+          "url": "https://github.com/advisories/GHSA-7rcj-2493-83x3"
+        }
+      ],
+      "source": "https://api.osv.dev/v1/vulns/PYSEC-2026-4050",
+      "related_advisories": [],
+      "status": "ok"
+    },
+    "fix_commit": {
+      "status": "ok",
+      "sha": "0f166d7e3e8ec554e669da17211fdffd14740e2f",
+      "authored_at": "2026-06-03T14:30:42+02:00",
+      "committed_at": "2026-06-23T16:54:48+02:00",
+      "message": "Switch header sanitization to be allowlist-based",
+      "url": "https://github.com/theforeman/foreman-mcp-server/commit/0f166d7e3e8ec554e669da17211fdffd14740e2f"
+    },
+    "pull_requests": [],
+    "pull_requests_status": "ok",
+    "enriched_at": "2026-11-14T14:04:08+00:00",
+    "note": "Human-written context from OSV and the project's git history. Answer-bearing: never include in model prompts."
+  }
+}

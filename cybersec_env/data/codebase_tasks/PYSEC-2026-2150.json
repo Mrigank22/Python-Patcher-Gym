@@ -1,0 +1,228 @@
+{
+  "id": "PYSEC-2026-2150",
+  "aliases": [
+    "CVE-2026-14535",
+    "GHSA-cffv-grgg-g429"
+  ],
+  "cwes": [
+    "unknown"
+  ],
+  "severity": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H",
+  "package": "fickling",
+  "repo": {
+    "owner": "trailofbits",
+    "name": "fickling",
+    "url": "https://github.com/trailofbits/fickling"
+  },
+  "base_commit": "91a40fc03544f6f92b789195078da97eb714aa41",
+  "fix_commit": "41ce7cb01edd97072994039574a2301ebb3f463d",
+  "python_requires": ">=3.10",
+  "changed_source_files": [
+    "fickling/analysis.py",
+    "fickling/ml.py"
+  ],
+  "changed_test_files": [
+    "test/test_analysis.py",
+    "test/test_bypasses.py"
+  ],
+  "source_patch": "diff --git a/fickling/analysis.py b/fickling/analysis.py\nindex d24afc8..9e213e2 100644\n--- a/fickling/analysis.py\n+++ b/fickling/analysis.py\n@@ -78,19 +78,25 @@ class AnalysisContext:\n     def results(self) -> AnalysisResults:\n         return AnalysisResults(pickled=self.pickled, results=self.previous_results)\n \n-    def shorten_code(self, ast_node) -> tuple[str, bool]:\n+    def shorten_code(self, ast_node) -> str:\n+        \"\"\"Return a short, human-readable form of an AST node for use in\n+        analysis messages. Pure formatter — does not touch dedup state.\n+        \"\"\"\n         code = unparse(ast_node).strip()\n         if len(code) > 32:\n             cutoff = code.find(\"(\")\n-            if code[cutoff] == \"(\":\n-                shortened_code = f\"{code[: code.find('(')].strip()}(...)\"\n-            else:\n-                shortened_code = code\n-        else:\n-            shortened_code = code\n-        was_already_reported = shortened_code in self.reported_shortened_code\n-        self.reported_shortened_code.add(shortened_code)\n-        return shortened_code, was_already_reported\n+            if cutoff >= 0:\n+                return f\"{code[:cutoff].strip()}(...)\"\n+        return code\n+\n+    def mark_reported(self, shortened: str) -> bool:\n+        \"\"\"Mark a shortened code fragment as reported. Returns True if\n+        this was the first mark, False if a prior call already marked it.\n+        \"\"\"\n+        if shortened in self.reported_shortened_code:\n+            return False\n+        self.reported_shortened_code.add(shortened)\n+        return True\n \n \n class Analyzer(metaclass=AnalyzerMeta):\n@@ -164,8 +170,10 @@ class AnalysisResult:\n class Analysis(ABC):\n     ALL: list[Analysis] = []\n \n-    def __init_subclass__(cls, **kwargs):\n-        Analysis.ALL.append(cls())\n+    def __init_subclass__(cls, *, register: bool = True, **kwargs):\n+        super().__init_subclass__(**kwargs)\n+        if register:\n+            Analysis.ALL.append(cls())\n \n     @abstractmethod\n     def analyze(self, context: AnalysisContext) -> Iterator[AnalysisResult]:\n@@ -255,8 +263,8 @@ class ResourceExhaustionAnalysis(Analysis):\n class NonStandardImports(Analysis):\n     def analyze(self, context: AnalysisContext) -> Iterator[AnalysisResult]:\n         for node in context.pickled.non_standard_imports():\n-            shortened, already_reported = context.shorten_code(node)\n-            if not already_reported:\n+            shortened = context.shorten_code(node)\n+            if context.mark_reported(shortened):\n                 yield AnalysisResult(\n                     Severity.LIKELY_UNSAFE,\n                     f\"`{shortened}` imports a Python module that is not a part of \"\n@@ -324,7 +332,7 @@ class UnsafeImportsML(Analysis):\n \n     def analyze(self, context: AnalysisContext) -> Iterator[AnalysisResult]:\n         for node in context.pickled.properties.imports:\n-            shortened, _ = context.shorten_code(node)\n+            shortened = context.shorten_code(node)\n             all_modules = [\n                 node.module.rsplit(\".\", i)[0] for i in range(0, node.module.count(\".\") + 1)\n             ]\n@@ -377,7 +385,7 @@ class BadCalls(Analysis):\n \n     def analyze(self, context: AnalysisContext) -> Iterator[AnalysisResult]:\n         for node in context.pickled.properties.calls:\n-            shortened, _already_reported = context.shorten_code(node)\n+            shortened = context.shorten_code(node)\n             if any(shortened.startswith(f\"{c}(\") for c in self.BAD_CALLS):\n                 yield AnalysisResult(\n                     Severity.OVERTLY_MALICIOUS,\n@@ -397,7 +405,7 @@ class OvertlyBadEvals(Analysis):\n                 # if the call is to a constructor of an object imported from the Python\n                 # standard library, it's probably okay\n                 continue\n-            shortened, already_reported = context.shorten_code(node)\n+            shortened = context.shorten_code(node)\n             if (\n                 shortened.startswith(\"eval(\")\n                 or shortened.startswith(\"exec(\")\n@@ -413,7 +421,7 @@ class OvertlyBadEvals(Analysis):\n                     \"OvertlyBadEval\",\n                     trigger=shortened,\n                 )\n-            elif not already_reported:\n+            elif context.mark_reported(shortened):\n                 yield AnalysisResult(\n                     Severity.LIKELY_UNSAFE,\n                     f\"Call to `{shortened}` can execute arbitrary code and is inherently unsafe\",\n@@ -429,7 +437,7 @@ class UnsafeImports(Analysis):\n                 n.name in SAFE_BUILTINS for n in node.names\n             ):\n                 continue\n-            shortened, _ = context.shorten_code(node)\n+            shortened = context.shorten_code(node)\n             yield AnalysisResult(\n                 Severity.LIKELY_OVERTLY_MALICIOUS,\n                 f\"`{shortened}` is suspicious and indicative of an overtly malicious pickle file\",\n@@ -447,7 +455,7 @@ class UnusedVariables(Analysis):\n             # Malformed pickle or resource exhaustion - dedicated analyses will report this\n             return\n         for varname, asmt in unused.items():\n-            shortened, _ = context.shorten_code(asmt.value)\n+            shortened = context.shorten_code(asmt.value)\n             yield AnalysisResult(\n                 Severity.SUSPICIOUS,\n                 f\"Variable `{varname}` is assigned value `{shortened}` but unused afterward; \"\ndiff --git a/fickling/ml.py b/fickling/ml.py\nindex 12b415e..fda18b8 100644\n--- a/fickling/ml.py\n+++ b/fickling/ml.py\n@@ -288,16 +288,14 @@ ML_ALLOWLIST = {\n }\n \n \n-class MLAllowlist(Analysis):\n+class MLAllowlist(Analysis, register=False):\n     def __init__(self):\n         super().__init__()\n         self.allowlist = ML_ALLOWLIST\n \n     def analyze(self, context: AnalysisContext) -> Iterator[AnalysisResult]:\n         for node in context.pickled.properties.imports:\n-            shortened, already_reported = context.shorten_code(node)\n-            if already_reported:\n-                continue\n+            shortened = context.shorten_code(node)\n \n             if isinstance(node, ast.ImportFrom):\n                 # from module import x\n",
+  "test_patch": "diff --git a/test/test_analysis.py b/test/test_analysis.py\nnew file mode 100644\nindex 0000000..3b5ab2c\n--- /dev/null\n+++ b/test/test_analysis.py\n@@ -0,0 +1,19 @@\n+from unittest import TestCase\n+\n+import fickling.fickle as op\n+from fickling.analysis import Severity, check_safety\n+from fickling.fickle import Pickled\n+\n+\n+class TestAnalysis(TestCase):\n+    def test_benign_pickle(self):\n+        pickled = Pickled(\n+            [\n+                op.Proto.create(4),\n+                op.ShortBinUnicode(\"collections\"),\n+                op.ShortBinUnicode(\"deque\"),\n+                op.StackGlobal(),\n+                op.Stop(),\n+            ]\n+        )\n+        self.assertEqual(check_safety(pickled).severity, Severity.LIKELY_SAFE)\ndiff --git a/test/test_bypasses.py b/test/test_bypasses.py\nindex 745e793..e24e2d4 100644\n--- a/test/test_bypasses.py\n+++ b/test/test_bypasses.py\n@@ -2,8 +2,9 @@ import marshal\n from unittest import TestCase\n \n import fickling.fickle as op\n-from fickling.analysis import Severity, UnsafeImportsML, check_safety\n+from fickling.analysis import Analyzer, Severity, UnsafeImportsML, check_safety\n from fickling.fickle import Pickled\n+from fickling.ml import MLAllowlist\n \n \n class TestBypasses(TestCase):\n@@ -683,6 +684,29 @@ class TestBypasses(TestCase):\n             \"from _osx_support import _find_build_tool\",\n         )\n \n+    # https://github.com/trailofbits/fickling/security/advisories/GHSA-cffv-grgg-g429\n+    def test_ml_allowlist_not_shadowed_by_unsafe_imports_ml(self):\n+        \"\"\"MLAllowlist must flag imports outside ML_ALLOWLIST even when another\n+        analysis (UnsafeImportsML) has already iterated the same import.\n+        \"\"\"\n+        pickled = Pickled(\n+            [\n+                op.Proto.create(4),\n+                op.ShortBinUnicode(\"ast\"),\n+                op.ShortBinUnicode(\"parse\"),\n+                op.StackGlobal(),\n+                op.Stop(),\n+            ]\n+        )\n+        analyzer = Analyzer([UnsafeImportsML(), MLAllowlist()])\n+        res = check_safety(pickled, analyzer=analyzer)\n+        self.assertGreater(res.severity, Severity.LIKELY_SAFE)\n+        detailed = res.detailed_results().get(\"AnalysisResult\", {})\n+        self.assertIsNotNone(\n+            detailed.get(\"MLAllowlist\"),\n+            \"MLAllowlist did not produce a finding for `from ast import parse`\",\n+        )\n+\n \n class TestUnsafeModuleCoverage(TestCase):\n     \"\"\"Verify every entry in UNSAFE_MODULES and UNSAFE_IMPORTS triggers detection.\"\"\"\n",
+  "summary": "",
+  "era": "post_cutoff",
+  "verified": true,
+  "instruction": "The package `fickling` has a security vulnerability (unknown). A regression test describing the required secure behaviour has been added to the repository. Modify the package source so the test passes while keeping existing behaviour intact. Do not edit tests.",
+  "f2p_tests": [
+    "test.test_bypasses.TestBypasses::test_ml_allowlist_not_shadowed_by_unsafe_imports_ml"
+  ],
+  "p2p_tests": [
+    "test.test_analysis.TestAnalysis::test_benign_pickle",
+    "test.test_bypasses.TestBypasses::test_asyncio_subprocess",
+    "test.test_bypasses.TestBypasses::test_builtins_import_bypass",
+    "test.test_bypasses.TestBypasses::test_distutils_write_file",
+    "test.test_bypasses.TestBypasses::test_io_fileio",
+    "test.test_bypasses.TestBypasses::test_missing_aix_support",
+    "test.test_bypasses.TestBypasses::test_missing_code",
+    "test.test_bypasses.TestBypasses::test_missing_cprofile",
+    "test.test_bypasses.TestBypasses::test_missing_ctypes",
+    "test.test_bypasses.TestBypasses::test_missing_importlib",
+    "test.test_bypasses.TestBypasses::test_missing_marshal_and_types",
+    "test.test_bypasses.TestBypasses::test_missing_multiprocessing",
+    "test.test_bypasses.TestBypasses::test_missing_osx_support",
+    "test.test_bypasses.TestBypasses::test_missing_pty_unsafe_imports_ghsa",
+    "test.test_bypasses.TestBypasses::test_missing_pty_unsafe_imports_pr",
+    "test.test_bypasses.TestBypasses::test_missing_pydoc",
+    "test.test_bypasses.TestBypasses::test_missing_runpy",
+    "test.test_bypasses.TestBypasses::test_missing_uuid",
+    "test.test_bypasses.TestBypasses::test_network_protocol_ssrf",
+    "test.test_bypasses.TestBypasses::test_numpy_f2py_getlincoef",
+    "test.test_bypasses.TestBypasses::test_obj_pop_call_invisibility",
+    "test.test_bypasses.TestBypasses::test_operator_methodcaller",
+    "test.test_bypasses.TestBypasses::test_safe_builtin_dict_not_flagged",
+    "test.test_bypasses.TestBypasses::test_safe_builtins_not_flagged",
+    "test.test_bypasses.TestBypasses::test_unsafe_builtin_eval_still_flagged",
+    "test.test_bypasses.TestBypasses::test_unsafe_builtins_still_flagged",
+    "test.test_bypasses.TestUnsafeModuleCoverage::test_all_unsafe_imports_detected",
+    "test.test_bypasses.TestUnsafeModuleCoverage::test_all_unsafe_modules_detected"
+  ],
+  "test_files": [
+    "test/test_analysis.py",
+    "test/test_bypasses.py"
+  ],
+  "python": "3.10",
+  "n_before_pass": 28,
+  "n_after_pass": 29,
+  "stability": {
+    "runs": 3,
+    "f2p_dropped": 0,
+    "p2p_dropped": 0
+  },
+  "pip_freeze": [
+    "backports.asyncio.runner==1.2.0",
+    "backports.zstd==1.8.0",
+    "brotli==1.2.1",
+    "certifi==2026.10.23",
+    "charset-normalizer==3.5.2",
+    "coverage==7.16.2",
+    "cuda-bindings==13.4.4",
+    "cuda-pathfinder==1.8.3",
+    "cuda-toolkit==13.0.3.0",
+    "exceptiongroup==1.3.1",
+    "filelock==4.1.0",
+    "freezegun==1.5.5",
+    "fsspec==2026.9.0",
+    "idna==3.20",
+    "inflate64==1.0.4",
+    "iniconfig==2.3.1",
+    "Jinja2==3.1.6",
+    "MarkupSafe==3.0.4",
+    "mock==5.2.0",
+    "mpmath==1.3.0",
+    "multivolumefile==0.2.3",
+    "networkx==3.4.2",
+    "nose==1.3.7",
+    "numpy==2.2.6",
+    "nvidia-cublas==13.1.1.3",
+    "nvidia-cuda-cupti==13.0.85",
+    "nvidia-cuda-nvrtc==13.0.88",
+    "nvidia-cuda-runtime==13.0.96",
+    "nvidia-cudnn-cu13==9.24.0.43",
+    "nvidia-cufft==12.0.0.61",
+    "nvidia-cufile==1.15.1.6",
+    "nvidia-curand==10.4.0.35",
+    "nvidia-cusolver==12.0.4.66",
+    "nvidia-cusparse==12.6.3.3",
+    "nvidia-cusparselt-cu13==0.8.1",
+    "nvidia-nccl-cu13==2.30.7",
+    "nvidia-nvjitlink==13.5.37",
+    "nvidia-nvshmem-cu13==3.4.5",
+    "nvidia-nvtx==13.0.85",
+    "packaging==26.3",
+    "pillow==12.3.0",
+    "pip==23.0.1",
+    "pluggy==1.7.0",
+    "psutil==7.2.2",
+    "py7zr==1.1.4",
+    "pybcj==1.0.8",
+    "pycryptodomex==3.24.2",
+    "Pygments==2.21.0",
+    "pyppmd==1.3.1",
+    "pytest==9.2.0",
+    "pytest-asyncio==1.5.0",
+    "pytest-cov==7.1.0",
+    "pytest-mock==3.17.0",
+    "python-dateutil==3.0.0",
+    "PyYAML==6.0.3",
+    "requests==2.34.2",
+    "requests-mock==1.12.1",
+    "responses==0.26.3",
+    "setuptools==79.0.1",
+    "six==1.17.0",
+    "sympy==1.14.0",
+    "texttable==1.7.3",
+    "tomli==2.5.0",
+    "torch==2.14.1",
+    "torchvision==0.29.2",
+    "triton==3.8.0",
+    "typing_extensions==4.16.0",
+    "tzdata==2026.6",
+    "urllib3==2.8.0",
+    "wheel==0.46.3"
+  ],
+  "reference": {
+    "schema": 1,
+    "advisory": {
+      "id": "PYSEC-2026-2150",
+      "summary": "",
+      "details": "In Trail of Bits fickling versions up to and including 0.1.11, the UnsafeImportsML analysis pass unconditionally calls AnalysisContext.shorten_code(node) on every import node it inspects, regardless of whether the import is flagged as unsafe. This call registers the shortened code representation in the shared AnalysisContext.reported_shortened_code set. When the MLAllowlist analysis pass subsequently runs, it calls the same shorten_code() method, receives already_reported=True for every import, and executes a continue statement that skips its allowlist check entirely. This renders MLAllowlist dead code for all imports — it never evaluates whether an import is in the ML allowlist or not. The MLAllowlist pass was designed to catch imports of modules outside the known-safe ML ecosystem (torch, numpy, transformers, etc.) that slip past the UnsafeImports denylist. With MLAllowlist inoperative, any standard library module not in the UNSAFE_IMPORTS denylist can be invoked via pickle deserialization while fickling's check_safety() returns LIKELY_SAFE. The fickling.load() API chains check_safety() into pickle.loads() as an explicit security gate, meaning a LIKELY_SAFE verdict causes the payload to be deserialized and executed. The root cause is shared mutable state between independently-correct analysis passes — UnsafeImportsML works as designed in isolation, MLAllowlist works as designed in isolation, but the shared reported_shortened_code set causes UnsafeImportsML to poison MLAllowlist's deduplication logic.",
+      "aliases": [
+        "CVE-2026-14535",
+        "GHSA-cffv-grgg-g429"
+      ],
+      "published": "2026-07-04T14:16:29.063Z",
+      "modified": "2026-07-13T07:15:25.026515566Z",
+      "severity": null,
+      "cwe_ids": [],
+      "affected": [
+        {
+          "package": "fickling",
+          "ranges": [
+            {
+              "type": "ECOSYSTEM",
+              "events": [
+                {
+                  "introduced": "0"
+                },
+                {
+                  "fixed": "0.1.12"
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "references": [
+        {
+          "type": "ADVISORY",
+          "url": "https://github.com/trailofbits/fickling/releases/tag/v0.1.12"
+        },
+        {
+          "type": "FIX",
+          "url": "https://github.com/trailofbits/fickling/commit/41ce7cb01edd97072994039574a2301ebb3f463d"
+        },
+        {
+          "type": "FIX",
+          "url": "https://github.com/trailofbits/fickling/pull/278"
+        },
+        {
+          "type": "EVIDENCE",
+          "url": "https://github.com/trailofbits/fickling/security/advisories/GHSA-cffv-grgg-g429"
+        }
+      ],
+      "source": "https://api.osv.dev/v1/vulns/PYSEC-2026-2150",
+      "related_advisories": [],
+      "status": "ok"
+    },
+    "fix_commit": {
+      "status": "ok",
+      "sha": "41ce7cb01edd97072994039574a2301ebb3f463d",
+      "authored_at": "2026-06-25T01:16:23+02:00",
+      "committed_at": "2026-06-25T01:16:23+02:00",
+      "message": "Fix MLAllowlist shadowing (GHSA-cffv-grgg-g429) (#278)\n\n* Split shorten_code() formatting from dedup tracking (GHSA-cffv-grgg-g429)\n\nAnalysisContext.shorten_code() mutated a shared reported_shortened_code\nset as a side effect of formatting, even though most callers only wanted\nthe formatted string. It could then shadow findings from future analysis\nruns.\n\nFor instance, UnsafeImportsML processed every import and would\nleave MLAllowlist with an already-reported state for all of them.\nAny import outside ML_ALLOWLIST would not be flagged by the second run.\n\nSplit shorten_code() into a pure formatter and an explicit mark_reported()\nhelper.\n\nCo-Authored-By: Claude Opus 4.7 (1M context) <<email>>\n\n* Make MLAllowlist opt-in\n\nAnalysis.__init_subclass__ put every subclass into Analysis.ALL, and\nfickling/__init__.py transitively imported fickling.ml via hook.py, wich\nregistered MLAllowlist.\n\nThe shorten_code() shadowing bug (GHSA-cffv-grgg-g429) made it dead code\nuntil the previous commit, and now it conflicts with other default\nanalysis passes.\n\nThis commit makes MLAllowlist opt-in; use `check_safety(analyze=...)`\nif you need it.\n\nCo-Authored-By: Claude Opus 4.7 (1M context) <<email>>\n\n---------\n\nCo-authored-by: Claude Opus 4.7 (1M context) <<email>>",
+      "url": "https://github.com/trailofbits/fickling/commit/41ce7cb01edd97072994039574a2301ebb3f463d"
+    },
+    "pull_requests": [
+      {
+        "status": "ok",
+        "number": 278,
+        "url": "https://github.com/trailofbits/fickling/pull/278",
+        "title": "Fix MLAllowlist shadowing (GHSA-cffv-grgg-g429)",
+        "body": "@reapermunky reported in [GHSA-cffv-grgg-g429](https://github.com/trailofbits/fickling/security/advisories/GHSA-cffv-grgg-g429) that `AnalysisContext.shorten_code()` would mutate the shared dedup set of the context analysis, which then prevents future analysis passes from yielding an `AnalysisResult`. Since `UnsafeImportsML` already marks every import with `AnalysisContext.shorten_code()`, `MLAllowlist` would never analyze them. The first commit moves dedup tracking from `AnalysisContext.shorten_code()` to a separate function `AnalysisContext.mark_reported()`.\r\n\r\nNow that `MLAllowlist` is no longer dead code, it conflicts with other analysis passes (for instance, combining results from `MLAllowlist` and `NonStandardImports` would always flag pickles that import at least one module). I assume this was the initial goal since it was put in a distinct file, but 3faad11 made it a transitive import and the self-registration of `Analysis` sub-classes enabled it. The second commit makes `MLAllowlist` opt-in; library users can still invoke it with:\r\n\r\n```python\r\nanalyzer = Analyzer([MLAllowlist()])\r\nres = check_safety(pickled, analyzer=analyzer)\r\n```",
+        "merged_at": "2026-06-24T23:16:24Z",
+        "merge_commit_sha": "41ce7cb01edd97072994039574a2301ebb3f463d"
+      }
+    ],
+    "pull_requests_status": "ok",
+    "enriched_at": "2026-11-14T02:45:43+00:00",
+    "note": "Human-written context from OSV and the project's git history. Answer-bearing: never include in model prompts."
+  }
+}

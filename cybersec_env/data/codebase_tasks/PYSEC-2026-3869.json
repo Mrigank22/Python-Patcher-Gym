@@ -1,0 +1,220 @@
+{
+  "id": "PYSEC-2026-3869",
+  "aliases": [
+    "CVE-2026-12876",
+    "GHSA-ff5c-cp5c-9wjf"
+  ],
+  "cwes": [
+    "unknown"
+  ],
+  "severity": "CVSS:4.0/AV:N/AC:L/AT:N/PR:N/UI:N/VC:N/VI:N/VA:L/SC:N/SI:N/SA:N",
+  "package": "nltk",
+  "repo": {
+    "owner": "nltk",
+    "name": "nltk",
+    "url": "https://github.com/nltk/nltk"
+  },
+  "base_commit": "9a6332db96bc7a32c492a54dab81f67582ebbd7e",
+  "fix_commit": "43aaca1b9024138421c97f970bf13ee19ac8129d",
+  "python_requires": ">=3.10",
+  "changed_source_files": [
+    "nltk/grammar.py",
+    "nltk/parse/generate.py",
+    "nltk/parse/nonprojectivedependencyparser.py",
+    "nltk/parse/recursivedescent.py",
+    "nltk/parse/shiftreduce.py",
+    "nltk/parse/viterbi.py"
+  ],
+  "changed_test_files": [
+    "nltk/test/unit/test_parser_dos.py",
+    "nltk/test/unit/test_recursivedescent_dos.py"
+  ],
+  "source_patch": "diff --git a/nltk/grammar.py b/nltk/grammar.py\nindex d9db617..7e76d10 100644\n--- a/nltk/grammar.py\n+++ b/nltk/grammar.py\n@@ -772,8 +772,20 @@ class CFG:\n             else:\n                 result.append(rule)\n \n+        # Track which unit productions (lhs -> rhs[0]) have already been\n+        # expanded. A unit-production cycle (e.g. ``A -> B``, ``B -> A``)\n+        # regenerates the same unit rules forever, so without this guard the\n+        # queue never drains and the loop hangs while ``result``/``unitary``\n+        # grow without bound (CWE-835/CWE-400). Expanding each distinct unit\n+        # rule at most once computes the same unit closure -- duplicates a cycle\n+        # would add carry no new productions.\n+        seen = set()\n         while unitary:\n             rule = unitary.popleft()\n+            key = (rule.lhs(), rule.rhs()[0])\n+            if key in seen:\n+                continue\n+            seen.add(key)\n             for item in grammar.productions(lhs=rule.rhs()[0]):\n                 new_rule = Production(rule.lhs(), item.rhs())\n                 if len(new_rule) != 1 or new_rule.is_lexical():\ndiff --git a/nltk/parse/generate.py b/nltk/parse/generate.py\nindex e2e6936..6471e6a 100644\n--- a/nltk/parse/generate.py\n+++ b/nltk/parse/generate.py\n@@ -84,6 +84,12 @@ def _generate_all(grammar, items, depth, budget):\n         try:\n             for frag1 in _generate_one(grammar, items[0], depth, budget):\n                 for frag2 in _generate_all(grammar, items[1:], depth, budget):\n+                    # Spend per emitted sentence, not just per expansion: an\n+                    # ambiguous/recursive grammar can yield a combinatorial number\n+                    # of sentences (the cartesian product below) while making few\n+                    # ``_generate_one`` calls, so ``list(generate(g))`` without an\n+                    # ``n`` limit would otherwise run unbounded (CWE-400).\n+                    budget.spend()\n                     yield frag1 + frag2\n         except RecursionError as error:\n             # Helpful error message while still showing the recursion stack.\ndiff --git a/nltk/parse/nonprojectivedependencyparser.py b/nltk/parse/nonprojectivedependencyparser.py\nindex 70d81a5..0c6d2ef 100644\n--- a/nltk/parse/nonprojectivedependencyparser.py\n+++ b/nltk/parse/nonprojectivedependencyparser.py\n@@ -9,9 +9,20 @@\n \n import logging\n import math\n+import time\n \n from nltk.parse.dependencygraph import DependencyGraph\n \n+#: Default wall-clock limit, in seconds, for a single\n+#: :meth:`NonprojectiveDependencyParser.parse` call. The parser enumerates every\n+#: grammatical head-assignment through the lattice; with a dense grammar (many\n+#: words able to head many others) that set is exponential in the number of\n+#: tokens, so a short input can exhaust CPU and memory (CWE-407). When the limit\n+#: is exceeded, ``parse`` raises ``TimeoutError``. A wall-clock bound (rather than\n+#: a token cap) is used because the blow-up depends on grammar *density*, not just\n+#: length; ``max_time=None`` disables it.\n+DEFAULT_MAX_TIME = 5.0\n+\n logger = logging.getLogger(__name__)\n \n #################################################################\n@@ -568,14 +579,21 @@ class NonprojectiveDependencyParser:\n     projective parser will not.\n     \"\"\"\n \n-    def __init__(self, dependency_grammar):\n+    def __init__(self, dependency_grammar, max_time=DEFAULT_MAX_TIME):\n         \"\"\"\n         Creates a new ``NonprojectiveDependencyParser``.\n \n         :param dependency_grammar: a grammar of word-to-word relations.\n         :type dependency_grammar: DependencyGrammar\n+        :param max_time: Wall-clock limit, in seconds, for a single ``parse()``\n+            call.  A dense grammar makes the head-assignment enumeration\n+            exponential (CWE-407); when the limit is exceeded, ``parse()``\n+            raises ``TimeoutError``.  Defaults to ``DEFAULT_MAX_TIME``; ``None``\n+            disables the bound.\n+        :type max_time: float or None\n         \"\"\"\n         self._grammar = dependency_grammar\n+        self._max_time = max_time\n \n     def parse(self, tokens):\n         \"\"\"\n@@ -636,9 +654,19 @@ class NonprojectiveDependencyParser:\n             for _ in roots:\n                 stack = []\n                 analysis = [[] for i in range(len(possible_heads))]\n+            deadline = (\n+                None if self._max_time is None else time.perf_counter() + self._max_time\n+            )\n             i = 0\n             forward = True\n             while i >= 0:\n+                if deadline is not None and time.perf_counter() > deadline:\n+                    raise TimeoutError(\n+                        f\"NonprojectiveDependencyParser exceeded its \"\n+                        f\"{self._max_time}s time limit; the grammar may be too \"\n+                        \"dense for this many tokens. Pass max_time=None to \"\n+                        \"disable the limit.\"\n+                    )\n                 if forward:\n                     if len(possible_heads[i]) == 1:\n                         analysis[i] = possible_heads[i][0]\ndiff --git a/nltk/parse/recursivedescent.py b/nltk/parse/recursivedescent.py\nindex 1420fa5..19eaaf6 100644\n--- a/nltk/parse/recursivedescent.py\n+++ b/nltk/parse/recursivedescent.py\n@@ -6,10 +6,21 @@\n # URL: <https://www.nltk.org/>\n # For license information, see LICENSE.TXT\n \n+import time\n+\n from nltk.grammar import Nonterminal\n from nltk.parse.api import ParserI\n from nltk.tree import ImmutableTree, Tree\n \n+#: Default wall-clock limit, in seconds, for a single :meth:`RecursiveDescentParser.parse`\n+#: call. Top-down recursive-descent search runs unbounded on a left-recursive or\n+#: highly ambiguous grammar -- a tiny crafted grammar makes a short input consume\n+#: CPU forever (CWE-407 / CWE-674). A legitimate parse of a well-formed grammar\n+#: finishes in a small fraction of a second, so this is generous head-room for\n+#: real use while capping a crafted grammar's CPU burn. Set ``max_time=None`` on\n+#: the parser to disable the bound.\n+DEFAULT_MAX_TIME = 5.0\n+\n \n ##//////////////////////////////////////////////////////\n ##  Recursive Descent Parser\n@@ -50,7 +61,7 @@ class RecursiveDescentParser(ParserI):\n     :see: ``nltk.grammar``\n     \"\"\"\n \n-    def __init__(self, grammar, trace=0):\n+    def __init__(self, grammar, trace=0, max_time=DEFAULT_MAX_TIME):\n         \"\"\"\n         Create a new ``RecursiveDescentParser``, that uses ``grammar``\n         to parse texts.\n@@ -62,9 +73,19 @@ class RecursiveDescentParser(ParserI):\n             parsing a text.  ``0`` will generate no tracing output;\n             and higher numbers will produce more verbose tracing\n             output.\n+        :type max_time: float or None\n+        :param max_time: Wall-clock limit, in seconds, for a single\n+            ``parse()`` call.  Top-down search on a left-recursive or\n+            highly ambiguous grammar is unbounded, so a crafted grammar\n+            can otherwise pin a CPU core indefinitely (CWE-407/CWE-674);\n+            when the limit is exceeded, ``parse()`` raises\n+            ``TimeoutError``.  Defaults to ``DEFAULT_MAX_TIME``; ``None``\n+            disables the bound.\n         \"\"\"\n         self._grammar = grammar\n         self._trace = trace\n+        self._max_time = max_time\n+        self._parse_deadline = None\n \n     def grammar(self):\n         return self._grammar\n@@ -82,6 +103,9 @@ class RecursiveDescentParser(ParserI):\n         frontier = [()]\n         if self._trace:\n             self._trace_start(initial_tree, frontier, tokens)\n+        # Arm the wall-clock bound on the first step (measures parsing, not the\n+        # lazy generator's setup); see ``_parse`` and ``DEFAULT_MAX_TIME``.\n+        self._parse_deadline = None\n         return self._parse(tokens, initial_tree, frontier)\n \n     def _parse(self, remaining_text, tree, frontier):\n@@ -109,6 +133,22 @@ class RecursiveDescentParser(ParserI):\n             in left-to-right order of location within the tree.\n         \"\"\"\n \n+        # Bound total wall-clock time. Every recursive step re-enters ``_parse``,\n+        # so checking here covers the whole search. The deadline is armed on the\n+        # first step (so it times the parse, not the lazy generator's setup). A\n+        # left-recursive or highly ambiguous grammar would otherwise loop\n+        # unboundedly (CWE-407/CWE-674); ``max_time=None`` disables the bound.\n+        if self._max_time is not None:\n+            now = time.perf_counter()\n+            if self._parse_deadline is None:\n+                self._parse_deadline = now + self._max_time\n+            elif now > self._parse_deadline:\n+                raise TimeoutError(\n+                    f\"RecursiveDescentParser exceeded its {self._max_time}s time \"\n+                    \"limit; the grammar may be ambiguous or left-recursive. Pass \"\n+                    \"max_time=None to disable the limit.\"\n+                )\n+\n         # If the tree covers the text, and there's nothing left to\n         # expand, then we've found a complete parse; return it.\n         if len(remaining_text) == 0 and len(frontier) == 0:\ndiff --git a/nltk/parse/shiftreduce.py b/nltk/parse/shiftreduce.py\nindex c3255f9..7642ffa 100644\n--- a/nltk/parse/shiftreduce.py\n+++ b/nltk/parse/shiftreduce.py\n@@ -6,10 +6,20 @@\n # URL: <https://www.nltk.org/>\n # For license information, see LICENSE.TXT\n \n+import time\n+\n from nltk.grammar import Nonterminal\n from nltk.parse.api import ParserI\n from nltk.tree import Tree\n \n+#: Default wall-clock limit, in seconds, for a single :meth:`ShiftReduceParser.parse`\n+#: call. A cyclic unary production (e.g. ``NP -> NP``) makes the inner reduce loop\n+#: rewrite the stack top forever, consuming CPU and memory without limit\n+#: (CWE-835/CWE-674); when the limit is exceeded, ``parse`` raises ``TimeoutError``.\n+#: Legitimate shift-reduce parsing is linear and finishes far inside this bound;\n+#: set ``max_time=None`` on the parser to disable it.\n+DEFAULT_MAX_TIME = 5.0\n+\n \n ##//////////////////////////////////////////////////////\n ##  Shift/Reduce Parser\n@@ -56,7 +66,7 @@ class ShiftReduceParser(ParserI):\n     :see: ``nltk.grammar``\n     \"\"\"\n \n-    def __init__(self, grammar, trace=0):\n+    def __init__(self, grammar, trace=0, max_time=DEFAULT_MAX_TIME):\n         \"\"\"\n         Create a new ``ShiftReduceParser``, that uses ``grammar`` to\n         parse texts.\n@@ -68,9 +78,16 @@ class ShiftReduceParser(ParserI):\n             parsing a text.  ``0`` will generate no tracing output;\n             and higher numbers will produce more verbose tracing\n             output.\n+        :type max_time: float or None\n+        :param max_time: Wall-clock limit, in seconds, for a single\n+            ``parse()`` call.  A cyclic unary production would otherwise\n+            make the reduce loop run forever (CWE-835/CWE-674); when the\n+            limit is exceeded, ``parse()`` raises ``TimeoutError``.\n+            Defaults to ``DEFAULT_MAX_TIME``; ``None`` disables the bound.\n         \"\"\"\n         self._grammar = grammar\n         self._trace = trace\n+        self._max_time = max_time\n         self._check_grammar()\n \n     def grammar(self):\n@@ -89,12 +106,25 @@ class ShiftReduceParser(ParserI):\n             print(\"Parsing %r\" % \" \".join(tokens))\n             self._trace_stack(stack, remaining_text)\n \n+        # Bound total wall-clock time: a cyclic unary production (e.g. NP -> NP)\n+        # makes the inner reduce loop rewrite the stack top forever (CWE-835).\n+        # The whole parse runs in this one generator resume (before the yield\n+        # below), so a local deadline is sufficient. ``max_time=None`` disables it.\n+        deadline = (\n+            None if self._max_time is None else time.perf_counter() + self._max_time\n+        )\n+\n         # iterate through the text, pushing the token onto\n         # the stack, then reducing the stack.\n         while len(remaining_text) > 0:\n             self._shift(stack, remaining_text)\n             while self._reduce(stack, remaining_text):\n-                pass\n+                if deadline is not None and time.perf_counter() > deadline:\n+                    raise TimeoutError(\n+                        f\"ShiftReduceParser exceeded its {self._max_time}s time \"\n+                        \"limit; the grammar may contain a cyclic unary production. \"\n+                        \"Pass max_time=None to disable the limit.\"\n+                    )\n \n         # Did we reduce everything?\n         if len(stack) == 1:\ndiff --git a/nltk/parse/viterbi.py b/nltk/parse/viterbi.py\nindex 1f2800f..b2f98ba 100644\n--- a/nltk/parse/viterbi.py\n+++ b/nltk/parse/viterbi.py\n@@ -6,11 +6,21 @@\n # URL: <https://www.nltk.org/>\n # For license information, see LICENSE.TXT\n \n+import time\n from functools import reduce\n \n from nltk.parse.api import ParserI\n from nltk.tree import ProbabilisticTree, Tree\n \n+#: Default wall-clock limit, in seconds, for a single :meth:`ViterbiParser.parse`\n+#: call. The Viterbi dynamic program keeps only the best tree, but ``_match_rhs``\n+#: first enumerates *every* child-list matching a production's right-hand side; a\n+#: long-RHS production over an all-spanning ambiguous nonterminal makes that set\n+#: combinatorial (C(n, k)), so a crafted grammar can exhaust CPU/memory on a\n+#: modest input (CWE-407). When the limit is exceeded, ``parse`` raises\n+#: ``TimeoutError``; ``max_time=None`` disables the bound.\n+DEFAULT_MAX_TIME = 5.0\n+\n ##//////////////////////////////////////////////////////\n ##  Viterbi PCFG Parser\n ##//////////////////////////////////////////////////////\n@@ -72,7 +82,7 @@ class ViterbiParser(ParserI):\n         when parsing a text.\n     \"\"\"\n \n-    def __init__(self, grammar, trace=0):\n+    def __init__(self, grammar, trace=0, max_time=DEFAULT_MAX_TIME):\n         \"\"\"\n         Create a new ``ViterbiParser`` parser, that uses ``grammar`` to\n         parse texts.\n@@ -84,9 +94,17 @@ class ViterbiParser(ParserI):\n             parsing a text.  ``0`` will generate no tracing output;\n             and higher numbers will produce more verbose tracing\n             output.\n+        :type max_time: float or None\n+        :param max_time: Wall-clock limit, in seconds, for a single ``parse()``\n+            call.  A crafted long-RHS/ambiguous grammar makes ``_match_rhs``\n+            enumerate combinatorially many child lists (CWE-407); when the limit\n+            is exceeded, ``parse()`` raises ``TimeoutError``.  Defaults to\n+            ``DEFAULT_MAX_TIME``; ``None`` disables the bound.\n         \"\"\"\n         self._grammar = grammar\n         self._trace = trace\n+        self._max_time = max_time\n+        self._parse_deadline = None\n \n     def grammar(self):\n         return self._grammar\n@@ -110,6 +128,12 @@ class ViterbiParser(ParserI):\n         tokens = list(tokens)\n         self._grammar.check_coverage(tokens)\n \n+        # Arm the wall-clock bound; ``_match_rhs`` checks it on every recursive\n+        # entry so a combinatorial child-list enumeration cannot run unbounded.\n+        self._parse_deadline = (\n+            None if self._max_time is None else time.perf_counter() + self._max_time\n+        )\n+\n         # The most likely constituent table.  This table specifies the\n         # most likely constituent for a given span and type.\n         # Constituents can be either Trees or tokens.  For Trees,\n@@ -273,6 +297,19 @@ class ViterbiParser(ParserI):\n         \"\"\"\n         (start, end) = span\n \n+        # Bound the combinatorial child-list enumeration (CWE-407). This method\n+        # recurses once per RHS symbol per split with no memoisation, so the\n+        # deadline (armed in ``parse``) is checked on every entry.\n+        if (\n+            self._parse_deadline is not None\n+            and time.perf_counter() > self._parse_deadline\n+        ):\n+            raise TimeoutError(\n+                f\"ViterbiParser exceeded its {self._max_time}s time limit; the \"\n+                \"grammar may have a long right-hand side over an ambiguous \"\n+                \"nonterminal. Pass max_time=None to disable the limit.\"\n+            )\n+\n         # Base case\n         if start >= end and rhs == ():\n             return [[]]\n",
+  "test_patch": "diff --git a/nltk/test/unit/test_parser_dos.py b/nltk/test/unit/test_parser_dos.py\nnew file mode 100644\nindex 0000000..4ecabe0\n--- /dev/null\n+++ b/nltk/test/unit/test_parser_dos.py\n@@ -0,0 +1,175 @@\n+\"\"\"\n+Living-audit regression tests for the parser / grammar unbounded-work DoS\n+cluster (GHSA-ff5c-cp5c-9wjf umbrella; sibling of RecursiveDescentParser,\n+CVE-2026-12876).\n+\n+This file records the WHOLE audited candidate set, not only the exploitable\n+ones:\n+\n+* The *exploitable* sinks (ShiftReduceParser, CFG.chomsky_normal_form's unit-rule\n+  removal, NonprojectiveDependencyParser, ViterbiParser, generate()) each HUNG on\n+  a tiny crafted input on the unpatched code -- reproduced out-of-process with a\n+  hard kill. Each now has a bound (a wall-clock ``max_time``, an algorithmic cycle\n+  guard, or an operation budget); the tests assert it is bounded (raises quickly)\n+  and that benign inputs are unaffected.\n+* The *already-bounded* parsers checked in the same sweep (ChartParser,\n+  ProjectiveDependencyParser, ProbabilisticNonprojectiveParser) are kept here as\n+  explicit BENIGN cases: the test documents WHY each is safe and will fail if a\n+  future change removes the existing guard or turns a polynomial path exponential.\n+\n+RecursiveDescentParser (the seed of this cluster) has its own file,\n+``test_recursivedescent_dos.py``.\n+\n+Bounds are monkeypatched/short so the suite stays fast; payloads are sized so the\n+unpatched blow-up cannot finish inside the window.\n+\"\"\"\n+\n+import pytest\n+\n+import nltk.parse.chart as _chartmod\n+import nltk.parse.generate as _genmod\n+from nltk import CFG, PCFG\n+from nltk.grammar import DependencyGrammar\n+from nltk.parse import (\n+    ChartParser,\n+    NonprojectiveDependencyParser,\n+    ProjectiveDependencyParser,\n+    ShiftReduceParser,\n+    ViterbiParser,\n+)\n+from nltk.parse.generate import generate\n+\n+FAST = 0.5\n+\n+\n+# ==========================================================================\n+# EXPLOITABLE (fixed) -- hung pre-patch, must be bounded now\n+# ==========================================================================\n+\n+\n+class TestShiftReduceDoS:\n+    GRAMMAR = CFG.fromstring(\n+        \"\"\"\n+        S -> NP VP\n+        NP -> Det N\n+        VP -> V\n+        Det -> 'the'\n+        N -> 'dog'\n+        V -> 'barks'\n+        \"\"\"\n+    )\n+\n+    def test_benign_parse_unaffected(self):\n+        parses = list(ShiftReduceParser(self.GRAMMAR).parse([\"the\", \"dog\", \"barks\"]))\n+        assert len(parses) == 1 and parses[0].label() == \"S\"\n+\n+    def test_default_is_bounded(self):\n+        from nltk.parse.shiftreduce import DEFAULT_MAX_TIME\n+\n+        p = ShiftReduceParser(CFG.fromstring(\"NP -> NP | 'a'\"))\n+        assert p._max_time == DEFAULT_MAX_TIME\n+\n+    def test_cyclic_unary_production_is_bounded(self):\n+        # Pre-patch: `while self._reduce(): pass` rewrites NP -> NP forever.\n+        p = ShiftReduceParser(CFG.fromstring(\"NP -> NP | 'a'\"), max_time=FAST)\n+        with pytest.raises(TimeoutError):\n+            list(p.parse([\"a\"]))\n+\n+\n+class TestChomskyNormalFormUnitCycleDoS:\n+    def test_normal_conversion_correct(self):\n+        cnf = CFG.fromstring(\n+            \"\"\"\n+            S -> NP VP\n+            NP -> Det N\n+            VP -> V NP\n+            Det -> 'the'\n+            N -> 'dog'\n+            V -> 'saw'\n+            \"\"\"\n+        ).chomsky_normal_form()\n+        assert cnf.is_chomsky_normal_form()\n+\n+    def test_unit_production_cycle_terminates(self):\n+        # Pre-patch: A -> B, B -> A regenerates unit rules forever (hang).\n+        cnf = CFG.fromstring(\"A -> B\\nB -> A\\nA -> 'x'\").chomsky_normal_form()\n+        assert cnf.is_chomsky_normal_form()\n+\n+\n+class TestNonprojectiveDependencyDoS:\n+    def test_benign_parse_unaffected(self):\n+        dg = DependencyGrammar.fromstring(\"'barks' -> 'dog'\\n'dog' -> 'the'\")\n+        # A sparse grammar + short input completes well inside the bound.\n+        list(NonprojectiveDependencyParser(dg).parse([\"the\", \"dog\", \"barks\"]))\n+\n+    def test_dense_grammar_is_bounded(self):\n+        # Pre-patch: dense grammar -> exponential head-assignment enumeration.\n+        words = [f\"w{i}\" for i in range(9)]\n+        rules = \"\\n\".join(\n+            f\"'{h}' -> \" + \" | \".join(f\"'{d}'\" for d in words if d != h) for h in words\n+        )\n+        dg = DependencyGrammar.fromstring(rules)\n+        with pytest.raises(TimeoutError):\n+            list(NonprojectiveDependencyParser(dg, max_time=FAST).parse(words))\n+\n+\n+class TestViterbiDoS:\n+    def test_benign_parse_unaffected(self):\n+        pcfg = PCFG.fromstring(\n+            \"\"\"\n+            S -> NP VP [1.0]\n+            NP -> Det N [1.0]\n+            VP -> V [1.0]\n+            Det -> 'the' [1.0]\n+            N -> 'dog' [1.0]\n+            V -> 'barks' [1.0]\n+            \"\"\"\n+        )\n+        trees = list(ViterbiParser(pcfg).parse([\"the\", \"dog\", \"barks\"]))\n+        assert len(trees) == 1 and trees[0].label() == \"S\"\n+\n+    def test_long_rhs_ambiguous_grammar_is_bounded(self):\n+        # Pre-patch: S -> B*16 over B -> B B | 'a' enumerates C(n,k) child lists.\n+        rhs = \" \".join([\"B\"] * 16)\n+        pcfg = PCFG.fromstring(f\"S -> {rhs} [1.0]\\nB -> B B [0.5] | 'a' [0.5]\")\n+        with pytest.raises(TimeoutError):\n+            list(ViterbiParser(pcfg, max_time=FAST).parse([\"a\"] * 30))\n+\n+\n+class TestGenerateDoS:\n+    def test_benign_generation_unaffected(self):\n+        assert list(generate(CFG.fromstring(\"S -> 'a' | 'b'\"))) == [[\"a\"], [\"b\"]]\n+\n+    def test_unbounded_enumeration_is_bounded(self, monkeypatch):\n+        # Pre-patch: list(generate(g)) with no `n` enumerates a combinatorial\n+        # number of sentences (the per-expansion budget did not cover the\n+        # cartesian product) and hung. The budget now also spends per emitted\n+        # sentence. Lower the cap so the test is fast.\n+        monkeypatch.setattr(_genmod, \"MAX_GENERATE_OPERATIONS\", 5000)\n+        with pytest.raises(ValueError):\n+            list(generate(CFG.fromstring(\"S -> S S | 'a'\")))\n+\n+\n+# ==========================================================================\n+# ALREADY-BOUNDED (benign) -- audited in the same sweep, safe by construction\n+# ==========================================================================\n+\n+\n+class TestAlreadyBoundedParsers:\n+    def test_chart_parser_is_bounded(self, monkeypatch):\n+        # Recognition is polynomial (agenda/chart); tree extraction is capped by\n+        # MAX_PARSE_TREES. Benign: an ambiguous grammar raises rather than hangs.\n+        monkeypatch.setattr(_chartmod, \"MAX_PARSE_TREES\", 5000)\n+        with pytest.raises(ValueError):\n+            list(ChartParser(CFG.fromstring(\"S -> S S | 'a'\")).parse([\"a\"] * 12))\n+\n+    def test_projective_dependency_is_bounded(self):\n+        # Quadratic chart, already capped by MAX_TOKENS (=500) -- #3676.\n+        dg = DependencyGrammar.fromstring(\"'w' -> 'w'\")\n+        with pytest.raises(ValueError):\n+            list(ProjectiveDependencyParser(dg).parse([\"w\"] * (500 + 1)))\n+\n+    def test_small_ambiguous_chart_parse_completes(self):\n+        # Benign sanity: a small ambiguous parse returns (bounded) trees.\n+        trees = list(ChartParser(CFG.fromstring(\"S -> S S | 'a'\")).parse([\"a\"] * 4))\n+        assert len(trees) >= 1\ndiff --git a/nltk/test/unit/test_recursivedescent_dos.py b/nltk/test/unit/test_recursivedescent_dos.py\nnew file mode 100644\nindex 0000000..fe1f11f\n--- /dev/null\n+++ b/nltk/test/unit/test_recursivedescent_dos.py\n@@ -0,0 +1,75 @@\n+\"\"\"\n+Regression tests for the RecursiveDescentParser wall-clock DoS bound\n+(CVE-2026-12876 / GHSA-ff5c-cp5c-9wjf).\n+\n+Top-down recursive-descent search is unbounded on a left-recursive or highly\n+ambiguous grammar: a tiny crafted grammar makes a short input consume CPU\n+forever (CWE-407 / CWE-674). Both payloads below were reproduced hanging on the\n+unpatched parser (killed after 8s on a 24-token input). The fix arms a\n+wall-clock deadline on the first parse step and checks it on every recursive\n+entry, raising ``TimeoutError`` when exceeded; ``max_time=None`` disables it.\n+\n+``max_time`` is a Python-level check (not subject to the ``re``-style GIL\n+problem), so the exploits raise in-process and the tests need no subprocess.\n+\"\"\"\n+\n+import time\n+\n+import pytest\n+\n+from nltk import CFG\n+from nltk.parse import RecursiveDescentParser\n+from nltk.parse.recursivedescent import DEFAULT_MAX_TIME\n+\n+BENIGN = CFG.fromstring(\n+    \"\"\"\n+    S -> NP VP\n+    NP -> 'the' N\n+    VP -> V NP\n+    N -> 'dog' | 'cat'\n+    V -> 'saw' | 'chased'\n+    \"\"\"\n+)\n+#: Ambiguous grammar -> exponentially many parses; the wall-clock bound trips\n+#: reliably (the work is broad, not deep, so Python's recursion guard does not).\n+AMBIGUOUS = CFG.fromstring(\"S -> 'a' S | 'a' S S | 'a'\")\n+#: Left-recursive grammar -> unbounded recursion.\n+LEFT_RECURSIVE = CFG.fromstring(\"S -> S S | 'a'\")\n+\n+\n+class TestRecursiveDescentDoS:\n+    def test_default_is_bounded_out_of_the_box(self):\n+        # A crafted grammar must be bounded even when the caller sets nothing --\n+        # the default must not be \"unlimited\".\n+        assert DEFAULT_MAX_TIME is not None\n+        assert 0 < DEFAULT_MAX_TIME <= 30\n+        assert RecursiveDescentParser(BENIGN)._max_time == DEFAULT_MAX_TIME\n+\n+    def test_benign_parse_unaffected(self):\n+        trees = list(\n+            RecursiveDescentParser(BENIGN).parse([\"the\", \"dog\", \"saw\", \"the\", \"cat\"])\n+        )\n+        assert len(trees) == 1\n+        assert trees[0].label() == \"S\"\n+        assert str(trees[0]) == \"(S (NP the (N dog)) (VP (V saw) (NP the (N cat))))\"\n+\n+    def test_ambiguous_grammar_times_out(self):\n+        parser = RecursiveDescentParser(AMBIGUOUS, max_time=0.5)\n+        start = time.perf_counter()\n+        with pytest.raises(TimeoutError):\n+            list(parser.parse([\"a\"] * 24))\n+        assert time.perf_counter() - start < 4  # bounded near max_time, not a hang\n+\n+    def test_left_recursive_grammar_is_bounded(self):\n+        # Left recursion is unbounded work; it must not hang -- either the\n+        # wall-clock bound (TimeoutError) or Python's stack guard (RecursionError)\n+        # stops it.\n+        parser = RecursiveDescentParser(LEFT_RECURSIVE, max_time=0.5)\n+        with pytest.raises((TimeoutError, RecursionError)):\n+            list(parser.parse([\"a\"] * 24))\n+\n+    def test_max_time_none_disables_the_bound(self):\n+        # A trusted grammar may opt out; a benign parse still works.\n+        parser = RecursiveDescentParser(BENIGN, max_time=None)\n+        assert parser._max_time is None\n+        assert len(list(parser.parse([\"the\", \"dog\", \"saw\", \"the\", \"cat\"]))) == 1\n",
+  "summary": "NLTK: Uncontrolled resource consumption in RecursiveDescentParser via ambiguous or left-recursive grammars",
+  "era": "post_cutoff",
+  "verified": true,
+  "instruction": "The package `nltk` has a security vulnerability (unknown). A regression test describing the required secure behaviour has been added to the repository. Modify the package source so the test passes while keeping existing behaviour intact. Do not edit tests.",
+  "f2p_tests": [
+    "unit.test_parser_dos.TestAlreadyBoundedParsers::test_chart_parser_is_bounded",
+    "unit.test_parser_dos.TestAlreadyBoundedParsers::test_projective_dependency_is_bounded",
+    "unit.test_parser_dos.TestAlreadyBoundedParsers::test_small_ambiguous_chart_parse_completes",
+    "unit.test_parser_dos.TestChomskyNormalFormUnitCycleDoS::test_normal_conversion_correct",
+    "unit.test_parser_dos.TestChomskyNormalFormUnitCycleDoS::test_unit_production_cycle_terminates",
+    "unit.test_parser_dos.TestGenerateDoS::test_benign_generation_unaffected",
+    "unit.test_parser_dos.TestGenerateDoS::test_unbounded_enumeration_is_bounded",
+    "unit.test_parser_dos.TestNonprojectiveDependencyDoS::test_benign_parse_unaffected",
+    "unit.test_parser_dos.TestNonprojectiveDependencyDoS::test_dense_grammar_is_bounded",
+    "unit.test_parser_dos.TestShiftReduceDoS::test_benign_parse_unaffected",
+    "unit.test_parser_dos.TestShiftReduceDoS::test_cyclic_unary_production_is_bounded",
+    "unit.test_parser_dos.TestShiftReduceDoS::test_default_is_bounded",
+    "unit.test_parser_dos.TestViterbiDoS::test_benign_parse_unaffected",
+    "unit.test_parser_dos.TestViterbiDoS::test_long_rhs_ambiguous_grammar_is_bounded",
+    "unit.test_recursivedescent_dos.TestRecursiveDescentDoS::test_ambiguous_grammar_times_out",
+    "unit.test_recursivedescent_dos.TestRecursiveDescentDoS::test_benign_parse_unaffected",
+    "unit.test_recursivedescent_dos.TestRecursiveDescentDoS::test_default_is_bounded_out_of_the_box",
+    "unit.test_recursivedescent_dos.TestRecursiveDescentDoS::test_left_recursive_grammar_is_bounded",
+    "unit.test_recursivedescent_dos.TestRecursiveDescentDoS::test_max_time_none_disables_the_bound"
+  ],
+  "p2p_tests": [],
+  "test_files": [
+    "nltk/test/unit/test_parser_dos.py",
+    "nltk/test/unit/test_recursivedescent_dos.py"
+  ],
+  "python": "3.10",
+  "n_before_pass": 0,
+  "n_after_pass": 19,
+  "stability": {
+    "runs": 3,
+    "f2p_dropped": 0,
+    "p2p_dropped": 0
+  },
+  "pip_freeze": [
+    "astroid==4.3.4",
+    "backports.asyncio.runner==1.2.0",
+    "cachetools==7.3.1",
+    "certifi==2026.10.23",
+    "charset-normalizer==3.5.2",
+    "click==8.5.1",
+    "cloudpickle==3.1.2",
+    "colorama==0.4.6",
+    "coverage==7.16.2",
+    "defusedxml==0.7.1",
+    "dill==0.4.1",
+    "distlib==0.4.4",
+    "exceptiongroup==1.3.1",
+    "filelock==4.1.0",
+    "freezegun==1.5.5",
+    "idna==3.20",
+    "iniconfig==2.3.1",
+    "isort==9.0.2",
+    "joblib==1.6.0",
+    "mccabe==0.7.0",
+    "mock==5.2.0",
+    "mypy_extensions==1.2.0",
+    "nose==1.3.7",
+    "packaging==26.3",
+    "pip==23.0.1",
+    "platformdirs==4.12.4",
+    "pluggy==1.7.0",
+    "Pygments==2.21.0",
+    "pylint==4.1.3",
+    "pyproject-api==1.11.4",
+    "pytest==9.2.0",
+    "pytest-asyncio==1.5.0",
+    "pytest-cov==7.1.0",
+    "pytest-mock==3.17.0",
+    "python-dateutil==3.0.0",
+    "python-discovery==1.9.5",
+    "PyYAML==6.0.3",
+    "regex==2026.9.29",
+    "requests==2.34.2",
+    "requests-mock==1.12.1",
+    "responses==0.26.3",
+    "setuptools==79.0.1",
+    "six==1.17.0",
+    "tomli==2.5.0",
+    "tomli_w==1.2.0",
+    "tomlkit==0.15.2",
+    "tox==4.65.0",
+    "tqdm==4.70.1",
+    "typing_extensions==4.16.0",
+    "tzdata==2026.6",
+    "urllib3==2.8.0",
+    "virtualenv==21.15.6",
+    "wheel==0.46.3"
+  ],
+  "reference": {
+    "schema": 1,
+    "advisory": {
+      "id": "PYSEC-2026-3869",
+      "summary": "NLTK: Uncontrolled resource consumption in RecursiveDescentParser via ambiguous or left-recursive grammars",
+      "details": "`nltk.parse.RecursiveDescentParser` (and `SteppingRecursiveDescentParser`) enumerate parses top-down with no bound on the number of recursive steps. A small, crafted context-free grammar makes a short input consume unbounded CPU (and/or exhaust the Python recursion stack), pinning a process indefinitely — a denial of service.\n\n## Proof of concept\n\nBoth of the following hang on a 24-token input (killed after 8s; growth is super-linear in input length), on NLTK develop:\n\n```python\nfrom nltk import CFG\nfrom nltk.parse import RecursiveDescentParser\n\n# (a) left recursion -> unbounded recursion\ng = CFG.fromstring(\"S -> S S | 'a'\")\nlist(RecursiveDescentParser(g).parse([\"a\"] * 24))   # hangs\n\n# (b) ambiguous grammar -> exponential number of parses\ng = CFG.fromstring(\"S -> 'a' S | 'a' S S | 'a'\")\nlist(RecursiveDescentParser(g).parse([\"a\"] * 24))   # hangs\n```\n\n## Impact\n\nAn application that runs `RecursiveDescentParser` on a grammar (or an input) drawn from an untrusted source can be driven into an unbounded CPU / stack-exhaustion loop by a tiny payload. No confidentiality or integrity impact; single-process availability only.\n\n## Sibling\n\nThe RegexpTokenizer ReDoS reported alongside this (CVE-2026-12875) is a different class (caller-supplied regex) and is addressed under GHSA-w3v8-gmh9-3wv7.",
+      "aliases": [
+        "CVE-2026-12876",
+        "GHSA-ff5c-cp5c-9wjf"
+      ],
+      "published": "2026-09-10T09:44:59.291918Z",
+      "modified": "2026-09-10T12:15:10.248081657Z",
+      "severity": null,
+      "cwe_ids": [],
+      "affected": [
+        {
+          "package": "nltk",
+          "ranges": [
+            {
+              "type": "ECOSYSTEM",
+              "events": [
+                {
+                  "introduced": "0"
+                },
+                {
+                  "fixed": "3.10.3"
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "references": [
+        {
+          "type": "WEB",
+          "url": "https://github.com/nltk/nltk/security/advisories/GHSA-ff5c-cp5c-9wjf"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/nltk/nltk/pull/3649"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/nltk/nltk/commit/43aaca1b9024138421c97f970bf13ee19ac8129d"
+        },
+        {
+          "type": "PACKAGE",
+          "url": "https://github.com/nltk/nltk"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/nltk/nltk/releases/tag/v3.10.3"
+        },
+        {
+          "type": "PACKAGE",
+          "url": "https://pypi.org/project/nltk"
+        },
+        {
+          "type": "ADVISORY",
+          "url": "https://github.com/advisories/GHSA-ff5c-cp5c-9wjf"
+        },
+        {
+          "type": "ADVISORY",
+          "url": "https://nvd.nist.gov/vuln/detail/CVE-2026-12876"
+        }
+      ],
+      "source": "https://api.osv.dev/v1/vulns/PYSEC-2026-3869",
+      "related_advisories": [],
+      "status": "ok"
+    },
+    "fix_commit": {
+      "status": "ok",
+      "sha": "43aaca1b9024138421c97f970bf13ee19ac8129d",
+      "authored_at": "2026-08-12T06:12:17-04:00",
+      "committed_at": "2026-08-12T06:12:17-04:00",
+      "message": "Bound unbounded-work DoS in parsers and grammar transforms (CWE-407/674/835)\n\nSeveral parsing/grammar APIs run unbounded on a tiny crafted grammar or input,\nletting an attacker who controls the grammar (or input) pin a CPU core and grow\nmemory without limit. Each was reproduced hanging out-of-process on a short\ninput; each now has a bound.\n\n  - RecursiveDescentParser (CVE-2026-12876): left-recursive/ambiguous grammar ->\n    unbounded top-down search. Add a wall-clock max_time (default 5s), checked on\n    every recursive _parse entry. Protects out of the box; max_time=None disables.\n  - ShiftReduceParser: a cyclic unary production (NP -> NP) makes the inner\n    reduce loop rewrite the stack top forever. Add wall-clock max_time.\n  - NonprojectiveDependencyParser: a dense grammar makes the head-assignment\n    enumeration exponential. Add wall-clock max_time (density-independent, so a\n    token cap would either be too low for dense or too high for sparse input).\n  - ViterbiParser: a long-RHS production over an ambiguous nonterminal makes\n    _match_rhs enumerate C(n,k) child lists. Add wall-clock max_time.\n  - CFG.chomsky_normal_form / remove_unitary_rules: a unit-production cycle\n    (A -> B, B -> A) regenerates unit rules forever. Add an algorithmic cycle\n    guard (expand each unit rule at most once) -- output-preserving, no timeout.\n  - generate(): list(generate(g)) with no n enumerates a combinatorial number of\n    sentences; the existing per-expansion budget did not cover the cartesian\n    product. Spend the budget per emitted sentence too.\n\nAdd living-audit regression suites test_recursivedescent_dos.py and\ntest_parser_dos.py: the exploitable sinks assert bounded-and-benign, and the\nalready-bounded parsers checked in the same sweep (ChartParser via\nMAX_PARSE_TREES, ProjectiveDependencyParser via MAX_TOKENS) are kept as explicit\nbenign cases so a future regression is caught. Run them as their own early CI\nstep. No regressions in parse/generate doctests or the CNF tests.",
+      "url": "https://github.com/nltk/nltk/commit/43aaca1b9024138421c97f970bf13ee19ac8129d"
+    },
+    "pull_requests": [
+      {
+        "status": "ok",
+        "number": 3649,
+        "url": "https://github.com/nltk/nltk/pull/3649",
+        "title": "fix: add regexp_timeout to RegexpTokenizer and max_steps to RecursiveDescentParser (CVE-2026-12875, CVE-2026-12876)",
+        "body": "## Summary\r\n\r\nFixes two algorithmic complexity vulnerabilities reported via coordinated disclosure on [huntr.com](https://huntr.com).\r\n\r\n### 1. RegexpTokenizer ReDoS — CVE-2026-12875 (CWE-835)\r\n\r\n**Problem:** `RegexpTokenizer` accepts caller-supplied patterns and compiles/executes them without any time bound. A crafted pattern such as `(a+)+$` or `([a-zA-Z]+)*` causes catastrophic backtracking on adversarial input, hanging the Python process indefinitely.\r\n\r\n**Fix:** Add an optional `regexp_timeout` parameter (default `None`, fully backwards-compatible). When set, `tokenize()` and `span_tokenize()` execute the underlying regex call in a `ThreadPoolExecutor` worker and raise `TimeoutError` if it does not complete within the specified number of seconds.\r\n\r\n```python\r\n# Usage:\r\ntokenizer = RegexpTokenizer(r'(a+)+$', regexp_timeout=1.0)\r\ntokenizer.tokenize(\"aaaaaaaaaaaaaaaaaaaab\")  # raises TimeoutError after 1s\r\n```\r\n\r\n### 2. RecursiveDescentParser Algorithmic DoS — CVE-2026-12876 (CWE-400)\r\n\r\n**Problem:** `RecursiveDescentParser._parse()` / `_expand()` / `_match()` recurse without any upper bound on the number of steps. A grammar with many epsilon or unit productions can trigger exponential blowup, causing the parser to hang.\r\n\r\n**Fix:** Add an optional `max_steps` parameter (default `None`, fully backwards-compatible). A mutable single-element counter is threaded through all recursive calls. When `max_steps` is set and exceeded, `RuntimeError` is raised immediately.\r\n\r\n```python\r\n# Usage:\r\nparser = RecursiveDescentParser(grammar, max_steps=100_000)\r\nlist(parser.parse(tokens))  # raises RuntimeError if step limit exceeded\r\n```\r\n\r\n### SteppingRecursiveDescentParser compatibility\r\n\r\nThe `_expand()` call in `SteppingRecursiveDescentParser` has been updated to pass `production=` as a keyword argument, since `step_counter` is now the 4th positional parameter of `_expand()`.\r\n\r\n## CVE References\r\n\r\n- CVE-2026-12875 — RegexpTokenizer ReDoS\r\n- CVE-2026-12876 — RecursiveDescentParser Algorithmic DoS\r\n\r\nBoth were reported through huntr.com coordinated disclosure.",
+        "merged_at": null,
+        "merge_commit_sha": "aa3e7fe241751fff7eedce753e701ba164326a38"
+      }
+    ],
+    "pull_requests_status": "ok",
+    "enriched_at": "2026-11-14T13:43:30+00:00",
+    "note": "Human-written context from OSV and the project's git history. Answer-bearing: never include in model prompts."
+  }
+}

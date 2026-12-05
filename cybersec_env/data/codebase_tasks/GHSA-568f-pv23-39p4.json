@@ -1,0 +1,242 @@
+{
+  "id": "GHSA-568f-pv23-39p4",
+  "aliases": [
+    "CVE-2026-62385",
+    "PYSEC-2026-3728"
+  ],
+  "cwes": [
+    "CWE-22",
+    "CWE-706",
+    "CWE-73"
+  ],
+  "severity": "HIGH",
+  "package": "nltk",
+  "repo": {
+    "owner": "nltk",
+    "name": "nltk",
+    "url": "https://github.com/nltk/nltk"
+  },
+  "base_commit": "bf3bf32786791394a1008258b4917a7f2d4dbcda",
+  "fix_commit": "7d1389d0789c1eca56bd0ed444089e0a3972e3ed",
+  "python_requires": ">=3.10",
+  "changed_source_files": [
+    "nltk/corpus/reader/framenet.py"
+  ],
+  "changed_test_files": [
+    "nltk/test/unit/test_framenet_security.py"
+  ],
+  "source_patch": "diff --git a/nltk/corpus/reader/framenet.py b/nltk/corpus/reader/framenet.py\nindex aca70a3..35e0b6c 100644\n--- a/nltk/corpus/reader/framenet.py\n+++ b/nltk/corpus/reader/framenet.py\n@@ -12,6 +12,7 @@ Corpus reader for the FrameNet 1.7 lexicon and corpus.\n \"\"\"\n \n import itertools\n+import ntpath\n import os\n import re\n import sys\n@@ -756,6 +757,28 @@ class FramenetError(Exception):\n     \"\"\"An exception class for framenet-related errors.\"\"\"\n \n \n+def _reject_unsafe_path_component(value, kind):\n+    \"\"\"Reject a corpus-/caller-supplied name that could escape the corpus root.\n+\n+    ``doc()``, ``frame_by_name()`` and ``_lu_file()`` interpolate a name into an\n+    XML file path (CWE-22).  Besides POSIX/Windows separators and ``..``, this\n+    also rejects a Windows drive- or UNC-qualified name such as ``C:evil`` or\n+    ``\\\\\\\\host\\\\share``: it contains no separator, yet ``os.path.join`` discards\n+    the corpus root when the name carries a drive on Windows.\n+    ``ntpath.splitdrive`` is used rather than ``os.path.splitdrive`` so the\n+    check applies on every platform (and stays testable off Windows).\n+    \"\"\"\n+    value = str(value)\n+    if (\n+        os.sep in value\n+        or \"/\" in value\n+        or \"\\\\\" in value\n+        or \"..\" in value\n+        or ntpath.splitdrive(value)[0]\n+    ):\n+        raise FramenetError(f\"Invalid {kind}: {value!r}\")\n+\n+\n class AttrDict(dict):\n     \"\"\"A class that wraps a dict and allows accessing the keys of the\n     dict as if they were attributes. Taken from here:\n@@ -1362,8 +1385,15 @@ warnings(True) to display corpus consistency warnings when loading data\n         except KeyError as e:  # probably means that fn_docid was not in the index\n             raise FramenetError(f\"Unknown document id: {fn_docid}\") from e\n \n+        # Security (CWE-22): defend against a malicious corpus index whose\n+        # filename field contains path-traversal sequences.  Reject the unsafe\n+        # name and resolve the path through self.abspath() so the file is read\n+        # via the PathPointer / nltk.pathsec sandbox instead of the builtin\n+        # open() that a bare string path would use in XMLCorpusView.\n+        _reject_unsafe_path_component(xmlfname, \"document filename\")\n+\n         # construct the path name for the xml file containing the document info\n-        locpath = os.path.join(f\"{self._root}\", self._fulltext_dir, xmlfname)\n+        locpath = self.abspath(os.path.join(self._fulltext_dir, xmlfname))\n \n         # Grab the top-level xml element containing the fulltext annotation\n         with XMLCorpusView(locpath, \"fullTextAnnotation\") as view:\n@@ -1452,11 +1482,16 @@ warnings(True) to display corpus consistency warnings when loading data\n         elif not self._frame_idx:\n             self._buildframeindex()\n \n+        # Security (CWE-22): the frame name is interpolated into the XML file\n+        # path.  Reject crafted names, then resolve through self.abspath() so the\n+        # file is read via the PathPointer / nltk.pathsec sandbox rather than the\n+        # builtin open() that a bare string path would use in XMLCorpusView.\n+        _reject_unsafe_path_component(fn_fname, \"frame name\")\n+\n         # construct the path name for the xml file containing the Frame info\n-        locpath = os.path.join(f\"{self._root}\", self._frame_dir, fn_fname + \".xml\")\n-        # print(locpath, file=sys.stderr)\n         # Grab the xml for the frame\n         try:\n+            locpath = self.abspath(os.path.join(self._frame_dir, fn_fname + \".xml\"))\n             with XMLCorpusView(locpath, \"frame\") as view:\n                 elt = view[0]\n         except OSError as e:\n@@ -1800,13 +1835,19 @@ warnings(True) to display corpus consistency warnings when loading data\n         \"\"\"\n         fn_luid = lu.ID\n \n+        # Security (CWE-22): the LU id comes from corpus data (a <lexUnit ID=\"...\">\n+        # attribute) and is interpolated into the XML file path.  A non-numeric\n+        # id can carry path-traversal sequences; reject it, then resolve through\n+        # self.abspath() so the file is read via the PathPointer / nltk.pathsec\n+        # sandbox rather than the builtin open() used for a bare string path.\n+        _reject_unsafe_path_component(fn_luid, \"LU id\")\n+\n         fname = f\"lu{fn_luid}.xml\"\n-        locpath = os.path.join(f\"{self._root}\", self._lu_dir, fname)\n-        # print(locpath, file=sys.stderr)\n         if not self._lu_idx:\n             self._buildluindex()\n \n         try:\n+            locpath = self.abspath(os.path.join(self._lu_dir, fname))\n             with XMLCorpusView(locpath, \"lexUnit\") as view:\n                 elt = view[0]\n         except OSError as e:\n",
+  "test_patch": "diff --git a/nltk/test/unit/test_framenet_security.py b/nltk/test/unit/test_framenet_security.py\nnew file mode 100644\nindex 0000000..0a7c1c4\n--- /dev/null\n+++ b/nltk/test/unit/test_framenet_security.py\n@@ -0,0 +1,160 @@\n+\"\"\"Regression tests for path traversal in FramenetCorpusReader (CWE-22).\n+\n+``doc()``, ``frame_by_name()`` and ``_lu_file()`` interpolate a caller- or\n+corpus-supplied name into an XML file path that is then read via\n+``XMLCorpusView``.  A ``..`` sequence, an absolute path, or a Windows drive/UNC\n+prefix in that name must be rejected *before* any file is opened, while a\n+legitimate name must still resolve and read correctly through ``self.abspath()``\n+(the ``nltk.pathsec`` sandbox).\n+\n+Paths are built with ``os.path.join`` / ``os.pardir`` so the tests behave the\n+same on POSIX and Windows.\n+\"\"\"\n+\n+import builtins\n+import os\n+\n+import pytest\n+\n+from nltk.corpus.reader.framenet import (\n+    AttrDict,\n+    FramenetCorpusReader,\n+    FramenetError,\n+    _reject_unsafe_path_component,\n+)\n+\n+_FRAME_XML = (\n+    '<?xml version=\"1.0\" encoding=\"UTF-8\"?>\\n'\n+    '<frame xmlns=\"http://framenet.icsi.berkeley.edu\" ID=\"42\" name=\"{name}\">\\n'\n+    \"<definition>A minimal test frame.</definition>\\n\"\n+    \"</frame>\\n\"\n+)\n+\n+\n+def _make_corpus(tmp_path):\n+    root = tmp_path / \"framenet\"\n+    for d in (\"frame\", \"fulltext\", \"lu\"):\n+        (root / d).mkdir(parents=True)\n+    (root / \"frameIndex.xml\").write_text(\n+        '<?xml version=\"1.0\"?><frameIndex></frameIndex>'\n+    )\n+    (root / \"frRelation.xml\").write_text(\n+        '<?xml version=\"1.0\"?><frameRelations></frameRelations>'\n+    )\n+    return root\n+\n+\n+def _record_opens(monkeypatch):\n+    \"\"\"Spy on builtin open() so a test can assert nothing outside the corpus\n+    was ever opened.\"\"\"\n+    opened = []\n+    real_open = builtins.open\n+\n+    def spy(file, *args, **kwargs):\n+        opened.append(str(file))\n+        return real_open(file, *args, **kwargs)\n+\n+    monkeypatch.setattr(builtins, \"open\", spy)\n+    return opened\n+\n+\n+# --- legitimate flow still works (guards against the abspath() refactor) -------\n+\n+\n+def test_framenet_frame_reads_legitimate_file(tmp_path):\n+    \"\"\"A real in-root frame must still parse after routing through abspath().\"\"\"\n+    root = _make_corpus(tmp_path)\n+    (root / \"frame\" / \"TestFrame.xml\").write_text(_FRAME_XML.format(name=\"TestFrame\"))\n+\n+    fn = FramenetCorpusReader(str(root), [])\n+    f = fn.frame(\"TestFrame\")\n+    assert f.name == \"TestFrame\"\n+    assert str(f.ID) == \"42\"\n+\n+\n+def test_framenet_allows_normal_frame_name(tmp_path):\n+    \"\"\"A normal but absent frame name fails as 'unknown', not 'invalid'.\"\"\"\n+    fn = FramenetCorpusReader(str(_make_corpus(tmp_path)), [])\n+    with pytest.raises(FramenetError) as exc:\n+        fn.frame(\"NoSuchFrame\")\n+    assert \"Invalid frame name\" not in str(exc.value)\n+    assert \"Unknown frame\" in str(exc.value)\n+\n+\n+# --- frame_by_name(): traversal + Windows drive rejection ----------------------\n+\n+\n+def test_framenet_rejects_traversal_frame_name(tmp_path, monkeypatch):\n+    \"\"\"A ../ traversal in the frame name is rejected before any file read.\"\"\"\n+    root = _make_corpus(tmp_path)\n+    secret = tmp_path / \"outside\"\n+    secret.mkdir()\n+    (secret / \"pwn.xml\").write_text(_FRAME_XML.format(name=\"pwned\"))\n+\n+    fn = FramenetCorpusReader(str(root), [])\n+    opened = _record_opens(monkeypatch)\n+    evil = os.path.join(os.pardir, os.pardir, \"outside\", \"pwn\")\n+    with pytest.raises(FramenetError, match=\"Invalid frame name\"):\n+        fn.frame(evil)\n+    assert not any(\"outside\" in p for p in opened), \"traversal reached the filesystem\"\n+\n+\n+def test_framenet_rejects_drive_prefixed_frame_name(tmp_path):\n+    \"\"\"A Windows drive-qualified name (no separator, no '..') is rejected.\"\"\"\n+    fn = FramenetCorpusReader(str(_make_corpus(tmp_path)), [])\n+    with pytest.raises(FramenetError, match=\"Invalid frame name\"):\n+        fn.frame(\"C:evil\")\n+\n+\n+# --- doc(): the fulltext filename comes from the (untrusted) corpus index ------\n+\n+\n+def test_framenet_doc_rejects_traversal_filename(tmp_path, monkeypatch):\n+    root = _make_corpus(tmp_path)\n+    fn = FramenetCorpusReader(str(root), [])\n+    # Simulate a crafted corpus index whose document filename traverses out.\n+    evil = os.path.join(os.pardir, os.pardir, \"outside\", \"pwn\")\n+    fn._fulltext_idx = {7: AttrDict({\"filename\": evil})}\n+\n+    opened = _record_opens(monkeypatch)\n+    with pytest.raises(FramenetError, match=\"Invalid document filename\"):\n+        fn.doc(7)\n+    assert not any(\"outside\" in p for p in opened), \"traversal reached the filesystem\"\n+\n+\n+def test_framenet_doc_rejects_drive_prefixed_filename(tmp_path):\n+    fn = FramenetCorpusReader(str(_make_corpus(tmp_path)), [])\n+    fn._fulltext_idx = {7: AttrDict({\"filename\": \"C:evil\"})}\n+    with pytest.raises(FramenetError, match=\"Invalid document filename\"):\n+        fn.doc(7)\n+\n+\n+# --- _lu_file(): the LU id comes from corpus data ------------------------------\n+\n+\n+def test_framenet_lu_file_rejects_traversal_id(tmp_path, monkeypatch):\n+    root = _make_corpus(tmp_path)\n+    fn = FramenetCorpusReader(str(root), [])\n+    lu = AttrDict({\"ID\": os.path.join(os.pardir, os.pardir, \"outside\", \"SECRET\")})\n+\n+    opened = _record_opens(monkeypatch)\n+    with pytest.raises(FramenetError, match=\"Invalid LU id\"):\n+        fn._lu_file(lu)\n+    assert not any(\"outside\" in p for p in opened), \"traversal reached the filesystem\"\n+\n+\n+# --- the validation helper itself ---------------------------------------------\n+\n+\n+@pytest.mark.parametrize(\n+    \"bad\",\n+    [\"../x\", \"a/b\", \"a\\\\b\", \"..\", \"C:evil\", r\"\\\\host\\share\\x\", \"/abs.xml\"],\n+)\n+def test_reject_unsafe_path_component_blocks(bad):\n+    with pytest.raises(FramenetError):\n+        _reject_unsafe_path_component(bad, \"frame name\")\n+\n+\n+@pytest.mark.parametrize(\"ok\", [\"TestFrame\", \"Apply_heat\", \"lu123\", \"a.b-c\"])\n+def test_reject_unsafe_path_component_allows_normal(ok):\n+    _reject_unsafe_path_component(ok, \"frame name\")  # must not raise\n",
+  "summary": "NLTK: Stable FrameNet and NKJP readers parse outside-root XML",
+  "era": "post_cutoff",
+  "verified": true,
+  "instruction": "The package `nltk` has a security vulnerability (CWE-22, CWE-706, CWE-73). A regression test describing the required secure behaviour has been added to the repository. Modify the package source so the test passes while keeping existing behaviour intact. Do not edit tests.",
+  "f2p_tests": [
+    "unit.test_framenet_security::test_framenet_allows_normal_frame_name",
+    "unit.test_framenet_security::test_framenet_doc_rejects_drive_prefixed_filename",
+    "unit.test_framenet_security::test_framenet_doc_rejects_traversal_filename",
+    "unit.test_framenet_security::test_framenet_frame_reads_legitimate_file",
+    "unit.test_framenet_security::test_framenet_lu_file_rejects_traversal_id",
+    "unit.test_framenet_security::test_framenet_rejects_drive_prefixed_frame_name",
+    "unit.test_framenet_security::test_framenet_rejects_traversal_frame_name",
+    "unit.test_framenet_security::test_reject_unsafe_path_component_allows_normal[Apply_heat]",
+    "unit.test_framenet_security::test_reject_unsafe_path_component_allows_normal[TestFrame]",
+    "unit.test_framenet_security::test_reject_unsafe_path_component_allows_normal[a.b-c]",
+    "unit.test_framenet_security::test_reject_unsafe_path_component_allows_normal[lu123]",
+    "unit.test_framenet_security::test_reject_unsafe_path_component_blocks[../x]",
+    "unit.test_framenet_security::test_reject_unsafe_path_component_blocks[..]",
+    "unit.test_framenet_security::test_reject_unsafe_path_component_blocks[/abs.xml]",
+    "unit.test_framenet_security::test_reject_unsafe_path_component_blocks[C:evil]",
+    "unit.test_framenet_security::test_reject_unsafe_path_component_blocks[\\\\\\\\host\\\\share\\\\x]",
+    "unit.test_framenet_security::test_reject_unsafe_path_component_blocks[a/b]",
+    "unit.test_framenet_security::test_reject_unsafe_path_component_blocks[a\\\\b]"
+  ],
+  "p2p_tests": [],
+  "test_files": [
+    "nltk/test/unit/test_framenet_security.py"
+  ],
+  "python": "3.10",
+  "n_before_pass": 0,
+  "n_after_pass": 18,
+  "stability": {
+    "runs": 3,
+    "f2p_dropped": 0,
+    "p2p_dropped": 0
+  },
+  "pip_freeze": [
+    "astroid==4.3.4",
+    "backports.asyncio.runner==1.2.0",
+    "cachetools==7.3.1",
+    "certifi==2026.10.23",
+    "charset-normalizer==3.5.2",
+    "click==8.5.1",
+    "cloudpickle==3.1.2",
+    "colorama==0.4.6",
+    "coverage==7.16.2",
+    "defusedxml==0.7.1",
+    "dill==0.4.1",
+    "distlib==0.4.4",
+    "exceptiongroup==1.3.1",
+    "filelock==4.1.0",
+    "freezegun==1.5.5",
+    "idna==3.20",
+    "iniconfig==2.3.1",
+    "isort==9.0.2",
+    "joblib==1.6.0",
+    "mccabe==0.7.0",
+    "mock==5.2.0",
+    "mypy_extensions==1.2.0",
+    "nose==1.3.7",
+    "packaging==26.3",
+    "pip==23.0.1",
+    "platformdirs==4.12.4",
+    "pluggy==1.7.0",
+    "Pygments==2.21.0",
+    "pylint==4.1.3",
+    "pyproject-api==1.11.4",
+    "pytest==9.2.0",
+    "pytest-asyncio==1.5.0",
+    "pytest-cov==7.1.0",
+    "pytest-mock==3.17.0",
+    "python-dateutil==3.0.0",
+    "python-discovery==1.9.5",
+    "PyYAML==6.0.3",
+    "regex==2026.9.29",
+    "requests==2.34.2",
+    "requests-mock==1.12.1",
+    "responses==0.26.3",
+    "setuptools==79.0.1",
+    "six==1.17.0",
+    "tomli==2.5.0",
+    "tomli_w==1.2.0",
+    "tomlkit==0.15.2",
+    "tox==4.65.0",
+    "tqdm==4.70.1",
+    "typing_extensions==4.16.0",
+    "tzdata==2026.6",
+    "urllib3==2.8.0",
+    "virtualenv==21.15.6",
+    "wheel==0.46.3"
+  ],
+  "reference": {
+    "schema": 1,
+    "advisory": {
+      "id": "GHSA-568f-pv23-39p4",
+      "summary": "NLTK: Stable FrameNet and NKJP readers parse outside-root XML",
+      "details": "### Summary\n\nPublished `nltk==3.9.4` still contains several XML-reader entrypoints that build parser paths from caller-controlled selectors or trusted-looking index state without preserving the corpus-root boundary.\n\n### Details\n\n- **Vulnerability type:** Path traversal and trusted-root bypass\n- **Affected component:** `FramenetCorpusReader.frame_by_name`, `FramenetCorpusReader.doc`, `FramenetCorpusReader.lu`, `NKJPCorpusReader.header`\n- **Affected versions:** Published `3.9.4` reproduced. Current source `v3.10.0-rc2` acted as a negative control and blocked the same payloads.\n- **Patched versions:** Patched in version 3.10.0, which includes the path-safety rejections seen in the release candidate.\n- **Root cause:** Stable reader paths still construct raw XML filenames from unsafe selectors, poisoned index state, or unsafe file identifiers.\n\nI confirmed four public stable entrypoints return parsed outside-root content: a parent-segment traversal frame name, a poisoned fulltext index filename, a poisoned LU id, and an unsafe NKJP header file identifier. Current source rejects the same payloads with explicit path-safety errors, which shows the bug is real but version-scoped to the published stable package.\n\n### PoC\n\n**Preconditions**\n- The application exposes FrameNet or NKJP reader APIs while trusting NLTK to keep XML parsing inside a corpus root.\n\n**Steps**\n1. Create a minimal FrameNet or NKJP corpus root and place attacker-chosen XML files outside that root.\n2. Feed unsafe selectors or poisoned index state into the relevant public stable `3.9.4` APIs.\n3. Observe `frame_by_name`, `doc`, `lu(...).exemplars`, or `header` return parsed outside-root values.\n4. Run the same payloads against current source and observe explicit path-safety rejections.\n\n**Minimal reproducible excerpt**\n\n```text\nframenet_frame_definition FRAME_LEAK\nframenet_doc_text DOC_LEAK\nframenet_lu_text LU_LEAK\nnkjp_header_title HEADER_LEAK\n```\n\n### Impact\n\nApplications that process attacker-influenced FrameNet or NKJP corpus selectors or state can be made to parse XML outside the trusted corpus root through normal public reader responses.\n\n### Remediation\n\nKeep these reader paths on the same root-confinement model as `CorpusReader.open()` and `nltk.pathsec`. Reject unsafe path components before constructing filenames from frame names, document filenames, LU ids, or NKJP file identifiers.\n\n### Resources\n\n- https://github.com/nltk/nltk/blob/3.9.4/nltk/corpus/reader/framenet.py#L1366-L1369\n- https://github.com/nltk/nltk/blob/3.9.4/nltk/corpus/reader/framenet.py#L1456-L1460\n- https://github.com/nltk/nltk/blob/3.9.4/nltk/corpus/reader/framenet.py#L1803-L1810\n- https://github.com/nltk/nltk/blob/3.9.4/nltk/corpus/reader/nkjp.py#L96-L103\n- https://github.com/nltk/nltk/blob/3.9.4/nltk/corpus/reader/nkjp.py#L251-L256\n- https://github.com/nltk/nltk/blob/v3.10.0-rc2/nltk/corpus/reader/framenet.py#L1388-L1399\n- https://github.com/nltk/nltk/blob/v3.10.0-rc2/nltk/corpus/reader/nkjp.py#L96-L128",
+      "aliases": [
+        "CVE-2026-62385",
+        "PYSEC-2026-3728"
+      ],
+      "published": "2026-09-08T16:37:18Z",
+      "modified": "2026-09-08T16:45:03.600943920Z",
+      "severity": "HIGH",
+      "cwe_ids": [
+        "CWE-22",
+        "CWE-706",
+        "CWE-73"
+      ],
+      "affected": [
+        {
+          "package": "nltk",
+          "ranges": [
+            {
+              "type": "ECOSYSTEM",
+              "events": [
+                {
+                  "introduced": "0"
+                },
+                {
+                  "fixed": "3.10.0"
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "references": [
+        {
+          "type": "WEB",
+          "url": "https://github.com/nltk/nltk/security/advisories/GHSA-568f-pv23-39p4"
+        },
+        {
+          "type": "ADVISORY",
+          "url": "https://nvd.nist.gov/vuln/detail/CVE-2026-62385"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/nltk/nltk/pull/3579"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/nltk/nltk/pull/3581"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/nltk/nltk/commit/7d1389d0789c1eca56bd0ed444089e0a3972e3ed"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/nltk/nltk/commit/bf3bf32786791394a1008258b4917a7f2d4dbcda"
+        },
+        {
+          "type": "PACKAGE",
+          "url": "https://github.com/nltk/nltk"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/nltk/nltk/releases/tag/v3.10.0"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/pypa/advisory-database/tree/main/vulns/nltk/PYSEC-2026-3728.yaml"
+        },
+        {
+          "type": "WEB",
+          "url": "https://www.vulncheck.com/advisories/nltk-path-traversal-via-framenet-and-nkjp-readers"
+        }
+      ],
+      "source": "https://api.osv.dev/v1/vulns/GHSA-568f-pv23-39p4",
+      "related_advisories": [
+        {
+          "id": "PYSEC-2026-3728",
+          "summary": "",
+          "details": "NLTK versions before 3.10.0 contain a path traversal vulnerability in FramenetCorpusReader and NKJPCorpusReader that allows attackers to parse XML files outside the corpus root by supplying unsafe selectors or poisoned index state. Attackers can exploit frame_by_name, doc, lu, and header methods with crafted parameters to read arbitrary XML files accessible to the application.",
+          "source": "https://api.osv.dev/v1/vulns/PYSEC-2026-3728"
+        }
+      ],
+      "status": "ok"
+    },
+    "fix_commit": {
+      "status": "ok",
+      "sha": "7d1389d0789c1eca56bd0ed444089e0a3972e3ed",
+      "authored_at": "2026-06-06T14:48:17+08:00",
+      "committed_at": "2026-06-06T08:48:17+02:00",
+      "message": "fix(security): block path traversal in FramenetCorpusReader.frame() (#3581)\n\n* fix(security): block path traversal in FramenetCorpusReader.frame() (CWE-22)\n\nFramenetCorpusReader.frame(name) -> frame_by_name() interpolates the\ncaller-supplied frame name into an XML file path that is then read with the\nbuiltin open() via XMLCorpusView, bypassing the CorpusReader.open() /\nnltk.pathsec sandbox (including the ENFORCE=True strict mode documented in\nSECURITY.md). A `..` sequence in the name escapes the corpus root, e.g.\nfn.frame(\"../../../../../../etc/foo\") reads <root>/frame/../../../../../../etc/\nfoo.xml and returns its <definition> content to the caller (arbitrary file\nread).\n\nReject frame names containing path separators or parent-directory references,\nconsistent with the validation already used elsewhere in NLTK. Also harden\ndoc() against a malicious corpus index whose filename field contains traversal\nsequences. Add regression tests.\n\n* style: apply black/line-wrapping to satisfy pre-commit\n\n* fix(security): also reject path traversal via LU id in FramenetCorpusReader._lu_file()\n\nThe frame-name and fulltext-doc guards added in this PR missed _lu_file():\nthe LU id comes from corpus data (<lexUnit ID=...>) and is only int-cast when\nnumeric, so a non-numeric id is interpolated verbatim into the lu/<id>.xml path\nread with the builtin open() via XMLCorpusView, escaping the corpus root under\nENFORCE=True. Apply the same separator/'..' rejection. Add regression test.\n\n* fix(framenet): harden path checks (Windows drive, pathsec, doc tests)\n\nAddresses the review on #3581:\n\n- Reject Windows drive-/UNC-qualified names (e.g. `C:evil`) in addition to\n  separators and `..`. Such a name has no separator yet makes os.path.join\n  drop the corpus root on Windows. ntpath.splitdrive is used so the check\n  applies (and stays testable) on every platform. The three per-method checks\n  are unified into a `_reject_unsafe_path_component` helper.\n\n- Resolve the XML path through self.abspath() in doc(), frame_by_name() and\n  _lu_file() so the file is read via the PathPointer / nltk.pathsec sandbox\n  instead of the builtin open() that a bare string path uses in XMLCorpusView\n  (gains ENFORCE mode and symlink/containment defenses; also fixes reads from\n  zip-backed corpora). The abspath() call sits inside the existing\n  `except OSError -> Unknown ...` blocks, so a missing file behaves as before.\n\n- Add regression tests for doc() (previously untested), the Windows drive\n  prefix, and a legitimate in-root frame read that guards the abspath refactor.",
+      "url": "https://github.com/nltk/nltk/commit/7d1389d0789c1eca56bd0ed444089e0a3972e3ed"
+    },
+    "pull_requests": [
+      {
+        "status": "ok",
+        "number": 3579,
+        "url": "https://github.com/nltk/nltk/pull/3579",
+        "title": "fix(security): block path traversal in NKJPCorpusReader",
+        "body": "## Summary\n`NKJPCorpusReader`'s public read methods (`header`, `raw`, `words`, `sents`,\n`tagged_words`) build file paths from the caller-supplied `fileids` and read\nthem with the **builtin `open()`**, bypassing the `CorpusReader.open()` /\n`nltk.pathsec` sandbox — including the strict `ENFORCE = True` mode documented\nin `SECURITY.md`. A `..` sequence or an absolute path in `fileids` escapes the\ncorpus root, allowing arbitrary file reads.\n\n`NKJPCorpusReader` never goes through `nltk.data.find()` or\n`CorpusReader.open()`; it concatenates the path itself in `add_root()` and reads\nit with the builtin `open()`. As a result it bypasses the corpus-reader\npath-traversal hardening added in #3479 (`CorpusReader.open()` CWE-22 guard),\n#3480 (`FileSystemPathPointer` containment), #3522 (the `nltk.pathsec` central\nsentinel) and #3528 (symlink containment) — none of those protect this reader.\n\n## Details\nIn `nltk/corpus/reader/nkjp.py`:\n- `add_root()` builds the path by plain string concatenation with no\n  containment check (`return self.root + fileid`).\n- The views then read it with the builtin `open()` (`XML_Tool` →\n  `os.path.join(root, filename)` + `open()`; `NKJPCorpus_Header_View` →\n  `filename + \"header.xml\"` opened via `StreamBackedCorpusView`).\n\nBecause the builtin `open()` is used (not `PathPointer.open()` /\n`CorpusReader.open()`), `nltk.pathsec.validate_path()` is never invoked, so\n`ENFORCE = True` does not block the access.\n\nPoC (before this change), with `nltk.pathsec.ENFORCE = True`:\n```python\nfrom nltk.corpus.reader.nkjp import NKJPCorpusReader\nr = NKJPCorpusReader(root=\"/path/to/corpora/nkjp/\", fileids=\"sample\")\nr.header(fileids=[\"/path/to/corpora/nkjp/../../../../../../etc/\"])\n# -> opens /etc/header.xml via builtin open() and returns its parsed content\n```\n\n## Fix\nHarden `add_root()` to reject any fileid whose resolved path leaves the corpus\nroot, matching the containment guarantee already provided by\n`CorpusReader.open()`. The legitimate in-root flow (default `fileids` and\nabsolute fileids that stay within the corpus) is unchanged.\n\n## Tests\nAdds `nltk/test/unit/test_nkjp_security.py`:\n- legitimate `header()` (default in-root fileids) still works;\n- `header()` and `words()` raise `ValueError` on a `../` traversal fileid.\n",
+        "merged_at": "2026-06-06T06:47:20Z",
+        "merge_commit_sha": "bf3bf32786791394a1008258b4917a7f2d4dbcda"
+      },
+      {
+        "status": "ok",
+        "number": 3581,
+        "url": "https://github.com/nltk/nltk/pull/3581",
+        "title": "fix(security): block path traversal in FramenetCorpusReader.frame()",
+        "body": "## Summary\n`FramenetCorpusReader.frame(name)` (→ `frame_by_name()`) interpolates the\ncaller-supplied frame **name** into an XML file path that is then read with the\n**builtin `open()`** (via `XMLCorpusView`), bypassing the `CorpusReader.open()` /\n`nltk.pathsec` sandbox — including the strict `ENFORCE = True` mode documented in\n`SECURITY.md`. A `..` sequence in the name escapes the corpus root, giving an\narbitrary file read whose content is returned to the caller.\n\nThis is the same class as the `CorpusReader` path-traversal hardening already\nlanded in #3479 / #3480 / #3522 / #3528: `frame()` never goes through\n`CorpusReader.open()`, so none of that protection applies.\n\n## Details\n`nltk/corpus/reader/framenet.py`, `frame_by_name()`:\n\n```python\nlocpath = os.path.join(f\"{self._root}\", self._frame_dir, fn_fname + \".xml\")\nwith XMLCorpusView(locpath, \"frame\") as view:   # string path -> builtin open()\n    elt = view[0]\n```\n\n`fn_fname` comes straight from the public API `frame(fn_fid_or_fname)` (a string\nis dispatched to `frame_by_name`) with no containment check. Because\n`XMLCorpusView` is constructed with a *string* path, it reads the file with the\nbuiltin `open()` (`XMLCorpusView._detect_encoding` / `StreamBackedCorpusView._open`),\nso `nltk.pathsec.validate_path()` is never invoked.\n\n## PoC (before this change), with `nltk.pathsec.ENFORCE = True`\n```python\nfrom nltk.corpus import framenet as fn\n# attacker-controlled frame name escapes the corpus root:\nf = fn.frame(\"../../../../../../some/dir/secret\")   # reads <root>/frame/../../.../secret.xml\nprint(f[\"definition\"])                              # -> contents of the out-of-root file\n```\nVerified end-to-end in strict mode: NLTK opens a file outside the corpus root\nvia the builtin `open()` (no `PermissionError`, no warning) and `frame()` returns\nits `<definition>` to the caller.\n\nConstraint: a fixed `.xml` basename is appended, so the attacker chooses the\ndirectory freely; full content disclosure requires the target to be frame-shaped\nXML.\n\n## Fix\nReject frame names that contain path separators or parent-directory references\nbefore building the path, consistent with the validation already used elsewhere\nin NLTK (e.g. the downloader's package-id check). Also harden `doc()` against a\nmalicious corpus index whose `filename` field contains traversal sequences.\n\n## Tests\nAdds `nltk/test/unit/test_framenet_security.py`:\n- a `../` traversal frame name is rejected and never reaches the filesystem;\n- a normal frame name still passes validation (fails only as \"Unknown frame\").\n",
+        "merged_at": "2026-06-06T06:48:18Z",
+        "merge_commit_sha": "7d1389d0789c1eca56bd0ed444089e0a3972e3ed"
+      }
+    ],
+    "pull_requests_status": "ok",
+    "enriched_at": "2026-11-13T23:38:36+00:00",
+    "note": "Human-written context from OSV and the project's git history. Answer-bearing: never include in model prompts."
+  }
+}

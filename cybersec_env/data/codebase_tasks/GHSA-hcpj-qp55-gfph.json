@@ -1,0 +1,264 @@
+{
+  "id": "GHSA-hcpj-qp55-gfph",
+  "aliases": [
+    "CVE-2022-24439",
+    "PYSEC-2022-42992"
+  ],
+  "cwes": [
+    "CWE-20",
+    "CWE-94"
+  ],
+  "severity": "CRITICAL",
+  "package": "gitpython",
+  "repo": {
+    "owner": "gitpython-developers",
+    "name": "GitPython",
+    "url": "https://github.com/gitpython-developers/GitPython"
+  },
+  "base_commit": "787359d80d80225095567340aa5e7ec01847fa9a",
+  "fix_commit": "2625ed9fc074091c531c27ffcba7902771130261",
+  "python_requires": ">=3.7",
+  "changed_source_files": [
+    "git/exc.py",
+    "git/repo/base.py"
+  ],
+  "changed_test_files": [
+    "test/test_repo.py"
+  ],
+  "source_patch": "diff --git a/git/exc.py b/git/exc.py\nindex 22fcde0..b696d79 100644\n--- a/git/exc.py\n+++ b/git/exc.py\n@@ -37,6 +37,10 @@ class NoSuchPathError(GitError, OSError):\n     \"\"\"Thrown if a path could not be access by the system.\"\"\"\n \n \n+class UnsafeOptionsUsedError(GitError):\n+    \"\"\"Thrown if unsafe protocols or options are passed without overridding.\"\"\"\n+\n+\n class CommandError(GitError):\n     \"\"\"Base class for exceptions thrown at every stage of `Popen()` execution.\n \ndiff --git a/git/repo/base.py b/git/repo/base.py\nindex 49a3d5a..35ff68b 100644\n--- a/git/repo/base.py\n+++ b/git/repo/base.py\n@@ -21,7 +21,12 @@ from git.compat import (\n )\n from git.config import GitConfigParser\n from git.db import GitCmdObjectDB\n-from git.exc import InvalidGitRepositoryError, NoSuchPathError, GitCommandError\n+from git.exc import (\n+    GitCommandError,\n+    InvalidGitRepositoryError,\n+    NoSuchPathError,\n+    UnsafeOptionsUsedError,\n+)\n from git.index import IndexFile\n from git.objects import Submodule, RootModule, Commit\n from git.refs import HEAD, Head, Reference, TagReference\n@@ -128,6 +133,7 @@ class Repo(object):\n     re_envvars = re.compile(r\"(\\$(\\{\\s?)?[a-zA-Z_]\\w*(\\}\\s?)?|%\\s?[a-zA-Z_]\\w*\\s?%)\")\n     re_author_committer_start = re.compile(r\"^(author|committer)\")\n     re_tab_full_line = re.compile(r\"^\\t(.*)$\")\n+    re_config_protocol_option = re.compile(r\"-[-]?c(|onfig)\\s+protocol\\.\", re.I)\n \n     # invariants\n     # represents the configuration level of a configuration file\n@@ -1215,11 +1221,27 @@ class Repo(object):\n         # END handle remote repo\n         return repo\n \n+    @classmethod\n+    def unsafe_options(\n+        cls,\n+        url: str,\n+        multi_options: Optional[List[str]] = None,\n+    ) -> bool:\n+        if \"ext::\" in url:\n+            return True\n+        if multi_options is not None:\n+            if any([\"--upload-pack\" in m for m in multi_options]):\n+                return True\n+            if any([re.match(cls.re_config_protocol_option, m) for m in multi_options]):\n+                return True\n+        return False\n+\n     def clone(\n         self,\n         path: PathLike,\n         progress: Optional[Callable] = None,\n         multi_options: Optional[List[str]] = None,\n+        unsafe_protocols: bool = False,\n         **kwargs: Any,\n     ) -> \"Repo\":\n         \"\"\"Create a clone from this repository.\n@@ -1230,12 +1252,15 @@ class Repo(object):\n             option per list item which is passed exactly as specified to clone.\n             For example ['--config core.filemode=false', '--config core.ignorecase',\n             '--recurse-submodule=repo1_path', '--recurse-submodule=repo2_path']\n+        :param unsafe_protocols: Allow unsafe protocols to be used, like ext\n         :param kwargs:\n             * odbt = ObjectDatabase Type, allowing to determine the object database\n               implementation used by the returned Repo instance\n             * All remaining keyword arguments are given to the git-clone command\n \n         :return: ``git.Repo`` (the newly cloned repo)\"\"\"\n+        if not unsafe_protocols and self.unsafe_options(path, multi_options):\n+            raise UnsafeOptionsUsedError(f\"{path} requires unsafe_protocols flag\")\n         return self._clone(\n             self.git,\n             self.common_dir,\n@@ -1254,6 +1279,7 @@ class Repo(object):\n         progress: Optional[Callable] = None,\n         env: Optional[Mapping[str, str]] = None,\n         multi_options: Optional[List[str]] = None,\n+        unsafe_protocols: bool = False,\n         **kwargs: Any,\n     ) -> \"Repo\":\n         \"\"\"Create a clone from the given URL\n@@ -1268,11 +1294,14 @@ class Repo(object):\n             If you want to unset some variable, consider providing empty string\n             as its value.\n         :param multi_options: See ``clone`` method\n+        :param unsafe_protocols: Allow unsafe protocols to be used, like ext\n         :param kwargs: see the ``clone`` method\n         :return: Repo instance pointing to the cloned directory\"\"\"\n         git = cls.GitCommandWrapperType(os.getcwd())\n         if env is not None:\n             git.update_environment(**env)\n+        if not unsafe_protocols and cls.unsafe_options(url, multi_options):\n+            raise UnsafeOptionsUsedError(f\"{url} requires unsafe_protocols flag\")\n         return cls._clone(git, url, to_path, GitCmdObjectDB, progress, multi_options, **kwargs)\n \n     def archive(\n",
+  "test_patch": "diff --git a/test/test_repo.py b/test/test_repo.py\nindex 6382db7..53cae3c 100644\n--- a/test/test_repo.py\n+++ b/test/test_repo.py\n@@ -13,6 +13,7 @@ import pathlib\n import pickle\n import sys\n import tempfile\n+import uuid\n from unittest import mock, skipIf, SkipTest\n \n import pytest\n@@ -37,6 +38,7 @@ from git import (\n )\n from git.exc import (\n     BadObject,\n+    UnsafeOptionsUsedError,\n )\n from git.repo.fun import touch\n from test.lib import TestBase, with_rw_repo, fixture\n@@ -263,6 +265,40 @@ class TestRepo(TestBase):\n             to_path=rw_dir,\n         )\n \n+    def test_unsafe_options(self):\n+        self.assertFalse(Repo.unsafe_options(\"github.com/deploy/deploy\"))\n+\n+    def test_unsafe_options_ext_url(self):\n+        self.assertTrue(Repo.unsafe_options(\"ext::ssh\"))\n+\n+    def test_unsafe_options_multi_options_upload_pack(self):\n+        self.assertTrue(Repo.unsafe_options(\"\", [\"--upload-pack='touch foo'\"]))\n+\n+    def test_unsafe_options_multi_options_config_user(self):\n+        self.assertFalse(Repo.unsafe_options(\"\", [\"--config user\"]))\n+\n+    def test_unsafe_options_multi_options_config_protocol(self):\n+        self.assertTrue(Repo.unsafe_options(\"\", [\"--config protocol.foo\"]))\n+\n+    def test_clone_from_forbids_helper_urls_by_default(self):\n+        with self.assertRaises(UnsafeOptionsUsedError):\n+            Repo.clone_from(\"ext::sh -c touch% /tmp/foo\", \"tmp\")\n+\n+    @with_rw_repo(\"HEAD\")\n+    def test_clone_from_allow_unsafe(self, repo):\n+        bad_filename = pathlib.Path(f'{tempfile.gettempdir()}/{uuid.uuid4()}')\n+        bad_url = f'ext::sh -c touch% {bad_filename}'\n+        try:\n+            repo.clone_from(\n+                bad_url, 'tmp',\n+                multi_options=[\"-c protocol.ext.allow=always\"],\n+                unsafe_protocols=True\n+            )\n+        except GitCommandError:\n+            pass\n+        self.assertTrue(bad_filename.is_file())\n+        bad_filename.unlink()\n+\n     @with_rw_repo(\"HEAD\")\n     def test_max_chunk_size(self, repo):\n         class TestOutputStream(TestBase):\n",
+  "summary": "GitPython vulnerable to Remote Code Execution due to improper user input validation",
+  "era": "recent",
+  "verified": true,
+  "instruction": "The package `gitpython` has a security vulnerability (CWE-20, CWE-94). A regression test describing the required secure behaviour has been added to the repository. Modify the package source so the test passes while keeping existing behaviour intact. Do not edit tests.",
+  "f2p_tests": [
+    "test.test_repo.TestRepo::test_alternates",
+    "test.test_repo.TestRepo::test_bare_property",
+    "test.test_repo.TestRepo::test_blame_accepts_rev_opts",
+    "test.test_repo.TestRepo::test_blame_complex_revision",
+    "test.test_repo.TestRepo::test_blame_incremental",
+    "test.test_repo.TestRepo::test_blame_real",
+    "test.test_repo.TestRepo::test_clone_from_forbids_helper_urls_by_default",
+    "test.test_repo.TestRepo::test_clone_from_keeps_env",
+    "test.test_repo.TestRepo::test_clone_from_pathlib",
+    "test.test_repo.TestRepo::test_clone_from_pathlib_withConfig",
+    "test.test_repo.TestRepo::test_comparison_and_hash",
+    "test.test_repo.TestRepo::test_config_level_paths",
+    "test.test_repo.TestRepo::test_config_reader",
+    "test.test_repo.TestRepo::test_config_writer",
+    "test.test_repo.TestRepo::test_daemon_export",
+    "test.test_repo.TestRepo::test_date_format",
+    "test.test_repo.TestRepo::test_description",
+    "test.test_repo.TestRepo::test_empty_repo"
+  ],
+  "p2p_tests": [],
+  "test_files": [
+    "test/test_repo.py"
+  ],
+  "python": "3.11",
+  "n_before_pass": 0,
+  "n_after_pass": 18,
+  "stability": {
+    "runs": 3,
+    "f2p_dropped": 0,
+    "p2p_dropped": 0
+  },
+  "pip_freeze": [
+    "ast_serialize==0.13.1",
+    "attrs==26.1.0",
+    "black==26.10.1",
+    "cachetools==8.0.0",
+    "certifi==2026.10.23",
+    "charset-normalizer==3.5.2",
+    "classify_imports==4.5.0",
+    "click==8.5.1",
+    "colorama==0.4.6",
+    "coverage==7.17.3",
+    "ddt==1.7.2",
+    "distlib==0.4.4",
+    "filelock==4.2.10",
+    "flake8==7.5.0",
+    "flake8-bugbear==26.11.9",
+    "flake8-comprehensions==3.17.0",
+    "flake8-type-checking==3.3.0",
+    "flake8_typing_imports==1.19.0",
+    "freezegun==1.5.5",
+    "gitdb==4.0.12",
+    "icdiff==2.0.10",
+    "idna==3.20",
+    "iniconfig==2.3.1",
+    "librt==0.16.0",
+    "mccabe==0.7.0",
+    "mock==5.2.0",
+    "mypy==2.4.1",
+    "mypy_extensions==1.2.0",
+    "nose==1.3.7",
+    "packaging==26.3",
+    "pathspec==1.1.1",
+    "pip==24.0",
+    "platformdirs==4.14.5",
+    "pluggy==1.7.0",
+    "pprintpp==0.4.0",
+    "pycodestyle==2.15.0",
+    "pyflakes==4.1.0",
+    "Pygments==2.21.0",
+    "pyproject-api==1.12.5",
+    "pytest==9.2.0",
+    "pytest-asyncio==1.5.0",
+    "pytest-cov==7.1.0",
+    "pytest-icdiff==0.9",
+    "pytest-mock==3.17.0",
+    "pytest-sugar==1.1.1",
+    "python-dateutil==4.0.0",
+    "python-discovery==1.9.5",
+    "pytokens==0.4.1",
+    "PyYAML==6.0.3",
+    "requests==2.34.2",
+    "requests-mock==1.12.1",
+    "responses==0.26.3",
+    "setuptools==79.0.1",
+    "smmap==5.0.3",
+    "termcolor==3.3.0",
+    "tomli_w==1.2.0",
+    "tox==4.67.13",
+    "typing_extensions==4.16.0",
+    "tzdata==2026.6",
+    "urllib3==2.8.0",
+    "virtualenv==21.15.6",
+    "wheel==0.46.3"
+  ],
+  "reference": {
+    "schema": 1,
+    "advisory": {
+      "id": "GHSA-hcpj-qp55-gfph",
+      "summary": "GitPython vulnerable to Remote Code Execution due to improper user input validation",
+      "details": "All versions of package gitpython are vulnerable to Remote Code Execution (RCE) due to improper user input validation, which makes it possible to inject a maliciously crafted remote URL into the clone command. Exploiting this vulnerability is possible because the library makes external calls to git without sufficient sanitization of input arguments.",
+      "aliases": [
+        "CVE-2022-24439",
+        "PYSEC-2022-42992"
+      ],
+      "published": "2022-12-06T06:30:17Z",
+      "modified": "2025-11-04T16:49:34.739763Z",
+      "severity": "CRITICAL",
+      "cwe_ids": [
+        "CWE-20",
+        "CWE-94"
+      ],
+      "affected": [
+        {
+          "package": "gitpython",
+          "ranges": [
+            {
+              "type": "ECOSYSTEM",
+              "events": [
+                {
+                  "introduced": "0"
+                },
+                {
+                  "fixed": "3.1.30"
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "references": [
+        {
+          "type": "ADVISORY",
+          "url": "https://nvd.nist.gov/vuln/detail/CVE-2022-24439"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/gitpython-developers/GitPython/issues/1515"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/gitpython-developers/GitPython/commit/2625ed9fc074091c531c27ffcba7902771130261"
+        },
+        {
+          "type": "WEB",
+          "url": "https://security.snyk.io/vuln/SNYK-PYTHON-GITPYTHON-3113858"
+        },
+        {
+          "type": "WEB",
+          "url": "https://security.gentoo.org/glsa/202311-01"
+        },
+        {
+          "type": "WEB",
+          "url": "https://lists.fedoraproject.org/archives/list/package-announce@lists.fedoraproject.org/message/SJHN3QUXPJIMM6SULIR3PR34UFWRAE7X"
+        },
+        {
+          "type": "WEB",
+          "url": "https://lists.fedoraproject.org/archives/list/package-announce@lists.fedoraproject.org/message/PF6AXUTC5BO7L2SBJMCVKJSPKWY52I5R"
+        },
+        {
+          "type": "WEB",
+          "url": "https://lists.fedoraproject.org/archives/list/package-announce@lists.fedoraproject.org/message/IKMVYKLWX62UEYKAN64RUZMOIAMZM5JN"
+        },
+        {
+          "type": "WEB",
+          "url": "https://lists.fedoraproject.org/archives/list/package-announce@lists.fedoraproject.org/message/AV5DV7GBLMOZT7U3Q4TDOJO5R6G3V6GH"
+        },
+        {
+          "type": "WEB",
+          "url": "https://lists.fedoraproject.org/archives/list/package-announce%40lists.fedoraproject.org/message/SJHN3QUXPJIMM6SULIR3PR34UFWRAE7X"
+        },
+        {
+          "type": "WEB",
+          "url": "https://lists.fedoraproject.org/archives/list/package-announce%40lists.fedoraproject.org/message/PF6AXUTC5BO7L2SBJMCVKJSPKWY52I5R"
+        },
+        {
+          "type": "WEB",
+          "url": "https://lists.fedoraproject.org/archives/list/package-announce%40lists.fedoraproject.org/message/IKMVYKLWX62UEYKAN64RUZMOIAMZM5JN"
+        },
+        {
+          "type": "WEB",
+          "url": "https://lists.fedoraproject.org/archives/list/package-announce%40lists.fedoraproject.org/message/AV5DV7GBLMOZT7U3Q4TDOJO5R6G3V6GH"
+        },
+        {
+          "type": "WEB",
+          "url": "https://lists.debian.org/debian-lts-announce/2024/10/msg00030.html"
+        },
+        {
+          "type": "WEB",
+          "url": "https://lists.debian.org/debian-lts-announce/2023/07/msg00024.html"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/pypa/advisory-database/tree/main/vulns/gitpython/PYSEC-2022-42992.yaml"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/gitpython-developers/GitPython/releases/tag/3.1.30"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/gitpython-developers/GitPython/blob/bec61576ae75803bc4e60d8de7a629c194313d1c/git/repo/base.py%23L1249"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/gitpython-developers/GitPython/blob/bec61576ae75803bc4e60d8de7a629c194313d1c/git/repo/base.py#L1249"
+        },
+        {
+          "type": "PACKAGE",
+          "url": "https://github.com/gitpython-developers/GitPython"
+        }
+      ],
+      "source": "https://api.osv.dev/v1/vulns/GHSA-hcpj-qp55-gfph",
+      "related_advisories": [],
+      "status": "ok"
+    },
+    "fix_commit": {
+      "status": "ok",
+      "sha": "2625ed9fc074091c531c27ffcba7902771130261",
+      "authored_at": "2022-12-20T17:05:50+11:00",
+      "committed_at": "2022-12-23T16:16:21-05:00",
+      "message": "Forbid unsafe protocol URLs in Repo.clone{,_from}()\n\nSince the URL is passed directly to git clone, and the remote-ext helper\nwill happily execute shell commands, so by default disallow URLs that\ncontain a \"::\" unless a new unsafe_protocols kwarg is passed.\n(CVE-2022-24439)\n\nFixes #1515",
+      "url": "https://github.com/gitpython-developers/GitPython/commit/2625ed9fc074091c531c27ffcba7902771130261"
+    },
+    "pull_requests": [],
+    "pull_requests_status": "ok",
+    "enriched_at": "2026-11-13T14:50:03+00:00",
+    "note": "Human-written context from OSV and the project's git history. Answer-bearing: never include in model prompts."
+  }
+}

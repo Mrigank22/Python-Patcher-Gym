@@ -1,0 +1,278 @@
+{
+  "id": "GHSA-24qx-w28j-9m6p",
+  "aliases": [
+    "CVE-2026-40110",
+    "PYSEC-2026-2187"
+  ],
+  "cwes": [
+    "CWE-625",
+    "CWE-777"
+  ],
+  "severity": "HIGH",
+  "package": "jupyter-server",
+  "repo": {
+    "owner": "jupyter-server",
+    "name": "jupyter_server",
+    "url": "https://github.com/jupyter-server/jupyter_server"
+  },
+  "base_commit": "4862199a0fffacd4d2e4a0c2e61fc8bb5ffa52f0",
+  "fix_commit": "057869a327c46730afede3eab0ca2d2e3e74acea",
+  "python_requires": ">=3.9",
+  "changed_source_files": [
+    "jupyter_server/auth/login.py",
+    "jupyter_server/base/handlers.py",
+    "jupyter_server/base/websocket.py"
+  ],
+  "changed_test_files": [
+    "tests/base/test_allow_origin_pat.py"
+  ],
+  "source_patch": "diff --git a/jupyter_server/auth/login.py b/jupyter_server/auth/login.py\nindex 4512127..3afc7e1 100644\n--- a/jupyter_server/auth/login.py\n+++ b/jupyter_server/auth/login.py\n@@ -68,7 +68,7 @@ class LoginFormHandler(JupyterHandler):\n                 if self.allow_origin:\n                     allow = self.allow_origin == origin\n                 elif self.allow_origin_pat:\n-                    allow = bool(re.match(self.allow_origin_pat, origin))\n+                    allow = self._origin_matches_pat(origin)\n             if not allow:\n                 # not allowed, use default\n                 self.log.warning(\"Not allowing login redirect to %r\" % url)\ndiff --git a/jupyter_server/base/handlers.py b/jupyter_server/base/handlers.py\nindex 3e492a0..e9e3e26 100644\n--- a/jupyter_server/base/handlers.py\n+++ b/jupyter_server/base/handlers.py\n@@ -383,6 +383,27 @@ class JupyterHandler(AuthenticatedHandler):\n         \"\"\"Whether to set Access-Control-Allow-Credentials\"\"\"\n         return cast(\"bool\", self.settings.get(\"allow_credentials\", False))\n \n+    def _origin_matches_pat(self, origin: str) -> bool:\n+        \"\"\"Check whether origin matches ``allow_origin_pat`` using full-string matching.\n+\n+        Uses ``re.fullmatch`` so the pattern must cover the entire origin string,\n+        preventing prefix-bypass attacks (GHSA-24qx-w28j-9m6p/CVE-2026-40110).\n+        Emits a warning in case a user relied on prefix-style patterns.\n+        \"\"\"\n+        if not self.allow_origin_pat:\n+            return False\n+        if re.fullmatch(self.allow_origin_pat, origin):\n+            return True\n+        if re.match(self.allow_origin_pat, origin):\n+            warnings.warn(\n+                f\"allow_origin_pat {self.allow_origin_pat!r} only matched the request origin as a prefix. \"\n+                \"This has been replaced with a full string match. \"\n+                \"Update your pattern if you need to prefix-match the origin (e.g. append '.*')\",\n+                UserWarning,\n+                stacklevel=2,\n+            )\n+        return False\n+\n     def set_default_headers(self) -> None:\n         \"\"\"Add CORS headers, if defined\"\"\"\n         super().set_default_headers()\n@@ -397,7 +418,7 @@ class JupyterHandler(AuthenticatedHandler):\n             self.set_header(\"Access-Control-Allow-Origin\", self.allow_origin)\n         elif self.allow_origin_pat:\n             origin = self.get_origin()\n-            if origin and re.match(self.allow_origin_pat, origin):\n+            if origin and self._origin_matches_pat(origin):\n                 self.set_header(\"Access-Control-Allow-Origin\", origin)\n         elif self.token_authenticated and \"Access-Control-Allow-Origin\" not in self.settings.get(\n             \"headers\", {}\n@@ -467,7 +488,7 @@ class JupyterHandler(AuthenticatedHandler):\n         if self.allow_origin:\n             allow = bool(self.allow_origin == origin)\n         elif self.allow_origin_pat:\n-            allow = bool(re.match(self.allow_origin_pat, origin))\n+            allow = self._origin_matches_pat(origin)\n         else:\n             # No CORS headers deny the request\n             allow = False\n@@ -512,7 +533,7 @@ class JupyterHandler(AuthenticatedHandler):\n         if self.allow_origin:\n             allow = self.allow_origin == origin\n         elif self.allow_origin_pat:\n-            allow = bool(re.match(self.allow_origin_pat, origin))\n+            allow = self._origin_matches_pat(origin)\n         else:\n             # No CORS settings, deny the request\n             allow = False\ndiff --git a/jupyter_server/base/websocket.py b/jupyter_server/base/websocket.py\nindex ef91b10..bd7dd09 100644\n--- a/jupyter_server/base/websocket.py\n+++ b/jupyter_server/base/websocket.py\n@@ -1,6 +1,5 @@\n \"\"\"Base websocket classes.\"\"\"\n \n-import re\n import warnings\n from typing import Optional, no_type_check\n from urllib.parse import urlparse\n@@ -72,7 +71,7 @@ class WebSocketMixin:\n         if self.allow_origin:\n             allow = self.allow_origin == origin\n         elif self.allow_origin_pat:\n-            allow = bool(re.match(self.allow_origin_pat, origin))\n+            allow = self._origin_matches_pat(origin)\n         else:\n             # No CORS headers deny the request\n             allow = False\n",
+  "test_patch": "diff --git a/tests/base/test_allow_origin_pat.py b/tests/base/test_allow_origin_pat.py\nnew file mode 100644\nindex 0000000..1f3de12\n--- /dev/null\n+++ b/tests/base/test_allow_origin_pat.py\n@@ -0,0 +1,112 @@\n+\"\"\"Tests for allow_origin_pat origin validation using re.fullmatch()\n+\n+(GHSA-24qx-w28j-9m6p and CVE-2026-40110)\n+\n+allow_origin_pat must match the full origin string. re.match() only anchors at the\n+start, allowing \"https://trusted.example.com.evil.com\" to bypass a pattern intended\n+to match only \"https://trusted.example.com\".\n+\"\"\"\n+\n+from unittest.mock import MagicMock\n+\n+import pytest\n+from tornado.httpserver import HTTPRequest\n+from tornado.httputil import HTTPHeaders\n+\n+from jupyter_server.auth.login import LoginHandler\n+from jupyter_server.base.handlers import JupyterHandler\n+from jupyter_server.base.websocket import WebSocketMixin\n+\n+TRUSTED_PAT = r\"https://trusted\\.example\\.com\"\n+TRUSTED_ORIGIN = \"https://trusted.example.com\"\n+\n+BYPASS_ORIGINS = [\n+    \"https://trusted.example.com.evil.com\",\n+    \"https://trusted.example.comedy\",\n+    \"https://trusted.example.com:9999\",\n+]\n+\n+\n+def _make_handler(jp_serverapp, origin=None, host=\"localhost:8888\", referer=None):\n+    headers = {\"Host\": host}\n+    if origin:\n+        headers[\"Origin\"] = origin\n+    if referer:\n+        headers[\"Referer\"] = referer\n+    request = HTTPRequest(\"GET\", headers=HTTPHeaders(headers))\n+    request.connection = MagicMock()\n+    handler = JupyterHandler(jp_serverapp.web_app, request)\n+    handler.settings[\"allow_origin\"] = \"\"\n+    handler.settings[\"allow_origin_pat\"] = TRUSTED_PAT\n+    # skip_check_origin() requires async auth context; bypass it to reach pattern matching\n+    handler.skip_check_origin = lambda: False\n+    return handler\n+\n+\n+@pytest.mark.parametrize(\"origin\", BYPASS_ORIGINS)\n+def test_check_origin_rejects_bypass(jp_serverapp, origin):\n+    assert not _make_handler(jp_serverapp, origin=origin, host=\"other.host:8888\").check_origin()\n+\n+\n+def test_check_origin_allows_trusted(jp_serverapp):\n+    assert _make_handler(jp_serverapp, origin=TRUSTED_ORIGIN, host=\"other.host:8888\").check_origin()\n+\n+\n+@pytest.mark.parametrize(\"origin\", BYPASS_ORIGINS)\n+def test_check_referer_rejects_bypass(jp_serverapp, origin):\n+    handler = _make_handler(jp_serverapp, host=\"other.host:8888\", referer=f\"{origin}/page\")\n+    assert not handler.check_referer()\n+\n+\n+@pytest.mark.parametrize(\"origin\", BYPASS_ORIGINS)\n+def test_set_cors_headers_rejects_bypass(jp_serverapp, origin):\n+    handler = _make_handler(jp_serverapp, origin=origin)\n+    handler.set_cors_headers()\n+    assert handler._headers.get(\"Access-Control-Allow-Origin\") != origin\n+\n+\n+@pytest.mark.parametrize(\"attacker_origin\", BYPASS_ORIGINS)\n+def test_login_redirect_safe_rejects_bypass(jp_serverapp, attacker_origin):\n+    request = HTTPRequest(\"GET\", headers=HTTPHeaders({\"Host\": \"localhost:8888\"}))\n+    request.connection = MagicMock()\n+    handler = LoginHandler(jp_serverapp.web_app, request)\n+    handler.settings[\"allow_origin\"] = \"\"\n+    handler.settings[\"allow_origin_pat\"] = TRUSTED_PAT\n+\n+    redirected_to = []\n+    handler.redirect = lambda url, *a, **kw: redirected_to.append(url)\n+    handler._redirect_safe(f\"{attacker_origin}/capture\", default=jp_serverapp.base_url)\n+\n+    assert redirected_to[0] != f\"{attacker_origin}/capture\"\n+\n+\n+@pytest.mark.parametrize(\"attacker_origin\", BYPASS_ORIGINS)\n+def test_websocket_check_origin_rejects_bypass(jp_serverapp, attacker_origin):\n+    request = HTTPRequest(\n+        \"GET\",\n+        headers=HTTPHeaders({\"Origin\": attacker_origin, \"Host\": \"other.host:8888\"}),\n+    )\n+    request.connection = MagicMock()\n+\n+    class TestWSHandler(WebSocketMixin, JupyterHandler):\n+        pass\n+\n+    handler = TestWSHandler(jp_serverapp.web_app, request)\n+    handler.settings[\"allow_origin\"] = \"\"\n+    handler.settings[\"allow_origin_pat\"] = TRUSTED_PAT\n+    handler.skip_check_origin = lambda: False\n+\n+    assert not handler.check_origin(attacker_origin)\n+\n+\n+def test_truncated_pattern_warns_and_blocks(jp_serverapp):\n+    \"\"\"Prefix-only pattern (e.g. 'https://trusted') emits UserWarning and blocks the request.\"\"\"\n+    handler = _make_handler(\n+        jp_serverapp, origin=\"https://trusted.example.com\", host=\"other.host:8888\"\n+    )\n+    handler.settings[\"allow_origin_pat\"] = r\"https://trusted\"\n+\n+    with pytest.warns(UserWarning, match=\"only matched the request origin as a prefix\"):\n+        result = handler.check_origin()\n+\n+    assert not result\n",
+  "summary": "Jupyter Server has a  CORS Origin Validation Bypass via `re.match()` in `allow_origin_pat`",
+  "era": "post_cutoff",
+  "verified": true,
+  "instruction": "The package `jupyter-server` has a security vulnerability (CWE-625, CWE-777). A regression test describing the required secure behaviour has been added to the repository. Modify the package source so the test passes while keeping existing behaviour intact. Do not edit tests.",
+  "f2p_tests": [
+    "tests.base.test_allow_origin_pat::test_truncated_pattern_warns_and_blocks"
+  ],
+  "p2p_tests": [
+    "tests.base.test_allow_origin_pat::test_check_origin_allows_trusted"
+  ],
+  "test_files": [
+    "tests/base/test_allow_origin_pat.py"
+  ],
+  "python": "3.9",
+  "n_before_pass": 1,
+  "n_after_pass": 2,
+  "stability": {
+    "runs": 3,
+    "f2p_dropped": 0,
+    "p2p_dropped": 0
+  },
+  "pip_freeze": [
+    "anyio==4.12.1",
+    "argon2-cffi==25.1.0",
+    "argon2-cffi-bindings==25.1.0",
+    "arrow==1.4.0",
+    "asttokens==3.0.2",
+    "attrs==26.1.0",
+    "backports.asyncio.runner==1.2.0",
+    "beautifulsoup4==4.15.0",
+    "bleach==6.2.0",
+    "certifi==2026.10.23",
+    "cffi==2.0.0",
+    "cfgv==3.4.0",
+    "charset-normalizer==3.5.2",
+    "comm==0.2.3",
+    "debugpy==1.8.21",
+    "decorator==5.3.1",
+    "defusedxml==0.7.1",
+    "distlib==0.4.4",
+    "exceptiongroup==1.3.1",
+    "executing==2.3.0",
+    "fastjsonschema==2.21.2",
+    "filelock==3.19.1",
+    "flaky==3.8.1",
+    "fqdn==1.6.0",
+    "freezegun==1.5.5",
+    "identify==2.6.15",
+    "idna==3.20",
+    "importlib_metadata==8.7.1",
+    "iniconfig==2.1.0",
+    "ipykernel==6.31.0",
+    "ipython==8.18.1",
+    "isoduration==20.11.0",
+    "jedi==0.19.2",
+    "Jinja2==3.1.6",
+    "jsonpointer==3.0.0",
+    "jsonschema==4.25.1",
+    "jsonschema-specifications==2025.9.1",
+    "jupyter-events==0.12.1",
+    "jupyter_client==8.6.3",
+    "jupyter_core==5.8.1",
+    "jupyter_server_terminals==0.5.4",
+    "jupyterlab_pygments==0.3.0",
+    "lark==1.3.1",
+    "MarkupSafe==3.0.4",
+    "matplotlib-inline==0.2.2",
+    "mistune==3.3.4",
+    "mock==5.2.0",
+    "nbclient==0.10.2",
+    "nbconvert==7.17.2",
+    "nbformat==5.10.4",
+    "nest-asyncio==1.6.0",
+    "nodeenv==1.11.1",
+    "nose==1.3.7",
+    "overrides==7.7.0",
+    "packaging==26.3",
+    "pandocfilters==1.5.1",
+    "parso==0.8.7",
+    "pexpect==4.9.0",
+    "pip==23.0.1",
+    "platformdirs==4.4.0",
+    "pluggy==1.6.0",
+    "pre_commit==4.3.0",
+    "prometheus_client==0.26.0",
+    "prompt_toolkit==3.0.52",
+    "psutil==7.2.2",
+    "ptyprocess==0.7.0",
+    "pure_eval==0.2.4",
+    "pycparser==2.23",
+    "Pygments==2.21.0",
+    "pytest==8.4.2",
+    "pytest-asyncio==1.2.0",
+    "pytest-console-scripts==1.4.1",
+    "pytest-jupyter==0.10.1",
+    "pytest-mock==3.15.1",
+    "pytest-timeout==2.4.0",
+    "python-dateutil==3.0.0",
+    "python-discovery==1.9.5",
+    "python-json-logger==4.0.0",
+    "PyYAML==6.0.3",
+    "pyzmq==27.3.0",
+    "referencing==0.36.2",
+    "requests==2.32.5",
+    "requests-mock==1.12.1",
+    "responses==0.26.3",
+    "rfc3339-validator==0.1.4",
+    "rfc3986-validator==0.1.1",
+    "rfc3987-syntax==1.1.0",
+    "rpds-py==0.27.1",
+    "Send2Trash==2.2.0",
+    "setuptools==79.0.1",
+    "six==1.17.0",
+    "soupsieve==2.8.4",
+    "stack-data==0.6.3",
+    "terminado==0.18.1",
+    "tinycss2==1.4.0",
+    "tomli==2.5.0",
+    "tornado==6.5.10",
+    "traitlets==5.15.1",
+    "typing_extensions==4.16.0",
+    "tzdata==2026.6",
+    "uri-template==1.3.0",
+    "urllib3==2.6.3",
+    "virtualenv==21.15.6",
+    "wcwidth==0.9.4",
+    "webcolors==24.11.1",
+    "webencodings==0.5.1",
+    "websocket-client==1.9.0",
+    "wheel==0.45.1",
+    "zipp==3.23.1"
+  ],
+  "reference": {
+    "schema": 1,
+    "advisory": {
+      "id": "GHSA-24qx-w28j-9m6p",
+      "summary": "Jupyter Server has a  CORS Origin Validation Bypass via `re.match()` in `allow_origin_pat`",
+      "details": "Jupyter Server uses `re.match()` to validate the Origin header against the `allow_origin_pat` configuration.\n\nSince `re.match()` only anchors at the start of the string, an attacker who controls a domain like `http://trusted.example.com.evil.com/` passes validation against a pattern intended to match only `trusted.example.com`.\n\n### Impact\n\n<=2.17.0\n\n### Patches\n\n057869a327c46730afede3eab0ca2d2e3e74acea, 49b34392feaa97735b3b777e3baf8f22f2a14ed8 \n\n### Workarounds\n\nWrap your `allow_origin_pat` value with `^` and `$`\n\n### References\n\nhttps://github.com/jupyter-server/jupyter_server/pull/603\nhttps://docs.python.org/3/library/re.html#re.fullmatch\nhttps://docs.python.org/3/library/re.html#re.match",
+      "aliases": [
+        "CVE-2026-40110",
+        "PYSEC-2026-2187"
+      ],
+      "published": "2026-05-05T16:54:31Z",
+      "modified": "2026-09-10T03:50:45.011553229Z",
+      "severity": "HIGH",
+      "cwe_ids": [
+        "CWE-625",
+        "CWE-777"
+      ],
+      "affected": [
+        {
+          "package": "jupyter-server",
+          "ranges": [
+            {
+              "type": "ECOSYSTEM",
+              "events": [
+                {
+                  "introduced": "0"
+                },
+                {
+                  "fixed": "2.18.0"
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "references": [
+        {
+          "type": "WEB",
+          "url": "https://github.com/jupyter-server/jupyter_server/security/advisories/GHSA-24qx-w28j-9m6p"
+        },
+        {
+          "type": "ADVISORY",
+          "url": "https://nvd.nist.gov/vuln/detail/CVE-2026-40110"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/jupyter-server/jupyter_server/pull/603"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/jupyter-server/jupyter_server/commit/057869a327c46730afede3eab0ca2d2e3e74acea"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/jupyter-server/jupyter_server/commit/49b34392feaa97735b3b777e3baf8f22f2a14ed8"
+        },
+        {
+          "type": "WEB",
+          "url": "https://access.redhat.com/errata/RHSA-2026:43038"
+        },
+        {
+          "type": "WEB",
+          "url": "https://access.redhat.com/security/cve/CVE-2026-40110"
+        },
+        {
+          "type": "WEB",
+          "url": "https://bugzilla.redhat.com/show_bug.cgi?id=2466912"
+        },
+        {
+          "type": "PACKAGE",
+          "url": "https://github.com/jupyter-server/jupyter_server"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/pypa/advisory-database/tree/main/vulns/jupyter-server/PYSEC-2026-2187.yaml"
+        },
+        {
+          "type": "WEB",
+          "url": "https://security.access.redhat.com/data/csaf/v2/vex/2026/cve-2026-40110.json"
+        }
+      ],
+      "source": "https://api.osv.dev/v1/vulns/GHSA-24qx-w28j-9m6p",
+      "related_advisories": [
+        {
+          "id": "PYSEC-2026-2187",
+          "summary": "",
+          "details": "Jupyter Server is the backend for Jupyter web applications. In versions 2.17.0 and earlier, the Origin header validation uses Python's re.match() to check incoming origins against the allow_origin_pat configuration value. Because re.match() only anchors at the start of the string and does not require a full match, a pattern intended to match only a trusted domain (e.g., trusted.example.com) will also match any origin that begins with that domain followed by additional characters (e.g., trusted.example.com.evil.com). An attacker who controls such a domain can bypass the CORS origin restriction and make cross-origin requests to the Jupyter Server API from an untrusted site. This issue has been fixed in version 2.18.0.",
+          "source": "https://api.osv.dev/v1/vulns/PYSEC-2026-2187"
+        }
+      ],
+      "status": "ok"
+    },
+    "fix_commit": {
+      "status": "ok",
+      "sha": "057869a327c46730afede3eab0ca2d2e3e74acea",
+      "authored_at": "2026-04-09T12:19:50+02:00",
+      "committed_at": "2026-05-04T14:12:18+02:00",
+      "message": "Fix allow_origin_pat to do full matching instead of prefix matching",
+      "url": "https://github.com/jupyter-server/jupyter_server/commit/057869a327c46730afede3eab0ca2d2e3e74acea"
+    },
+    "pull_requests": [
+      {
+        "status": "ok",
+        "number": 603,
+        "url": "https://github.com/jupyter-server/jupyter_server/pull/603",
+        "title": "Fix allow_origin_pat property to properly parse regex",
+        "body": "This PR fixes a bug with the `allow_origin_pat` which prevented the Jupyter server from recognizing and parsing regex patterns.  Follows from discussions with @mariobuikhuizen on https://github.com/mariobuikhuizen/voila-embed/issues/24.  Example traceback of the current broken implementation that this PR fixes is \r\n```\r\nTraceback (most recent call last):\r\n  File \"/Users/bcherinka/anaconda3/envs/havokve/lib/python3.8/site-packages/tornado/http1connection.py\", line 273, in _read_message\r\n    delegate.finish()\r\n  File \"/Users/bcherinka/anaconda3/envs/havokve/lib/python3.8/site-packages/tornado/routing.py\", line 268, in finish\r\n    self.delegate.finish()\r\n  File \"/Users/bcherinka/anaconda3/envs/havokve/lib/python3.8/site-packages/tornado/web.py\", line 2290, in finish\r\n    self.execute()\r\n  File \"/Users/bcherinka/anaconda3/envs/havokve/lib/python3.8/site-packages/tornado/web.py\", line 2309, in execute\r\n    self.handler = self.handler_class(\r\n  File \"/Users/bcherinka/anaconda3/envs/havokve/lib/python3.8/site-packages/tornado/web.py\", line 227, in __init__\r\n    self.clear()\r\n  File \"/Users/bcherinka/anaconda3/envs/havokve/lib/python3.8/site-packages/tornado/web.py\", line 328, in clear\r\n    self.set_default_headers()\r\n  File \"/Users/bcherinka/anaconda3/envs/havokve/lib/python3.8/site-packages/jupyter_server/base/handlers.py\", line 300, in set_default_headers\r\n    if origin and self.allow_origin_pat.match(origin):\r\nAttributeError: 'str' object has no attribute 'match'\r\n```\r\n\r\n\r\n",
+        "merged_at": "2021-11-02T21:08:50Z",
+        "merge_commit_sha": "3ecb4e0184b7842d62e6db4357c1fbb22138781d"
+      }
+    ],
+    "pull_requests_status": "ok",
+    "enriched_at": "2026-11-13T20:21:28+00:00",
+    "note": "Human-written context from OSV and the project's git history. Answer-bearing: never include in model prompts."
+  }
+}

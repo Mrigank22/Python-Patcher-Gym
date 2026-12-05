@@ -1,0 +1,269 @@
+{
+  "id": "PYSEC-2026-3928",
+  "aliases": [
+    "CVE-2026-82397",
+    "GHSA-mpf4-983q-p7j4"
+  ],
+  "cwes": [
+    "unknown"
+  ],
+  "severity": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:N/I:N/A:H",
+  "package": "tornado",
+  "repo": {
+    "owner": "tornadoweb",
+    "name": "tornado",
+    "url": "https://github.com/tornadoweb/tornado"
+  },
+  "base_commit": "de85b3f87446e323e881bbaa3d5a74f4b76e5f05",
+  "fix_commit": "8d6363ed7b69d5f0da806efe34d256627a2191de",
+  "python_requires": ">= 3.9",
+  "changed_source_files": [
+    "tornado/escape.py",
+    "tornado/httputil.py"
+  ],
+  "changed_test_files": [
+    "tornado/test/httputil_test.py"
+  ],
+  "source_patch": "diff --git a/tornado/escape.py b/tornado/escape.py\nindex 8515bf5..a1c16b3 100644\n--- a/tornado/escape.py\n+++ b/tornado/escape.py\n@@ -171,7 +171,11 @@ def url_unescape(\n \n \n def parse_qs_bytes(\n-    qs: Union[str, bytes], keep_blank_values: bool = False, strict_parsing: bool = False\n+    qs: Union[str, bytes],\n+    keep_blank_values: bool = False,\n+    strict_parsing: bool = False,\n+    *,\n+    max_num_fields: Optional[int] = None,\n ) -> Dict[str, List[bytes]]:\n     \"\"\"Parses a query string like urlparse.parse_qs,\n     but takes bytes and returns the values as byte strings.\n@@ -179,13 +183,21 @@ def parse_qs_bytes(\n     Keys still become type str (interpreted as latin1 in python3!)\n     because it's too painful to keep them as byte strings in\n     python3 and in practice they're nearly always ascii anyway.\n+\n+    .. versionadded:: 6.5.8\n+       The ``max_num_fields`` argument. ValueError is raised if this limit is exceeded.\n     \"\"\"\n     # This is gross, but python3 doesn't give us another way.\n     # Latin1 is the universal donor of character encodings.\n     if isinstance(qs, bytes):\n         qs = qs.decode(\"latin1\")\n     result = urllib.parse.parse_qs(\n-        qs, keep_blank_values, strict_parsing, encoding=\"latin1\", errors=\"strict\"\n+        qs,\n+        keep_blank_values,\n+        strict_parsing,\n+        encoding=\"latin1\",\n+        errors=\"strict\",\n+        max_num_fields=max_num_fields,\n     )\n     encoded = {}\n     for k, v in result.items():\ndiff --git a/tornado/httputil.py b/tornado/httputil.py\nindex f698db2..b80c796 100644\n--- a/tornado/httputil.py\n+++ b/tornado/httputil.py\n@@ -947,6 +947,23 @@ class ParseMultipartConfig:\n     \"\"\"\n \n \n+@dataclasses.dataclass\n+class ParseUrlEncodedConfig:\n+    \"\"\"This class configures the parsing of ``application/x-www-form-urlencoded`` request bodies.\n+\n+    Its primary purpose is to place limits on the size and complexity of request messages\n+    to avoid potential denial-of-service attacks.\n+\n+    .. versionadded:: 6.5.8\n+    \"\"\"\n+\n+    max_arguments: int = 1000\n+    \"\"\"The maximum number of arguments accepted in a urlencoded request.\n+\n+    Each ``<input>`` element in an HTML form corresponds to at least one argument.\n+    \"\"\"\n+\n+\n @dataclasses.dataclass\n class ParseBodyConfig:\n     \"\"\"This class configures the parsing of request bodies.\n@@ -957,6 +974,9 @@ class ParseBodyConfig:\n     multipart: ParseMultipartConfig = dataclasses.field(\n         default_factory=ParseMultipartConfig\n     )\n+    urlencoded: ParseUrlEncodedConfig = dataclasses.field(\n+        default_factory=ParseUrlEncodedConfig\n+    )\n     \"\"\"Configuration for ``multipart/form-data`` request bodies.\"\"\"\n \n \n@@ -1015,7 +1035,11 @@ def parse_body_arguments(\n             )\n         try:\n             # real charset decoding will happen in RequestHandler.decode_argument()\n-            uri_arguments = parse_qs_bytes(body, keep_blank_values=True)\n+            uri_arguments = parse_qs_bytes(\n+                body,\n+                keep_blank_values=True,\n+                max_num_fields=config.urlencoded.max_arguments,\n+            )\n         except Exception as e:\n             raise HTTPInputError(\"Invalid x-www-form-urlencoded body: %s\" % e) from e\n         for name, values in uri_arguments.items():\n",
+  "test_patch": "diff --git a/tornado/test/httputil_test.py b/tornado/test/httputil_test.py\nindex 92683ae..afb1587 100644\n--- a/tornado/test/httputil_test.py\n+++ b/tornado/test/httputil_test.py\n@@ -1,4 +1,5 @@\n from tornado.httputil import (\n+    parse_body_arguments,\n     url_concat,\n     parse_multipart_form_data,\n     HTTPHeaders,\n@@ -95,6 +96,23 @@ class QsParseTest(unittest.TestCase):\n         self.assertIn((\"b\", \"2\"), qsl)\n \n \n+class UrlEncodedDataTest(unittest.TestCase):\n+    def test_urlencoded_data(self):\n+        data = b\"a=1&b=2&a=3\"\n+        args, files = form_data_args()\n+        parse_body_arguments(\"application/x-www-form-urlencoded\", data, args, files)\n+        self.assertEqual(args[\"a\"], [b\"1\", b\"3\"])\n+        self.assertEqual(args[\"b\"], [b\"2\"])\n+        self.assertEqual(files, {})\n+\n+    def test_max_arguments(self):\n+        data = b\"\".join(b\"a=1&\" for _ in range(1001))\n+        args, files = form_data_args()\n+        with self.assertRaises(HTTPInputError) as cm:\n+            parse_body_arguments(\"application/x-www-form-urlencoded\", data, args, files)\n+        self.assertIn(\"Max number of fields exceeded\", str(cm.exception))\n+\n+\n class MultipartFormDataTest(unittest.TestCase):\n     def test_file_upload(self):\n         data = b\"\"\"\\\n",
+  "summary": "Tornado: Urlencoded body parsing omits max_num_fields, so one request can stall the event loop",
+  "era": "post_cutoff",
+  "verified": true,
+  "instruction": "The package `tornado` has a security vulnerability (unknown). A regression test describing the required secure behaviour has been added to the repository. Modify the package source so the test passes while keeping existing behaviour intact. Do not edit tests.",
+  "f2p_tests": [
+    "tornado.test.httputil_test.UrlEncodedDataTest::test_max_arguments"
+  ],
+  "p2p_tests": [
+    "tornado.test.httputil_test.FormatTimestampTest::test_other_aware_datetime",
+    "tornado.test.httputil_test.FormatTimestampTest::test_struct_time",
+    "tornado.test.httputil_test.FormatTimestampTest::test_time_tuple",
+    "tornado.test.httputil_test.FormatTimestampTest::test_unix_time_float",
+    "tornado.test.httputil_test.FormatTimestampTest::test_unix_time_int",
+    "tornado.test.httputil_test.FormatTimestampTest::test_utc_aware_datetime",
+    "tornado.test.httputil_test.FormatTimestampTest::test_utc_naive_datetime",
+    "tornado.test.httputil_test.FormatTimestampTest::test_utc_naive_datetime_deprecated",
+    "tornado.test.httputil_test.HTTPHeadersTest::test_continuation",
+    "tornado.test.httputil_test.HTTPHeadersTest::test_copy",
+    "tornado.test.httputil_test.HTTPHeadersTest::test_forbidden_ascii_characters",
+    "tornado.test.httputil_test.HTTPHeadersTest::test_invalid_header_names",
+    "tornado.test.httputil_test.HTTPHeadersTest::test_linear_performance",
+    "tornado.test.httputil_test.HTTPHeadersTest::test_multi_line",
+    "tornado.test.httputil_test.HTTPHeadersTest::test_optional_cr",
+    "tornado.test.httputil_test.HTTPHeadersTest::test_pickle_roundtrip",
+    "tornado.test.httputil_test.HTTPHeadersTest::test_setdefault",
+    "tornado.test.httputil_test.HTTPHeadersTest::test_string",
+    "tornado.test.httputil_test.HTTPHeadersTest::test_unicode_newlines",
+    "tornado.test.httputil_test.HTTPHeadersTest::test_unicode_whitespace",
+    "tornado.test.httputil_test.HTTPServerRequestTest::test_body_is_a_byte_string",
+    "tornado.test.httputil_test.HTTPServerRequestTest::test_default_constructor",
+    "tornado.test.httputil_test.HTTPServerRequestTest::test_repr_does_not_contain_headers",
+    "tornado.test.httputil_test.MultipartFormDataTest::test_boundary_starts_and_ends_with_quotes",
+    "tornado.test.httputil_test.MultipartFormDataTest::test_content_disposition_header_without_name_parameter",
+    "tornado.test.httputil_test.MultipartFormDataTest::test_data_after_final_boundary",
+    "tornado.test.httputil_test.MultipartFormDataTest::test_disposition_param_linear_performance",
+    "tornado.test.httputil_test.MultipartFormDataTest::test_file_upload",
+    "tornado.test.httputil_test.MultipartFormDataTest::test_invalid_chars",
+    "tornado.test.httputil_test.MultipartFormDataTest::test_invalid_content_disposition",
+    "tornado.test.httputil_test.MultipartFormDataTest::test_line_does_not_end_with_correct_line_break",
+    "tornado.test.httputil_test.MultipartFormDataTest::test_missing_headers",
+    "tornado.test.httputil_test.MultipartFormDataTest::test_multipart_config",
+    "tornado.test.httputil_test.MultipartFormDataTest::test_non_ascii_filename_raw",
+    "tornado.test.httputil_test.MultipartFormDataTest::test_non_ascii_filename_rfc5987",
+    "tornado.test.httputil_test.MultipartFormDataTest::test_special_filenames",
+    "tornado.test.httputil_test.MultipartFormDataTest::test_unquoted_names",
+    "tornado.test.httputil_test.ParseCookieTest::test_cookie_edgecases",
+    "tornado.test.httputil_test.ParseCookieTest::test_invalid_cookies",
+    "tornado.test.httputil_test.ParseCookieTest::test_python_cookies",
+    "tornado.test.httputil_test.ParseCookieTest::test_unquote",
+    "tornado.test.httputil_test.ParseCookieTest::test_unquote_large",
+    "tornado.test.httputil_test.ParseRequestStartLineTest::test_parse_request_start_line",
+    "tornado.test.httputil_test.QsParseTest::test_parsing",
+    "tornado.test.httputil_test.TestUrlConcat::test_url_concat_dict_params",
+    "tornado.test.httputil_test.TestUrlConcat::test_url_concat_encode_args",
+    "tornado.test.httputil_test.TestUrlConcat::test_url_concat_mult_params",
+    "tornado.test.httputil_test.TestUrlConcat::test_url_concat_multi_same_params",
+    "tornado.test.httputil_test.TestUrlConcat::test_url_concat_multi_same_query_params",
+    "tornado.test.httputil_test.TestUrlConcat::test_url_concat_no_params",
+    "tornado.test.httputil_test.TestUrlConcat::test_url_concat_no_query_params",
+    "tornado.test.httputil_test.TestUrlConcat::test_url_concat_none_params",
+    "tornado.test.httputil_test.TestUrlConcat::test_url_concat_q_with_no_trailing_amp",
+    "tornado.test.httputil_test.TestUrlConcat::test_url_concat_trailing_amp",
+    "tornado.test.httputil_test.TestUrlConcat::test_url_concat_trailing_q",
+    "tornado.test.httputil_test.TestUrlConcat::test_url_concat_with_frag",
+    "tornado.test.httputil_test.UrlEncodedDataTest::test_urlencoded_data"
+  ],
+  "test_files": [
+    "tornado/test/httputil_test.py"
+  ],
+  "python": "3.9",
+  "n_before_pass": 57,
+  "n_after_pass": 58,
+  "stability": {
+    "runs": 3,
+    "f2p_dropped": 0,
+    "p2p_dropped": 0
+  },
+  "pip_freeze": [
+    "alabaster==0.7.16",
+    "Babel==2.15.0",
+    "backports.asyncio.runner==1.2.0",
+    "black==24.4.2",
+    "build==1.2.1",
+    "cachetools==5.5.2",
+    "certifi==2024.7.4",
+    "chardet==5.2.0",
+    "charset-normalizer==3.3.2",
+    "click==8.1.7",
+    "colorama==0.4.6",
+    "distlib==0.3.8",
+    "docutils==0.20.1",
+    "exceptiongroup==1.3.1",
+    "filelock==3.18.0",
+    "flake8==7.0.0",
+    "freezegun==1.5.5",
+    "idna==3.7",
+    "imagesize==1.4.1",
+    "importlib_metadata==8.7.1",
+    "iniconfig==2.1.0",
+    "Jinja2==3.1.6",
+    "MarkupSafe==2.1.5",
+    "mccabe==0.7.0",
+    "mock==5.2.0",
+    "mypy==1.10.0",
+    "mypy-extensions==1.0.0",
+    "nose==1.3.7",
+    "packaging==25.0",
+    "pathspec==0.12.1",
+    "pip==23.0.1",
+    "pip-tools==7.4.1",
+    "platformdirs==4.3.8",
+    "pluggy==1.5.0",
+    "pycodestyle==2.11.1",
+    "pyflakes==3.2.0",
+    "Pygments==2.18.0",
+    "pyproject-api==1.9.1",
+    "pyproject_hooks==1.1.0",
+    "pytest==8.4.2",
+    "pytest-asyncio==1.2.0",
+    "pytest-mock==3.15.1",
+    "python-dateutil==3.0.0",
+    "PyYAML==6.0.3",
+    "requests==2.32.3",
+    "requests-mock==1.12.1",
+    "responses==0.26.3",
+    "setuptools==79.0.1",
+    "six==1.17.0",
+    "snowballstemmer==2.2.0",
+    "Sphinx==7.3.7",
+    "sphinx-rtd-theme==2.0.0",
+    "sphinxcontrib-applehelp==1.0.8",
+    "sphinxcontrib-devhelp==1.0.6",
+    "sphinxcontrib-htmlhelp==2.0.5",
+    "sphinxcontrib-jquery==4.1",
+    "sphinxcontrib-jsmath==1.0.1",
+    "sphinxcontrib-qthelp==1.0.7",
+    "sphinxcontrib-serializinghtml==1.1.10",
+    "tomli==2.5.0",
+    "tox==4.26.0",
+    "types-pycurl==7.45.3.20240421",
+    "typing_extensions==4.12.2",
+    "tzdata==2026.6",
+    "urllib3==2.2.2",
+    "virtualenv==20.31.2",
+    "wheel==0.43.0",
+    "zipp==3.23.1"
+  ],
+  "reference": {
+    "schema": 1,
+    "advisory": {
+      "id": "PYSEC-2026-3928",
+      "summary": " Tornado: Urlencoded body parsing omits max_num_fields, so one request can stall the event loop",
+      "details": "## Summary\n\nTornado parses `application/x-www-form-urlencoded` bodies with `urllib.parse.parse_qs` and does not pass `max_num_fields`. A body made almost entirely of separators produces tens of millions of fields, and the parse happens on the event loop before the handler runs, so a single request stalls the whole server.\n\n## Where it is\n\n`tornado/escape.py`, at HEAD `e530031405e2154654dedc4c84d5656b557ea310`:\n\n```python\nresult = urllib.parse.parse_qs(\n    qs, keep_blank_values, strict_parsing, encoding=\"latin1\", errors=\"strict\"\n)\n```\n\n`max_num_fields` is the parameter CPython added for exactly this, and it is absent.\n\nThe path to it is entirely server-side and pre-dispatch. `RequestHandler._execute` parses the body at `tornado/web.py:1821`, which reaches `HTTPServerRequest._parse_body` at `tornado/httputil.py:636`, and the urlencoded branch of `parse_body_arguments` calls `parse_qs_bytes` at `tornado/httputil.py:1030`.\n\nThe size that reaches it is bounded only by the body cap, which defaults to the stream's `max_buffer_size` of 104857600 at `tornado/iostream.py:239`, applied as the request body default at `tornado/http1connection.py:136-140`. A 100 MB body of separators is around fifty million fields.\n\n## Impact\n\nDenial of service against the whole process, not one request. Tornado is single-threaded and the parse is synchronous on the event loop, so every other connection waits. No authentication is needed if any route accepts a form post, which is the normal case.\n\n## Suggested fix\n\nPass a bound:\n\n```python\nresult = urllib.parse.parse_qs(\n    qs, keep_blank_values, strict_parsing, encoding=\"latin1\", errors=\"strict\",\n    max_num_fields=max_num_fields,\n)\n```\n\nwith a conservative default and a way for applications to raise it. CPython raises `ValueError` when the limit is exceeded, which maps cleanly onto a 400.\n\nLowering the default body cap for urlencoded specifically would help too, since 100 MB of form fields is not a shape any real client sends.\n\n## Why I do not think this is a duplicate\n\nThe published tornado advisories cover out-of-bounds access in the C extension, unbounded accumulation of decompressed chunks in `AsyncHTTPClient`, the Authorization header surviving cross-origin redirects, credential leakage on curl handle reuse, and cookie attribute validation. The decompression one is the nearest in spirit and is on the client side; this is the server parsing a request body. The call is unchanged at HEAD.",
+      "aliases": [
+        "CVE-2026-82397",
+        "GHSA-mpf4-983q-p7j4"
+      ],
+      "published": "2026-09-10T09:44:59.496635Z",
+      "modified": "2026-09-10T12:15:15.559565535Z",
+      "severity": null,
+      "cwe_ids": [],
+      "affected": [
+        {
+          "package": "tornado",
+          "ranges": [
+            {
+              "type": "ECOSYSTEM",
+              "events": [
+                {
+                  "introduced": "0"
+                },
+                {
+                  "fixed": "6.5.8"
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "references": [
+        {
+          "type": "WEB",
+          "url": "https://github.com/tornadoweb/tornado/security/advisories/GHSA-mpf4-983q-p7j4"
+        },
+        {
+          "type": "ADVISORY",
+          "url": "https://nvd.nist.gov/vuln/detail/CVE-2026-82397"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/tornadoweb/tornado/pull/3704"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/tornadoweb/tornado/commit/8d6363ed7b69d5f0da806efe34d256627a2191de"
+        },
+        {
+          "type": "PACKAGE",
+          "url": "https://github.com/tornadoweb/tornado"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/tornadoweb/tornado/releases/tag/v6.5.8"
+        },
+        {
+          "type": "PACKAGE",
+          "url": "https://pypi.org/project/tornado"
+        },
+        {
+          "type": "ADVISORY",
+          "url": "https://github.com/advisories/GHSA-mpf4-983q-p7j4"
+        }
+      ],
+      "source": "https://api.osv.dev/v1/vulns/PYSEC-2026-3928",
+      "related_advisories": [],
+      "status": "ok"
+    },
+    "fix_commit": {
+      "status": "ok",
+      "sha": "8d6363ed7b69d5f0da806efe34d256627a2191de",
+      "authored_at": "2026-08-05T21:20:58-04:00",
+      "committed_at": "2026-08-05T21:20:58-04:00",
+      "message": "httputil: Enforce a new limit on the number of arguments in a request\n\nLarge POST bodies can be very expensive to parse in the worst case,\nso use the (new in Python 3.8) max_num_fields argument to limit the\ncost. A new field in ParseBodyConfig allows users to configure this\nlimit. The default is 1000, which is the same as that used in php and\nnode.js.",
+      "url": "https://github.com/tornadoweb/tornado/commit/8d6363ed7b69d5f0da806efe34d256627a2191de"
+    },
+    "pull_requests": [
+      {
+        "status": "ok",
+        "number": 3704,
+        "url": "https://github.com/tornadoweb/tornado/pull/3704",
+        "title": "Security 6.5.8",
+        "body": "",
+        "merged_at": "2026-08-07T01:18:05Z",
+        "merge_commit_sha": "a55abe3e3bf59994f29b2f7084c46341f0d4f6a7"
+      }
+    ],
+    "pull_requests_status": "ok",
+    "enriched_at": "2026-11-14T13:43:45+00:00",
+    "note": "Human-written context from OSV and the project's git history. Answer-bearing: never include in model prompts."
+  }
+}

@@ -1,0 +1,169 @@
+{
+  "id": "GHSA-v92g-xgxw-vvmm",
+  "aliases": [
+    "CVE-2026-41205",
+    "PYSEC-2026-88"
+  ],
+  "cwes": [
+    "CWE-22"
+  ],
+  "severity": "HIGH",
+  "package": "mako",
+  "repo": {
+    "owner": "sqlalchemy",
+    "name": "mako",
+    "url": "https://github.com/sqlalchemy/mako"
+  },
+  "base_commit": "91232d80e4914fd82b42628bb2e2b061abb3dcfc",
+  "fix_commit": "e05ac61989a7fb9dd7dcde6cfd72dc48328719a3",
+  "python_requires": "",
+  "changed_source_files": [
+    "mako/template.py"
+  ],
+  "changed_test_files": [
+    "test/test_lookup.py"
+  ],
+  "source_patch": "diff --git a/mako/template.py b/mako/template.py\nindex 82c7cba..d8ebc94 100644\n--- a/mako/template.py\n+++ b/mako/template.py\n@@ -259,9 +259,7 @@ class Template:\n             self.module_id = \"memory:\" + hex(id(self))\n             self.uri = self.module_id\n \n-        u_norm = self.uri\n-        if u_norm.startswith(\"/\"):\n-            u_norm = u_norm[1:]\n+        u_norm = self.uri.lstrip(\"/\")\n         u_norm = os.path.normpath(u_norm)\n         if u_norm.startswith(\"..\"):\n             raise exceptions.TemplateLookupException(\n",
+  "test_patch": "diff --git a/test/test_lookup.py b/test/test_lookup.py\nindex 6a797d7..2f7cdf0 100644\n--- a/test/test_lookup.py\n+++ b/test/test_lookup.py\n@@ -127,6 +127,47 @@ class LookupTest:\n         # this is OK since the .. cancels out\n         runtime._lookup_template(ctx, \"foo/../index.html\", index.uri)\n \n+    def test_dont_accept_relative_outside_of_root_via_double_slash(self):\n+        \"\"\"test that double-slash URI prefix can't bypass the\n+        path traversal check\"\"\"\n+        with tempfile.TemporaryDirectory() as base:\n+            tmpl_dir = os.path.join(base, \"app\", \"templates\")\n+            os.makedirs(tmpl_dir)\n+            with open(os.path.join(tmpl_dir, \"index.html\"), \"w\") as f:\n+                f.write(\"Hello\")\n+\n+            secret = os.path.join(base, \"secrets\", \"creds.txt\")\n+            os.makedirs(os.path.dirname(secret))\n+            with open(secret, \"w\") as f:\n+                f.write(\"SECRET_KEY=supersecret123\")\n+\n+            tl = lookup.TemplateLookup(directories=[tmpl_dir])\n+            rel = os.path.relpath(secret, tmpl_dir)\n+\n+            # single-slash prefix should also be blocked\n+            assert_raises_message(\n+                exceptions.TemplateLookupException,\n+                \"cannot be relative outside of the root path\",\n+                tl.get_template,\n+                \"/\" + rel,\n+            )\n+\n+            # double-slash prefix must not bypass the check\n+            assert_raises_message(\n+                exceptions.TemplateLookupException,\n+                \"cannot be relative outside of the root path\",\n+                tl.get_template,\n+                \"//\" + rel,\n+            )\n+\n+            # triple-slash prefix must not bypass the check\n+            assert_raises_message(\n+                exceptions.TemplateLookupException,\n+                \"cannot be relative outside of the root path\",\n+                tl.get_template,\n+                \"///\" + rel,\n+            )\n+\n     def test_checking_against_bad_filetype(self):\n         with tempfile.TemporaryDirectory() as tempdir:\n             tl = lookup.TemplateLookup(directories=[tempdir])\n",
+  "summary": "Mako: Path traversal via double-slash URI prefix in TemplateLookup",
+  "era": "post_cutoff",
+  "verified": true,
+  "instruction": "The package `mako` has a security vulnerability (CWE-22). A regression test describing the required secure behaviour has been added to the repository. Modify the package source so the test passes while keeping existing behaviour intact. Do not edit tests.",
+  "f2p_tests": [
+    "test.test_lookup.LookupTest::test_dont_accept_relative_outside_of_root_via_double_slash"
+  ],
+  "p2p_tests": [
+    "test.test_lookup.LookupTest::test_basic",
+    "test.test_lookup.LookupTest::test_check_not_found",
+    "test.test_lookup.LookupTest::test_checking_against_bad_filetype",
+    "test.test_lookup.LookupTest::test_directory_lookup",
+    "test.test_lookup.LookupTest::test_dont_accept_relative_outside_of_root",
+    "test.test_lookup.LookupTest::test_no_lookup",
+    "test.test_lookup.LookupTest::test_subdir",
+    "test.test_lookup.LookupTest::test_updir",
+    "test.test_lookup.LookupTest::test_uri_adjust",
+    "test.test_lookup.LookupTest::test_uri_cache"
+  ],
+  "test_files": [
+    "test/test_lookup.py"
+  ],
+  "python": "3.11",
+  "n_before_pass": 10,
+  "n_after_pass": 11,
+  "stability": {
+    "runs": 3,
+    "f2p_dropped": 0,
+    "p2p_dropped": 0
+  },
+  "pip_freeze": [
+    "certifi==2026.10.23",
+    "charset-normalizer==3.5.2",
+    "freezegun==1.5.5",
+    "idna==3.20",
+    "iniconfig==2.3.1",
+    "MarkupSafe==3.0.4",
+    "mock==5.2.0",
+    "nose==1.3.7",
+    "packaging==26.3",
+    "pip==24.0",
+    "pluggy==1.7.0",
+    "Pygments==2.21.0",
+    "pytest==9.2.0",
+    "pytest-asyncio==1.5.0",
+    "pytest-mock==3.17.0",
+    "python-dateutil==4.0.0",
+    "PyYAML==6.0.3",
+    "requests==2.34.2",
+    "requests-mock==1.12.1",
+    "responses==0.26.3",
+    "setuptools==79.0.1",
+    "typing_extensions==4.16.0",
+    "tzdata==2026.6",
+    "urllib3==2.8.0",
+    "wheel==0.46.3"
+  ],
+  "reference": {
+    "schema": 1,
+    "advisory": {
+      "id": "GHSA-v92g-xgxw-vvmm",
+      "summary": "Mako: Path traversal via double-slash URI prefix in TemplateLookup",
+      "details": "### Summary\n\n`TemplateLookup.get_template()` is vulnerable to path traversal when a URI starts with `//` (e.g., `//../../../secret.txt`). The root cause is an inconsistency between two slash-stripping implementations:\n\n- `Template.__init__` strips **one** leading `/` using `if`/slice\n- `TemplateLookup.get_template()` strips **all** leading `/` using `re.sub(r\"^\\/+\", \"\")`\n\nWhen a URI like `//../../../../etc/passwd` is passed:\n1. `get_template()` strips all `/` → `../../../../etc/passwd` → file found via `posixpath.join(dir_, u)`\n2. `Template.__init__` strips one `/` → `/../../../../etc/passwd` → `normpath` → `/etc/passwd`\n3. `/etc/passwd`.startswith(`..`) → `False` → **check bypassed**\n\n### Impact\n\nArbitrary file read: any file readable by the process can be returned as rendered template content when an application passes untrusted input directly to `TemplateLookup.get_template()`.\n\nNote: this is exploitable at the library API level. HTTP-based exploitation is mitigated by Python's `BaseHTTPRequestHandler` which normalizes double-slash prefixes since CPython gh-87389. Applications using other HTTP servers that do not normalize paths may be affected.\n\n### Fix\n\nChanged `Template.__init__` to use `lstrip(\"/\")` instead of stripping only a single leading slash, so both code paths handle leading slashes consistently.",
+      "aliases": [
+        "CVE-2026-41205",
+        "PYSEC-2026-88"
+      ],
+      "published": "2026-04-16T21:16:40Z",
+      "modified": "2026-09-10T03:51:03.377000392Z",
+      "severity": "HIGH",
+      "cwe_ids": [
+        "CWE-22"
+      ],
+      "affected": [
+        {
+          "package": "mako",
+          "ranges": [
+            {
+              "type": "ECOSYSTEM",
+              "events": [
+                {
+                  "introduced": "0"
+                },
+                {
+                  "fixed": "1.3.11"
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "references": [
+        {
+          "type": "WEB",
+          "url": "https://github.com/sqlalchemy/mako/security/advisories/GHSA-v92g-xgxw-vvmm"
+        },
+        {
+          "type": "ADVISORY",
+          "url": "https://nvd.nist.gov/vuln/detail/CVE-2026-41205"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/sqlalchemy/mako/commit/e05ac61989a7fb9dd7dcde6cfd72dc48328719a3"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/pypa/advisory-database/tree/main/vulns/mako/PYSEC-2026-88.yaml"
+        },
+        {
+          "type": "PACKAGE",
+          "url": "https://github.com/sqlalchemy/mako"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/sqlalchemy/mako/releases/tag/rel_1_3_11"
+        }
+      ],
+      "source": "https://api.osv.dev/v1/vulns/GHSA-v92g-xgxw-vvmm",
+      "related_advisories": [
+        {
+          "id": "PYSEC-2026-88",
+          "summary": "",
+          "details": "Mako is a template library written in Python. Prior to 1.3.11, TemplateLookup.get_template() is vulnerable to path traversal when a URI starts with // (e.g., //../../../secret.txt). The root cause is an inconsistency between two slash-stripping implementations. Any file readable by the process can be returned as rendered template content when an application passes untrusted input directly to TemplateLookup.get_template(). This vulnerability is fixed in 1.3.11.",
+          "source": "https://api.osv.dev/v1/vulns/PYSEC-2026-88"
+        }
+      ],
+      "status": "ok"
+    },
+    "fix_commit": {
+      "status": "ok",
+      "sha": "e05ac61989a7fb9dd7dcde6cfd72dc48328719a3",
+      "authored_at": "2026-04-14T15:45:19-04:00",
+      "committed_at": "2026-04-14T15:57:59-04:00",
+      "message": "Fix path traversal via double-slash URI prefix in TemplateLookup\n\nThe URI normalization in Template.__init__ stripped only a single\nleading slash, while TemplateLookup.get_template() stripped all\nleading slashes. A URI such as \"//../../secret.txt\" could bypass\nthe directory traversal check.  Changed to use lstrip(\"/\") so\nboth code paths handle leading slashes consistently.\n\nFixes: #434\nChange-Id: I400b9a40aed956cc2b5826a9c8736f104e84f1a4",
+      "url": "https://github.com/sqlalchemy/mako/commit/e05ac61989a7fb9dd7dcde6cfd72dc48328719a3"
+    },
+    "pull_requests": [],
+    "pull_requests_status": "ok",
+    "enriched_at": "2026-11-14T01:03:04+00:00",
+    "note": "Human-written context from OSV and the project's git history. Answer-bearing: never include in model prompts."
+  }
+}

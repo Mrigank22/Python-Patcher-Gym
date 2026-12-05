@@ -1,0 +1,346 @@
+{
+  "id": "GHSA-ghq9-vc6f-8qjf",
+  "aliases": [
+    "CVE-2024-49048",
+    "PYSEC-2024-204"
+  ],
+  "cwes": [
+    "CWE-94",
+    "CWE-95"
+  ],
+  "severity": "HIGH",
+  "package": "torchgeo",
+  "repo": {
+    "owner": "torchgeo",
+    "name": "torchgeo",
+    "url": "https://github.com/torchgeo/torchgeo"
+  },
+  "base_commit": "da691c4568b0ab98ea74bb736081622fb98d23c9",
+  "fix_commit": "1a980788cb7089a1115f3b786c7daa9dd47d7d7a",
+  "python_requires": ">=3.10",
+  "changed_source_files": [
+    "torchgeo/models/api.py"
+  ],
+  "changed_test_files": [
+    "tests/models/test_api.py"
+  ],
+  "source_patch": "diff --git a/torchgeo/models/api.py b/torchgeo/models/api.py\nindex 6e06db8..b5b0587 100644\n--- a/torchgeo/models/api.py\n+++ b/torchgeo/models/api.py\n@@ -46,7 +46,7 @@ _model = {\n     'vit_small_patch16_224': vit_small_patch16_224,\n }\n \n-_model_weights = {\n+_model_weights: dict[str | Callable[..., nn.Module], WeightsEnum] = {\n     dofa_base_patch16_224: DOFABase16_Weights,\n     dofa_large_patch16_224: DOFALarge16_Weights,\n     resnet18: ResNet18_Weights,\n@@ -109,8 +109,17 @@ def get_weight(name: str) -> WeightsEnum:\n \n     Returns:\n         The requested weight enum.\n+\n+    Raises:\n+        ValueError: If *name* is not a valid WeightsEnum.\n     \"\"\"\n-    return eval(name)\n+    for weight_name, weight_enum in _model_weights.items():\n+        if isinstance(weight_name, str):\n+            for sub_weight_enum in weight_enum:\n+                if name == str(sub_weight_enum):\n+                    return sub_weight_enum\n+\n+    raise ValueError(f'{name} is not a valid WeightsEnum')\n \n \n def list_models() -> list[str]:\n",
+  "test_patch": "diff --git a/tests/models/test_api.py b/tests/models/test_api.py\nindex 6c0bc67..c5a56d1 100644\n--- a/tests/models/test_api.py\n+++ b/tests/models/test_api.py\n@@ -80,3 +80,8 @@ def test_get_weight(enum: WeightsEnum) -> None:\n def test_list_models() -> None:\n     models = [builder.__name__ for builder in builders]\n     assert set(models) == set(list_models())\n+\n+\n+def test_invalid_model() -> None:\n+    with pytest.raises(ValueError, match='bad_model is not a valid WeightsEnum'):\n+        get_weight('bad_model')\n",
+  "summary": "TorchGeo Remote Code Execution Vulnerability",
+  "era": "post_cutoff",
+  "verified": true,
+  "instruction": "The package `torchgeo` has a security vulnerability (CWE-94, CWE-95). A regression test describing the required secure behaviour has been added to the repository. Modify the package source so the test passes while keeping existing behaviour intact. Do not edit tests.",
+  "f2p_tests": [
+    "tests.models.test_api::test_invalid_model"
+  ],
+  "p2p_tests": [
+    "tests.models.test_api::test_get_model[dofa_base_patch16_224]",
+    "tests.models.test_api::test_get_model[dofa_large_patch16_224]",
+    "tests.models.test_api::test_get_model[resnet152]",
+    "tests.models.test_api::test_get_model[resnet18]",
+    "tests.models.test_api::test_get_model[resnet50]",
+    "tests.models.test_api::test_get_model[scalemae_large_patch16]",
+    "tests.models.test_api::test_get_model[swin_v2_b]",
+    "tests.models.test_api::test_get_model[swin_v2_t]",
+    "tests.models.test_api::test_get_model[vit_small_patch16_224]",
+    "tests.models.test_api::test_get_model_weights[dofa_base_patch16_224]",
+    "tests.models.test_api::test_get_model_weights[dofa_large_patch16_224]",
+    "tests.models.test_api::test_get_model_weights[resnet152]",
+    "tests.models.test_api::test_get_model_weights[resnet18]",
+    "tests.models.test_api::test_get_model_weights[resnet50]",
+    "tests.models.test_api::test_get_model_weights[scalemae_large_patch16]",
+    "tests.models.test_api::test_get_model_weights[swin_v2_b]",
+    "tests.models.test_api::test_get_model_weights[swin_v2_t]",
+    "tests.models.test_api::test_get_model_weights[vit_small_patch16_224]",
+    "tests.models.test_api::test_get_weight[DOFABase16_Weights]",
+    "tests.models.test_api::test_get_weight[DOFALarge16_Weights]",
+    "tests.models.test_api::test_get_weight[ResNet152_Weights]",
+    "tests.models.test_api::test_get_weight[ResNet18_Weights]",
+    "tests.models.test_api::test_get_weight[ResNet50_Weights]",
+    "tests.models.test_api::test_get_weight[ScaleMAELarge16_Weights]",
+    "tests.models.test_api::test_get_weight[Swin_V2_B_Weights]",
+    "tests.models.test_api::test_get_weight[Swin_V2_T_Weights]",
+    "tests.models.test_api::test_get_weight[ViTSmall16_Weights]",
+    "tests.models.test_api::test_list_models"
+  ],
+  "test_files": [
+    "tests/models/test_api.py"
+  ],
+  "python": "3.10",
+  "n_before_pass": 28,
+  "n_after_pass": 29,
+  "stability": {
+    "runs": 3,
+    "f2p_dropped": 0,
+    "p2p_dropped": 0
+  },
+  "pip_freeze": [
+    "affine==3.0.1",
+    "aiohappyeyeballs==2.7.1",
+    "aiohttp==3.14.5",
+    "aiosignal==1.4.0",
+    "antlr4-python3-runtime==4.9.3",
+    "anyio==4.16.0",
+    "asttokens==3.0.2",
+    "async-timeout==5.0.1",
+    "attrs==26.1.0",
+    "backports.asyncio.runner==1.2.0",
+    "bitsandbytes==0.50.2",
+    "certifi==2026.10.23",
+    "charset-normalizer==3.5.2",
+    "click==8.5.1",
+    "click-plugins==1.1.1.2",
+    "cligj==0.7.2",
+    "comm==0.2.3",
+    "contourpy==1.3.2",
+    "coverage==7.16.2",
+    "cuda-bindings==13.4.4",
+    "cuda-pathfinder==1.8.3",
+    "cuda-toolkit==13.0.3.0",
+    "cycler==0.12.1",
+    "debugpy==1.8.22",
+    "decorator==5.3.1",
+    "docstring_parser==0.18.0",
+    "einops==0.8.2",
+    "exceptiongroup==1.3.1",
+    "executing==2.3.0",
+    "fastjsonschema==2.22.3",
+    "filelock==4.1.0",
+    "fiona==1.10.1",
+    "fonttools==4.65.0",
+    "freezegun==1.5.5",
+    "frozenlist==1.8.0",
+    "fsspec==2026.9.0",
+    "h11==0.16.0",
+    "hf-xet==1.8.0",
+    "httpcore2==2.14.0",
+    "httpx2==2.14.0",
+    "huggingface_hub==2.4.0",
+    "hydra-core==1.3.8",
+    "idna==3.20",
+    "iniconfig==2.3.1",
+    "ipykernel==7.3.0",
+    "ipython==8.39.0",
+    "jedi==0.20.1",
+    "Jinja2==3.1.6",
+    "jsonargparse==4.53.0",
+    "jsonnet==0.22.0",
+    "jsonschema==4.26.0",
+    "jsonschema-specifications==2025.9.1",
+    "jupyter_client==8.10.0",
+    "jupyter_core==5.9.1",
+    "kiwisolver==1.5.1",
+    "kornia==0.8.2",
+    "kornia_rs==0.2.0",
+    "lightly==1.6.1",
+    "lightning==2.6.6",
+    "lightning-utilities==0.15.3",
+    "markdown-it-py==4.3.0",
+    "MarkupSafe==3.0.4",
+    "matplotlib==3.10.9",
+    "matplotlib-inline==0.2.2",
+    "mdurl==0.1.2",
+    "mock==5.2.0",
+    "mpmath==1.3.0",
+    "multidict==7.1.0",
+    "nbclient==0.6.8",
+    "nbformat==5.11.1",
+    "nbmake==1.5.4",
+    "nest-asyncio==1.6.0",
+    "nest-asyncio2==1.7.4",
+    "networkx==3.4.2",
+    "nose==1.3.7",
+    "numpy==2.2.6",
+    "nvidia-cublas==13.1.1.3",
+    "nvidia-cuda-cupti==13.0.85",
+    "nvidia-cuda-nvrtc==13.0.88",
+    "nvidia-cuda-runtime==13.0.96",
+    "nvidia-cudnn-cu13==9.24.0.43",
+    "nvidia-cufft==12.0.0.61",
+    "nvidia-cufile==1.15.1.6",
+    "nvidia-curand==10.4.0.35",
+    "nvidia-cusolver==12.0.4.66",
+    "nvidia-cusparse==12.6.3.3",
+    "nvidia-cusparselt-cu13==0.8.1",
+    "nvidia-nccl-cu13==2.30.7",
+    "nvidia-nvjitlink==13.5.37",
+    "nvidia-nvshmem-cu13==3.4.5",
+    "nvidia-nvtx==13.0.85",
+    "omegaconf==2.3.1",
+    "packaging==26.3",
+    "pandas==2.3.3",
+    "parso==0.8.7",
+    "pexpect==4.9.0",
+    "pillow==12.3.0",
+    "pip==23.0.1",
+    "platformdirs==4.12.4",
+    "pluggy==1.7.0",
+    "prompt_toolkit==3.0.53",
+    "propcache==0.5.4",
+    "protobuf==7.36.2",
+    "psutil==7.2.2",
+    "ptyprocess==0.7.0",
+    "pure_eval==0.2.4",
+    "Pygments==2.21.0",
+    "pyparsing==3.3.3",
+    "pyproj==3.7.1",
+    "pytest==9.2.0",
+    "pytest-asyncio==1.5.0",
+    "pytest-cov==5.0.0",
+    "pytest-mock==3.17.0",
+    "python-dateutil==3.0.0",
+    "pytorch-lightning==2.6.6",
+    "pytz==2026.6",
+    "PyYAML==6.0.3",
+    "pyzmq==27.3.0",
+    "rasterio==1.4.4",
+    "referencing==0.37.0",
+    "requests==2.34.2",
+    "requests-mock==1.12.1",
+    "responses==0.26.3",
+    "rich==14.3.4",
+    "rpds-py==0.30.0",
+    "rtree==1.4.1",
+    "safetensors==0.8.0",
+    "segmentation_models_pytorch==0.6.0",
+    "setuptools==79.0.1",
+    "shapely==2.1.2",
+    "six==1.17.0",
+    "stack-data==0.6.3",
+    "sympy==1.14.0",
+    "tensorboardX==2.6.5",
+    "timm==1.0.31",
+    "tomli==2.5.0",
+    "torch==2.14.1",
+    "torchmetrics==1.9.0",
+    "torchvision==0.29.2",
+    "tornado==6.5.10",
+    "tqdm==4.70.1",
+    "traitlets==5.16.1",
+    "triton==3.8.0",
+    "truststore==0.10.5",
+    "typeshed_client==2.15.0",
+    "typing_extensions==4.16.0",
+    "tzdata==2026.6",
+    "urllib3==2.8.0",
+    "wcwidth==0.9.4",
+    "wheel==0.46.3",
+    "yarl==1.25.1"
+  ],
+  "reference": {
+    "schema": 1,
+    "advisory": {
+      "id": "GHSA-ghq9-vc6f-8qjf",
+      "summary": "TorchGeo Remote Code Execution Vulnerability",
+      "details": "### Impact\n\nTorchGeo 0.4–0.6.0 used an [`eval`](https://docs.python.org/3/library/functions.html#eval) statement in its model weight API that could allow an unauthenticated, remote attacker to execute arbitrary commands. All platforms that expose [`torchgeo.models.get_weight()`](https://torchgeo.readthedocs.io/en/v0.6.0/api/models.html#torchgeo.models.get_weight) or [`torchgeo.trainers`](https://torchgeo.readthedocs.io/en/v0.6.0/api/trainers.html) as an external API could be affected.\n\n### Patches\n\nThe `eval` statement was replaced with a fixed enum lookup, preventing arbitrary code injection. All users are encouraged to upgrade to TorchGeo 0.6.1 or newer.\n\n### Workarounds\n\nIn unpatched versions, input validation and sanitization can be used to avoid this vulnerability.\n\n### References\n\n#### Bug history\n\n* Introduced: https://github.com/torchgeo/torchgeo/pull/917\n* Patched: https://github.com/torchgeo/torchgeo/pull/2323\n* Released: [v0.6.1](https://github.com/microsoft/torchgeo/releases/tag/v0.6.1)",
+      "aliases": [
+        "CVE-2024-49048",
+        "PYSEC-2024-204"
+      ],
+      "published": "2026-04-01T00:03:56Z",
+      "modified": "2026-04-01T00:26:15.674531Z",
+      "severity": "HIGH",
+      "cwe_ids": [
+        "CWE-94",
+        "CWE-95"
+      ],
+      "affected": [
+        {
+          "package": "torchgeo",
+          "ranges": [
+            {
+              "type": "ECOSYSTEM",
+              "events": [
+                {
+                  "introduced": "0.4"
+                },
+                {
+                  "fixed": "0.6.1"
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "references": [
+        {
+          "type": "WEB",
+          "url": "https://github.com/torchgeo/torchgeo/security/advisories/GHSA-ghq9-vc6f-8qjf"
+        },
+        {
+          "type": "ADVISORY",
+          "url": "https://nvd.nist.gov/vuln/detail/CVE-2024-49048"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/torchgeo/torchgeo/pull/2323"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/torchgeo/torchgeo/pull/917"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/torchgeo/torchgeo/commit/1a980788cb7089a1115f3b786c7daa9dd47d7d7a"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/microsoft/torchgeo/releases/tag/v0.6.1"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/pypa/advisory-database/tree/main/vulns/torchgeo/PYSEC-2024-204.yaml"
+        },
+        {
+          "type": "PACKAGE",
+          "url": "https://github.com/torchgeo/torchgeo"
+        },
+        {
+          "type": "WEB",
+          "url": "https://msrc.microsoft.com/update-guide/vulnerability/CVE-2024-49048"
+        }
+      ],
+      "source": "https://api.osv.dev/v1/vulns/GHSA-ghq9-vc6f-8qjf",
+      "related_advisories": [
+        {
+          "id": "PYSEC-2024-204",
+          "summary": "",
+          "details": "TorchGeo Remote Code Execution Vulnerability",
+          "source": "https://api.osv.dev/v1/vulns/PYSEC-2024-204"
+        }
+      ],
+      "status": "ok"
+    },
+    "fix_commit": {
+      "status": "ok",
+      "sha": "1a980788cb7089a1115f3b786c7daa9dd47d7d7a",
+      "authored_at": "2024-09-28T05:58:44-07:00",
+      "committed_at": "2024-09-28T12:58:44Z",
+      "message": "Removing eval in model weight API (#2323)\n\n* Removing eval\n\n* Extend the model_weights dict with sub weights\n\n* Just search through the sub weights enum\n\n* Ruff\n\n* Fix bug and mypy\n\n* Test coverage\n\n* Formatting\n\n---------\n\nCo-authored-by: Adam J. Stewart <<email>>",
+      "url": "https://github.com/torchgeo/torchgeo/commit/1a980788cb7089a1115f3b786c7daa9dd47d7d7a"
+    },
+    "pull_requests": [
+      {
+        "status": "ok",
+        "number": 2323,
+        "url": "https://github.com/torchgeo/torchgeo/pull/2323",
+        "title": "Removing eval in model weight API",
+        "body": "Removing use of eval.\r\n\r\n~@nilsleh -- do you remember what the use case for eval was? If not, I say we replace all instances of `get_weight` with `get_model_weights` and remove `get_weight`.~ Nevermind, I understand it now.\r\n\r\n`get_weight(...)` allows a user to pass a string \"ResNet18_Weights.LANDSAT_ETM_SR_MOCO\" and get back the object `ResNet18_Weights.LANDSAT_ETM_SR_MOCO` WeightEnum. Previously we did this with `eval(\"ResNet18_Weights.LANDSAT_ETM_SR_MOCO\")` which is _bad_. This proposed fix simply iterates through all available WeightEnums to look for matches and has the benefit of raising an error that makes sense if there is no match (vs. the `eval(...)` which would do whatever).\r\n\r\n\r\n",
+        "merged_at": "2024-09-28T12:58:44Z",
+        "merge_commit_sha": "1a980788cb7089a1115f3b786c7daa9dd47d7d7a"
+      },
+      {
+        "status": "ok",
+        "number": 917,
+        "url": "https://github.com/torchgeo/torchgeo/pull/917",
+        "title": "Add Multi-Weight Support API",
+        "body": "Adds support for loading pretrained weights from various sources, specifically for Earth Observational Data following torchvision's new API.\r\n\r\nExample:\r\n```\r\nfrom torchgeo.models import ResNet50_Weights\r\nfrom torchgeo.trainers import ClassificationTask\r\n\r\ntask = ClassificationTask(\r\n    model=\"resnet50\",\r\n    loss=\"ce\",\r\n    num_classes=10,\r\n    in_channels=13,\r\n    weights=ResNet50_Weights.SENTINEL2_ALL_MOCO,\r\n)\r\n```\r\nSome things I have encountered:\r\n- I think torchvision is able to make a cleaner API because all the available weights they have are exclusively for models they themselves implement in torchvision. In the Earth Observational Data case, the pretrained weights I have found come from a variety of sources but mostly use `timm` which aligns with `torchgeo`. However, there are sometimes some hoops to jump through before being able to actually load the state dict into the `timm` model. This is currently handled by `get_state_dict()`\r\n- With the few weights I have already run into issues with naming schemes discussed in #804 and it seems like with trying to collect pretrained weights from a variety of sources for specific use cases will make the proper naming scheme unclear, but maybe there is a more clever way to handle it with the accompanying meta data?\r\n\r\nQuestions:\r\n- where should the weights be integrated within the torchgeo file hierarchy\r\n- I am not sure what the best way of unit testing this is\r\n\r\n### References\r\n\r\n* [Introducing TorchVision's New Multi-Weight Support API](https://pytorch.org/blog/introducing-torchvision-new-multi-weight-support-api/)\r\n* [Easily list and initialize models with new APIs in TorchVision](https://pytorch.org/blog/easily-list-and-initialize-models-with-new-apis-in-torchvision/)\r\n* [torchvision.models documentation](https://pytorch.org/vision/stable/models.html)\r\n\r\nCloses #693\r\nCloses #762\r\nCloses #799\r\n\r\nSee #804 for design discussion",
+        "merged_at": "2023-01-22T22:25:50Z",
+        "merge_commit_sha": "60eb61b5fafab9cf0d23a136961ab2c50c9951d8"
+      }
+    ],
+    "pull_requests_status": "ok",
+    "enriched_at": "2026-11-13T19:11:15+00:00",
+    "note": "Human-written context from OSV and the project's git history. Answer-bearing: never include in model prompts."
+  }
+}

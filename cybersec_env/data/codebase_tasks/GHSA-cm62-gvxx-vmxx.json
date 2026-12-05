@@ -1,0 +1,160 @@
+{
+  "id": "GHSA-cm62-gvxx-vmxx",
+  "aliases": [],
+  "cwes": [
+    "CWE-22",
+    "CWE-59"
+  ],
+  "severity": "HIGH",
+  "package": "dulwich",
+  "repo": {
+    "owner": "jelmer",
+    "name": "dulwich",
+    "url": "https://github.com/jelmer/dulwich"
+  },
+  "base_commit": "41f5509e20f873ef5dc8af136785a22a76a317e4",
+  "fix_commit": "40a542cb02f9ac39a9eeac1193472903098698f9",
+  "python_requires": ">=3.10",
+  "changed_source_files": [
+    "dulwich/stash.py"
+  ],
+  "changed_test_files": [
+    "tests/test_stash.py"
+  ],
+  "source_patch": "diff --git a/dulwich/stash.py b/dulwich/stash.py\nindex 3e0a246..1b1311e 100644\n--- a/dulwich/stash.py\n+++ b/dulwich/stash.py\n@@ -28,6 +28,7 @@ __all__ = [\n ]\n \n import os\n+import stat\n from typing import TYPE_CHECKING, TypedDict\n \n from .diff_tree import tree_changes\n@@ -66,6 +67,52 @@ class CommitKwargs(TypedDict, total=False):\n DEFAULT_STASH_REF = Ref(b\"refs/stash\")\n \n \n+def _verify_leading_dirs(\n+    tree_path: bytes,\n+    safe_prefix: list[bytes],\n+    repo_path: bytes,\n+) -> None:\n+    \"\"\"Reject writes whose leading path resolves through a symlink.\n+\n+    ``iter_tree_contents`` yields paths in sorted order, so consecutive\n+    siblings share a long prefix. ``safe_prefix`` tracks the deepest chain\n+    of directory components already verified to be real directories (or\n+    absent), starting at the worktree root; each call only ``lstat``s the\n+    components that differ from that chain. Mirrors git's\n+    ``lstat_cache_matchlen`` (see CVE-2021-21300).\n+\n+    Raises ``InvalidPathError`` if any leading component is a symlink.\n+    \"\"\"\n+    slash = tree_path.rfind(b\"/\")\n+    if slash <= 0:\n+        return\n+    components = tree_path[:slash].split(b\"/\")\n+\n+    common = 0\n+    while (\n+        common < len(safe_prefix)\n+        and common < len(components)\n+        and safe_prefix[common] == components[common]\n+    ):\n+        common += 1\n+    del safe_prefix[common:]\n+\n+    current = repo_path\n+    for part in components[:common]:\n+        current = os.path.join(current, part)\n+    for part in components[common:]:\n+        current = os.path.join(current, part)\n+        try:\n+            st = os.lstat(current)\n+        except FileNotFoundError:\n+            # Anything below here doesn't exist yet; makedirs will create\n+            # it under a verified-real-directory prefix.\n+            break\n+        if stat.S_ISLNK(st.st_mode):\n+            raise InvalidPathError(tree_path)\n+        safe_prefix.append(part)\n+\n+\n class Stash:\n     \"\"\"A Git stash.\n \n@@ -217,6 +264,7 @@ class Stash:\n                 repo_index[tree_entry.path] = index_entry_from_stat(st, tree_entry.sha)\n \n         # Apply working tree changes from the stash\n+        safe_prefix: list[bytes] = []\n         tree_entry2: TreeEntry\n         for tree_entry2 in iter_tree_contents(self._repo.object_store, stash_tree_id):\n             assert (\n@@ -227,6 +275,11 @@ class Stash:\n             if not validate_path(tree_entry2.path, validate_path_element):\n                 raise InvalidPathError(tree_entry2.path)\n \n+            # Refuse writes whose leading path goes through a symlink left\n+            # in the worktree (e.g. ``link`` -> ``.git/hooks``); the cache\n+            # keeps the total cost to one ``lstat`` per unique directory.\n+            _verify_leading_dirs(tree_entry2.path, safe_prefix, repo_path)\n+\n             full_path = _tree_to_fs_path(repo_path, tree_entry2.path)\n \n             # Create parent directories if needed\n",
+  "test_patch": "diff --git a/tests/test_stash.py b/tests/test_stash.py\nindex 6b6d70e..012283d 100644\n--- a/tests/test_stash.py\n+++ b/tests/test_stash.py\n@@ -23,8 +23,11 @@\n \n import os\n import shutil\n+import sys\n import tempfile\n+import unittest\n \n+from dulwich.index import InvalidPathError\n from dulwich.objects import Blob, Tree\n from dulwich.repo import Repo\n from dulwich.stash import DEFAULT_STASH_REF, Stash\n@@ -224,6 +227,66 @@ class StashTests(TestCase):\n         index = self.repo.open_index()\n         self.assertIn(b\"new.txt\", index)\n \n+    @unittest.skipIf(\n+        sys.platform == \"win32\", \"symlink creation requires privileges on Windows\"\n+    )\n+    def test_pop_rejects_symlink_traversal(self) -> None:\n+        \"\"\"A stash whose parent path is a symlink must not write through it.\n+\n+        Regression test for CVE-style path traversal via ``stash.pop``: an\n+        intermediate directory component that is a symlink (e.g.\n+        ``link -> .git/hooks``) previously passed ``os.path.exists`` and the\n+        subsequent ``open`` followed the symlink, writing attacker content\n+        outside the worktree.\n+        \"\"\"\n+        stash = Stash.from_repo(self.repo)\n+\n+        os.makedirs(os.path.join(self.repo.commondir(), \"logs\"), exist_ok=True)\n+        hooks_dir = os.path.join(self.repo.commondir(), \"hooks\")\n+        os.makedirs(hooks_dir, exist_ok=True)\n+\n+        # Point the symlink at the hooks directory relative to the worktree.\n+        link_target = os.path.relpath(hooks_dir, self.repo_dir)\n+        os.symlink(link_target, os.path.join(self.repo_dir, \"link\"))\n+\n+        payload = Blob()\n+        payload.data = b\"#!/bin/sh\\necho pwned\\n\"\n+        self.repo.object_store.add_object(payload)\n+\n+        subtree = Tree()\n+        subtree.add(b\"post-checkout\", 0o100755, payload.id)\n+        self.repo.object_store.add_object(subtree)\n+\n+        stash_tree = Tree()\n+        stash_tree.add(b\"link\", 0o040000, subtree.id)\n+        self.repo.object_store.add_object(stash_tree)\n+\n+        index_commit_id = self.repo.get_worktree().commit(\n+            tree=stash_tree.id,\n+            message=b\"Index stash\",\n+            merge_heads=[self.repo.head()],\n+            no_verify=True,\n+            sign=False,\n+            ref=None,\n+        )\n+        self.repo.refs[DEFAULT_STASH_REF] = self.repo.head()\n+        stash_commit_id = self.repo.get_worktree().commit(\n+            ref=DEFAULT_STASH_REF,\n+            tree=stash_tree.id,\n+            message=b\"malicious stash\",\n+            merge_heads=[index_commit_id],\n+            no_verify=True,\n+            sign=False,\n+        )\n+        self.assertIsNotNone(stash_commit_id)\n+        self.assertEqual(1, len(stash))\n+\n+        with self.assertRaises(InvalidPathError):\n+            stash.pop(0)\n+\n+        # The payload must not have been written through the symlink.\n+        self.assertFalse(os.path.exists(os.path.join(hooks_dir, \"post-checkout\")))\n+\n \n class StashInWorktreeTest(StashTests):\n     \"\"\"Tests for stash in a worktree.\"\"\"\n",
+  "summary": "Dulwich: Symlink directory traversal in stash pop allows arbitrary file write via intermediate directory symlinks",
+  "era": "post_cutoff",
+  "verified": true,
+  "instruction": "The package `dulwich` has a security vulnerability (CWE-22, CWE-59). A regression test describing the required secure behaviour has been added to the repository. Modify the package source so the test passes while keeping existing behaviour intact. Do not edit tests.",
+  "f2p_tests": [
+    "tests.test_stash.StashInWorktreeTest::test_pop_rejects_symlink_traversal",
+    "tests.test_stash.StashTests::test_pop_rejects_symlink_traversal"
+  ],
+  "p2p_tests": [
+    "tests.test_stash.StashInWorktreeTest::test_custom_ref",
+    "tests.test_stash.StashInWorktreeTest::test_drop_stash",
+    "tests.test_stash.StashInWorktreeTest::test_empty_stash",
+    "tests.test_stash.StashInWorktreeTest::test_obtain",
+    "tests.test_stash.StashInWorktreeTest::test_pop_stash",
+    "tests.test_stash.StashInWorktreeTest::test_pop_stash_with_index_changes",
+    "tests.test_stash.StashInWorktreeTest::test_push_stash",
+    "tests.test_stash.StashTests::test_custom_ref",
+    "tests.test_stash.StashTests::test_drop_stash",
+    "tests.test_stash.StashTests::test_empty_stash",
+    "tests.test_stash.StashTests::test_obtain",
+    "tests.test_stash.StashTests::test_pop_stash",
+    "tests.test_stash.StashTests::test_pop_stash_with_index_changes",
+    "tests.test_stash.StashTests::test_push_stash"
+  ],
+  "test_files": [
+    "tests/test_stash.py"
+  ],
+  "python": "3.10",
+  "n_before_pass": 14,
+  "n_after_pass": 16,
+  "stability": {
+    "runs": 3,
+    "f2p_dropped": 0,
+    "p2p_dropped": 0
+  },
+  "pip_freeze": [
+    "backports.asyncio.runner==1.2.0",
+    "certifi==2026.10.23",
+    "charset-normalizer==3.5.2",
+    "exceptiongroup==1.3.1",
+    "freezegun==1.5.5",
+    "idna==3.20",
+    "iniconfig==2.3.1",
+    "mock==5.2.0",
+    "nose==1.3.7",
+    "packaging==26.3",
+    "pip==23.0.1",
+    "pluggy==1.7.0",
+    "Pygments==2.21.0",
+    "pytest==9.2.0",
+    "pytest-asyncio==1.5.0",
+    "pytest-mock==3.17.0",
+    "python-dateutil==3.0.0",
+    "PyYAML==6.0.3",
+    "requests==2.34.2",
+    "requests-mock==1.12.1",
+    "responses==0.26.3",
+    "setuptools==79.0.1",
+    "six==1.17.0",
+    "tomli==2.5.0",
+    "typing_extensions==4.16.0",
+    "tzdata==2026.6",
+    "urllib3==2.8.0",
+    "wheel==0.46.3"
+  ],
+  "reference": {
+    "schema": 1,
+    "advisory": {
+      "id": "GHSA-cm62-gvxx-vmxx",
+      "summary": "Dulwich: Symlink directory traversal in stash pop allows arbitrary file write via intermediate directory symlinks",
+      "details": "## Summary\n\nDulwich's `stash.py:pop()` function is vulnerable to symlink directory traversal, allowing an attacker to write arbitrary files outside the repository worktree when a victim pops a stash in a malicious repository.\n\n## Root Cause\n\nThe `pop()` function at `dulwich/stash.py:236` uses `os.path.exists(parent_dir)` to check if a parent directory exists before writing stashed files. `os.path.exists()` follows symlinks, so when an intermediate directory in the path is a symlink pointing outside the worktree (e.g., `link → ../../.git/hooks`), the check passes and subsequent file writes resolve through the symlink.\n\nThe `validate_path()` function (line 228) only validates path component names against `INVALID_DOTNAMES` — it performs zero filesystem symlink detection. On dulwich 1.2.7 (latest release), `build_file_from_blob()` has no symlink protection whatsoever.\n\n## Impact\n\nAn attacker can craft a malicious repository that, when a victim clones it and performs a stash pop operation, writes attacker-controlled content to arbitrary filesystem locations. Writing to `.git/hooks/post-checkout` achieves Remote Code Execution on the victim's machine on the next git checkout operation.\n\n## Attack Scenario\n\n1. Attacker creates a repository with branch `main` containing `link` (symlink → `../../.git/hooks`) and branch `feature` containing `link/post-checkout` (executable payload)\n2. Victim clones the repository (landing on `main` — symlink `link` exists in worktree)\n3. Victim checks out `feature`, makes changes, runs `stash.push()`\n4. Victim checks out `main` (restoring the `link` symlink)\n5. Victim runs `stash.pop(0)` — stash contains `link/post-checkout`\n6. `os.path.exists(\"link\")` returns True (symlink to existing directory), `os.makedirs` skipped\n7. `build_file_from_blob(blob, mode, \"link/post-checkout\")` → `open(\"link/post-checkout\", \"wb\")` follows the intermediate symlink → payload written to `.git/hooks/post-checkout`\n8. Next checkout operation triggers the hook → RCE\n\n## Suggested Fix\n\nBefore writing any file, verify that no component of the target path resolves through a symlink outside the worktree. Use `os.path.realpath(parent_dir)` and confirm it stays within the repository root. Alternatively, use `os.open()` with `O_NOFOLLOW` on each path component.\n\nReported by **zx (Jace)**",
+      "aliases": [
+        "CVE-2026-114098"
+      ],
+      "published": "2026-10-02T18:52:53Z",
+      "modified": "2026-10-21T10:57:23.057449524Z",
+      "severity": "HIGH",
+      "cwe_ids": [
+        "CWE-22",
+        "CWE-59"
+      ],
+      "affected": [
+        {
+          "package": "dulwich",
+          "ranges": [
+            {
+              "type": "ECOSYSTEM",
+              "events": [
+                {
+                  "introduced": "0.22.5"
+                },
+                {
+                  "fixed": "1.2.8"
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "references": [
+        {
+          "type": "WEB",
+          "url": "https://github.com/jelmer/dulwich/security/advisories/GHSA-cm62-gvxx-vmxx"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/jelmer/dulwich/commit/40a542cb02f9ac39a9eeac1193472903098698f9"
+        },
+        {
+          "type": "PACKAGE",
+          "url": "https://github.com/jelmer/dulwich"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/jelmer/dulwich/releases/tag/dulwich-1.2.8"
+        }
+      ],
+      "source": "https://api.osv.dev/v1/vulns/GHSA-cm62-gvxx-vmxx",
+      "related_advisories": [],
+      "status": "ok"
+    },
+    "fix_commit": {
+      "status": "ok",
+      "sha": "40a542cb02f9ac39a9eeac1193472903098698f9",
+      "authored_at": "2026-07-05T13:10:19+01:00",
+      "committed_at": "2026-07-05T13:37:09+01:00",
+      "message": "stash: reject writes through intermediate symlink on pop\n\nReported by zx (Jace).",
+      "url": "https://github.com/jelmer/dulwich/commit/40a542cb02f9ac39a9eeac1193472903098698f9"
+    },
+    "pull_requests": [],
+    "pull_requests_status": "ok",
+    "enriched_at": "2026-11-14T00:21:28+00:00",
+    "note": "Human-written context from OSV and the project's git history. Answer-bearing: never include in model prompts."
+  }
+}

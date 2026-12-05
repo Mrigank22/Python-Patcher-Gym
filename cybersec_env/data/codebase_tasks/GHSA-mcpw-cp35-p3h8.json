@@ -1,0 +1,284 @@
+{
+  "id": "GHSA-mcpw-cp35-p3h8",
+  "aliases": [
+    "CVE-2019-15753",
+    "PYSEC-2026-440"
+  ],
+  "cwes": [
+    "CWE-770"
+  ],
+  "severity": "CRITICAL",
+  "package": "os-vif",
+  "repo": {
+    "owner": "openstack",
+    "name": "os-vif",
+    "url": "https://github.com/openstack/os-vif"
+  },
+  "base_commit": "719a8fd9bcd4dceda53e25bc16a1685583cb046b",
+  "fix_commit": "655c83d706f5de8a8cf23430782e065219297aef",
+  "python_requires": "",
+  "changed_source_files": [
+    "os_vif/internal/ip/ip_command.py",
+    "os_vif/internal/ip/linux/impl_pyroute2.py",
+    "vif_plug_ovs/linux_net.py"
+  ],
+  "changed_test_files": [
+    "os_vif/tests/functional/internal/command/ip/test_impl_pyroute2.py",
+    "os_vif/tests/unit/internal/ip/linux/test_impl_pyroute2.py",
+    "vif_plug_ovs/tests/unit/test_linux_net.py"
+  ],
+  "source_patch": "diff --git a/os_vif/internal/ip/ip_command.py b/os_vif/internal/ip/ip_command.py\nindex 01ba5f9..d7a1dbf 100644\n--- a/os_vif/internal/ip/ip_command.py\n+++ b/os_vif/internal/ip/ip_command.py\n@@ -39,7 +39,7 @@ class IpCommand(object):\n \n     @abc.abstractmethod\n     def add(self, device, dev_type, check_exit_code=None, peer=None, link=None,\n-            vlan_id=None):\n+            vlan_id=None, ageing=None):\n         \"\"\"Method to add an interface.\n \n         :param   device: A network device (string)\n@@ -50,6 +50,8 @@ class IpCommand(object):\n         :param   link: String root network interface name, 'device' will be a\n                        VLAN tagged virtual interface\n         :param   vlan_id: Integer VLAN ID for VLAN devices\n+        :param   ageing: integer value in seconds before learned\n+                         mac addresses are forgotten.\n         :return: status of the command execution\n         \"\"\"\n \ndiff --git a/os_vif/internal/ip/linux/impl_pyroute2.py b/os_vif/internal/ip/linux/impl_pyroute2.py\nindex 2745223..da9e849 100644\n--- a/os_vif/internal/ip/linux/impl_pyroute2.py\n+++ b/os_vif/internal/ip/linux/impl_pyroute2.py\n@@ -67,7 +67,7 @@ class PyRoute2(ip_command.IpCommand):\n             return self._ip_link(ip, 'set', check_exit_code, **args)\n \n     def add(self, device, dev_type, check_exit_code=None, peer=None, link=None,\n-            vlan_id=None):\n+            vlan_id=None, ageing=None):\n         check_exit_code = check_exit_code or []\n         with iproute.IPRoute() as ip:\n             args = {'ifname': device,\n@@ -86,10 +86,18 @@ class PyRoute2(ip_command.IpCommand):\n                 # in the bridge_data class located in the\n                 # pyroute2.netlink.rtnl.ifinfmsg module for mode details\n                 # https://github.com/svinota/pyroute2/blob/3ba9cdde34b2346ef8c2f8ba17cef5dbeb4c6d52/pyroute2/netlink/rtnl/ifinfmsg/__init__.py#L776-L820\n-                args['IFLA_BR_AGEING_TIME'] = 0  # disable mac learning ageing\n                 args['IFLA_BR_FORWARD_DELAY'] = 0  # set no delay\n                 args['IFLA_BR_STP_STATE'] = 0  # disable spanning tree\n                 args['IFLA_BR_MCAST_SNOOPING'] = 0  # disable snooping\n+                # NOTE(sean-k-mooney): we conditionally enable mac ageing as\n+                # this code is shared between the ovs and linux bridge\n+                # plugins. For linux bridge we want to allow the default\n+                # ageing of 300 seconds, whereas for ovs with the ip-tables\n+                # firewall we want to disable ageing. None was chosen as\n+                # the default value of ageing to allow the caller to determine\n+                # what policy to use and keep this code generic.\n+                if ageing is not None:\n+                    args['IFLA_BR_AGEING_TIME'] = ageing\n             else:\n                 raise exception.NetworkInterfaceTypeNotDefined(type=dev_type)\n \ndiff --git a/vif_plug_ovs/linux_net.py b/vif_plug_ovs/linux_net.py\nindex e83fcdd..20baab3 100644\n--- a/vif_plug_ovs/linux_net.py\n+++ b/vif_plug_ovs/linux_net.py\n@@ -129,7 +129,10 @@ def _arp_filtering(bridge):\n @privsep.vif_plug.entrypoint\n def ensure_bridge(bridge):\n     if not ip_lib.exists(bridge):\n-        ip_lib.add(bridge, 'bridge')\n+        # NOTE(sean-k-mooney): we set mac ageing to 0 to disable mac ageing\n+        # on the hybrid plug bridge to avoid packet loss during live\n+        # migration. This avoids bug #1715317 and related bug #1414559\n+        ip_lib.add(bridge, 'bridge', ageing=0)\n     _disable_ipv6(bridge)\n     _arp_filtering(bridge)\n     # we bring up the bridge to allow it to switch packets\n",
+  "test_patch": "diff --git a/os_vif/tests/functional/internal/command/ip/test_impl_pyroute2.py b/os_vif/tests/functional/internal/command/ip/test_impl_pyroute2.py\nindex 5cf6e3f..fdefc42 100644\n--- a/os_vif/tests/functional/internal/command/ip/test_impl_pyroute2.py\n+++ b/os_vif/tests/functional/internal/command/ip/test_impl_pyroute2.py\n@@ -213,6 +213,28 @@ class TestIpCommand(ShellIpCommands, base.BaseFunctionalTestCase):\n         _ip_cmd_add(device, 'bridge')\n         self.assertTrue(self.exist_device(device))\n         base_path = \"/sys/class/net/test_dev_11/bridge/%s\"\n+        with open(base_path % \"forward_delay\", \"r\") as f:\n+            self.assertEqual(\"0\", f.readline().rstrip('\\n'))\n+        with open(base_path % \"stp_state\", \"r\") as f:\n+            self.assertEqual(\"0\", f.readline().rstrip('\\n'))\n+        with open(base_path % \"multicast_snooping\", \"r\") as f:\n+            self.assertEqual(\"0\", f.readline().rstrip('\\n'))\n+        with open(base_path % \"ageing_time\", \"r\") as f:\n+            value = int(f.readline().rstrip('\\n'))\n+            # NOTE(sean-k-mooney): IEEE 8021-Q recommends that the default\n+            # ageing should be 300 and the linux kernel defaults to 300\n+            # via an unconditional define. As such we expect this to be\n+            # 300 however since services like network-manager could change\n+            # the default on bridge creation we check that if it is not 300\n+            # then the value should not be 0.\n+            self.assertTrue(300 == value or value != 0)\n+\n+    def test_add_bridge_with_mac_ageing_0(self):\n+        device = \"test_dev_12\"\n+        self.addCleanup(self.del_device, device)\n+        _ip_cmd_add(device, 'bridge', ageing=0)\n+        self.assertTrue(self.exist_device(device))\n+        base_path = \"/sys/class/net/test_dev_12/bridge/%s\"\n         with open(base_path % \"forward_delay\", \"r\") as f:\n             self.assertEqual(\"0\", f.readline().rstrip('\\n'))\n         with open(base_path % \"stp_state\", \"r\") as f:\n@@ -223,8 +245,8 @@ class TestIpCommand(ShellIpCommands, base.BaseFunctionalTestCase):\n             self.assertEqual(\"0\", f.readline().rstrip('\\n'))\n \n     def test_add_port_to_bridge(self):\n-        device = \"test_dev_12\"\n-        bridge = \"test_dev_13\"\n+        device = \"test_dev_13\"\n+        bridge = \"test_dev_14\"\n         self.addCleanup(self.del_device, device)\n         self.addCleanup(self.del_device, bridge)\n         self.add_device(device, 'dummy')\ndiff --git a/os_vif/tests/unit/internal/ip/linux/test_impl_pyroute2.py b/os_vif/tests/unit/internal/ip/linux/test_impl_pyroute2.py\nindex 9066c36..603afac 100644\n--- a/os_vif/tests/unit/internal/ip/linux/test_impl_pyroute2.py\n+++ b/os_vif/tests/unit/internal/ip/linux/test_impl_pyroute2.py\n@@ -95,6 +95,15 @@ class TestIpCommand(base.TestCase):\n \n     def test_add_bridge(self):\n         self.ip.add(self.DEVICE, self.TYPE_BRIDGE)\n+        args = {'ifname': self.DEVICE,\n+                'kind': self.TYPE_BRIDGE,\n+                'IFLA_BR_FORWARD_DELAY': 0,\n+                'IFLA_BR_STP_STATE': 0,\n+                'IFLA_BR_MCAST_SNOOPING': 0}\n+        self.ip_link.assert_called_once_with('add', **args)\n+\n+    def test_add_bridge_with_ageing(self):\n+        self.ip.add(self.DEVICE, self.TYPE_BRIDGE, ageing=0)\n         args = {'ifname': self.DEVICE,\n                 'kind': self.TYPE_BRIDGE,\n                 'IFLA_BR_AGEING_TIME': 0,\ndiff --git a/vif_plug_ovs/tests/unit/test_linux_net.py b/vif_plug_ovs/tests/unit/test_linux_net.py\nindex c422783..4eaa1f7 100644\n--- a/vif_plug_ovs/tests/unit/test_linux_net.py\n+++ b/vif_plug_ovs/tests/unit/test_linux_net.py\n@@ -41,7 +41,7 @@ class LinuxNetTest(testtools.TestCase):\n         linux_net.ensure_bridge(\"br0\")\n \n         mock_dev_exists.assert_called_once_with(\"br0\")\n-        mock_add.assert_called_once_with(\"br0\", \"bridge\")\n+        mock_add.assert_called_once_with(\"br0\", \"bridge\", ageing=0)\n         mock_disable_ipv6.assert_called_once_with(\"br0\")\n         mock_set_state.assert_called_once_with(\"br0\", \"up\")\n         mock_arp_filtering.assert_called_once_with(\"br0\")\n",
+  "summary": "OpenStack os-vif Ageing time of 0 disables linuxbridge MAC learning",
+  "era": "recent",
+  "verified": true,
+  "instruction": "The package `os-vif` has a security vulnerability (CWE-770). A regression test describing the required secure behaviour has been added to the repository. Modify the package source so the test passes while keeping existing behaviour intact. Do not edit tests.",
+  "f2p_tests": [
+    "vif_plug_ovs.tests.unit.test_linux_net.LinuxNetTest::test_ensure_bridge"
+  ],
+  "p2p_tests": [
+    "vif_plug_ovs.tests.unit.test_linux_net.LinuxNetTest::test__arp_filtering",
+    "vif_plug_ovs.tests.unit.test_linux_net.LinuxNetTest::test__disable_ipv6",
+    "vif_plug_ovs.tests.unit.test_linux_net.LinuxNetTest::test_add_bridge_port",
+    "vif_plug_ovs.tests.unit.test_linux_net.LinuxNetTest::test_delete_bridge_exists",
+    "vif_plug_ovs.tests.unit.test_linux_net.LinuxNetTest::test_delete_bridge_none",
+    "vif_plug_ovs.tests.unit.test_linux_net.LinuxNetTest::test_delete_interface_not_present",
+    "vif_plug_ovs.tests.unit.test_linux_net.LinuxNetTest::test_ensure_bridge_exists",
+    "vif_plug_ovs.tests.unit.test_linux_net.LinuxNetTest::test_get_ifname_by_pci_address_exception",
+    "vif_plug_ovs.tests.unit.test_linux_net.LinuxNetTest::test_get_representor_port",
+    "vif_plug_ovs.tests.unit.test_linux_net.LinuxNetTest::test_get_representor_port_2_pfs",
+    "vif_plug_ovs.tests.unit.test_linux_net.LinuxNetTest::test_get_representor_port_exception_io_error",
+    "vif_plug_ovs.tests.unit.test_linux_net.LinuxNetTest::test_get_representor_port_exception_value_error",
+    "vif_plug_ovs.tests.unit.test_linux_net.LinuxNetTest::test_get_representor_port_not_found",
+    "vif_plug_ovs.tests.unit.test_linux_net.LinuxNetTest::test_get_vf_num_by_pci_address_exception",
+    "vif_plug_ovs.tests.unit.test_linux_net.LinuxNetTest::test_is_switchdev_empty",
+    "vif_plug_ovs.tests.unit.test_linux_net.LinuxNetTest::test_is_switchdev_ioerror",
+    "vif_plug_ovs.tests.unit.test_linux_net.LinuxNetTest::test_is_switchdev_positive",
+    "vif_plug_ovs.tests.unit.test_linux_net.LinuxNetTest::test_parse_pf_number",
+    "vif_plug_ovs.tests.unit.test_linux_net.LinuxNetTest::test_parse_vf_number",
+    "vif_plug_ovs.tests.unit.test_linux_net.LinuxNetTest::test_physical_function_inferface_name",
+    "vif_plug_ovs.tests.unit.test_linux_net.LinuxNetTest::test_physical_function_inferface_name_with_switchdev",
+    "vif_plug_ovs.tests.unit.test_linux_net.LinuxNetTest::test_vf_number_found",
+    "vif_plug_ovs.tests.unit.test_linux_net.LinuxNetTest::test_vf_number_not_found"
+  ],
+  "test_files": [
+    "os_vif/tests/functional/internal/command/ip/test_impl_pyroute2.py",
+    "os_vif/tests/unit/internal/ip/linux/test_impl_pyroute2.py",
+    "vif_plug_ovs/tests/unit/test_linux_net.py"
+  ],
+  "python": "3.11",
+  "n_before_pass": 23,
+  "n_after_pass": 24,
+  "stability": {
+    "runs": 3,
+    "f2p_dropped": 0,
+    "p2p_dropped": 0
+  },
+  "pip_freeze": [
+    "amqp==5.4.1",
+    "autopage==0.6.0",
+    "bcrypt==5.0.0",
+    "cachetools==7.2.5",
+    "certifi==2026.10.23",
+    "cffi==2.1.1",
+    "charset-normalizer==3.5.2",
+    "cliff==4.17.0",
+    "cmd2==4.3.1",
+    "coverage==7.17.0",
+    "debtcollector==3.1.0",
+    "dnspython==2.9.0",
+    "eventlet==0.41.3",
+    "fasteners==0.20",
+    "fixtures==4.3.2",
+    "flake8==2.6.2",
+    "freezegun==1.5.5",
+    "futurist==3.5.0",
+    "greenlet==3.5.6",
+    "hacking==1.1.0",
+    "idna==3.20",
+    "iniconfig==2.3.1",
+    "iso8601==2.1.0",
+    "Jinja2==3.1.6",
+    "kombu==5.6.2",
+    "markdown-it-py==4.2.0",
+    "MarkupSafe==3.0.4",
+    "mccabe==0.5.3",
+    "mdurl==0.1.2",
+    "mock==5.2.0",
+    "msgpack==1.2.3",
+    "netaddr==1.3.0",
+    "nose==1.3.7",
+    "oslo.concurrency==7.6.1",
+    "oslo.config==10.7.0",
+    "oslo.context==6.5.0",
+    "oslo.i18n==6.9.0",
+    "oslo.log==8.3.2",
+    "oslo.messaging==18.3.1",
+    "oslo.metrics==0.17.0",
+    "oslo.middleware==8.2.0",
+    "oslo.privsep==3.12.0",
+    "oslo.serialization==5.11.0",
+    "oslo.service==4.8.0",
+    "oslo.utils==10.2.0",
+    "oslo.versionedobjects==3.12.0",
+    "oslotest==6.1.1",
+    "ovs==4.0.0",
+    "ovsdbapp==3.0.0",
+    "packaging==26.3",
+    "Paste==3.10.1",
+    "PasteDeploy==3.1.0",
+    "pbr==7.1.3",
+    "pip==24.0",
+    "pluggy==1.7.0",
+    "prettytable==3.18.0",
+    "prometheus_client==0.26.0",
+    "prompt_toolkit==3.0.53",
+    "psutil==7.2.2",
+    "pycodestyle==2.0.0",
+    "pycparser==3.12",
+    "pyflakes==1.2.3",
+    "Pygments==2.21.0",
+    "pyparsing==3.3.3",
+    "pyperclip==1.11.0",
+    "pyroute2==0.9.7",
+    "pytest==9.1.1",
+    "pytest-asyncio==1.4.0",
+    "pytest-mock==3.17.0",
+    "python-dateutil==3.0.0",
+    "python-subunit==1.4.6",
+    "PyYAML==6.0.3",
+    "repoze-lru==0.8",
+    "requests==2.34.2",
+    "requests-mock==1.12.1",
+    "responses==0.26.3",
+    "rfc3986==2.0.0",
+    "rich==15.0.0",
+    "rich-argparse==1.8.0",
+    "Routes==2.5.1",
+    "setuptools==79.0.1",
+    "six==1.17.0",
+    "sortedcontainers==2.4.0",
+    "statsd==4.0.1",
+    "stestr==4.2.1",
+    "stevedore==5.9.1",
+    "testrepository==0.0.22",
+    "testscenarios==0.7.0",
+    "testtools==2.9.1",
+    "tomlkit==0.15.2",
+    "typing_extensions==4.16.0",
+    "tzdata==2026.5",
+    "urllib3==2.8.0",
+    "vine==5.1.0",
+    "voluptuous==0.16.0",
+    "wcwidth==0.9.4",
+    "WebOb==1.8.11",
+    "wheel==0.46.3",
+    "wrapt==2.5.1",
+    "yappi==1.7.6"
+  ],
+  "reference": {
+    "schema": 1,
+    "advisory": {
+      "id": "GHSA-mcpw-cp35-p3h8",
+      "summary": "OpenStack os-vif Ageing time of 0 disables linuxbridge MAC learning",
+      "details": "In OpenStack os-vif 1.15.x before 1.15.2, and 1.16.0, a hard-coded MAC aging time of 0 disables MAC learning in linuxbridge, forcing obligatory Ethernet flooding of non-local destinations, which both impedes network performance and allows users to possibly view the content of packets for instances belonging to other tenants sharing the same network. Only deployments using the linuxbridge backend are affected. This occurs in PyRoute2.add() in `internal/command/ip/linux/impl_pyroute2.py`.",
+      "aliases": [
+        "CVE-2019-15753",
+        "PYSEC-2026-440"
+      ],
+      "published": "2022-05-24T16:55:04Z",
+      "modified": "2026-06-29T12:26:33.685166928Z",
+      "severity": "CRITICAL",
+      "cwe_ids": [
+        "CWE-770"
+      ],
+      "affected": [
+        {
+          "package": "os-vif",
+          "ranges": [
+            {
+              "type": "ECOSYSTEM",
+              "events": [
+                {
+                  "introduced": "1.15.0"
+                },
+                {
+                  "fixed": "1.15.2"
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "package": "os-vif",
+          "ranges": [
+            {
+              "type": "ECOSYSTEM",
+              "events": [
+                {
+                  "introduced": "1.16.0"
+                },
+                {
+                  "fixed": "1.17.0"
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "references": [
+        {
+          "type": "ADVISORY",
+          "url": "https://nvd.nist.gov/vuln/detail/CVE-2019-15753"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/openstack/os-vif/commit/655c83d706f5de8a8cf23430782e065219297aef"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/openstack/os-vif/commit/ec9d5430300c908ea9a1c64151eee7af522a44e7"
+        },
+        {
+          "type": "PACKAGE",
+          "url": "https://github.com/openstack/os-vif"
+        },
+        {
+          "type": "WEB",
+          "url": "https://launchpad.net/bugs/1837252"
+        },
+        {
+          "type": "WEB",
+          "url": "https://review.opendev.org/672834"
+        },
+        {
+          "type": "WEB",
+          "url": "https://review.opendev.org/678098"
+        },
+        {
+          "type": "WEB",
+          "url": "https://security.openstack.org/ossa/OSSA-2019-004.html"
+        },
+        {
+          "type": "WEB",
+          "url": "http://www.openwall.com/lists/oss-security/2019/08/29/2"
+        }
+      ],
+      "source": "https://api.osv.dev/v1/vulns/GHSA-mcpw-cp35-p3h8",
+      "related_advisories": [],
+      "status": "ok"
+    },
+    "fix_commit": {
+      "status": "ok",
+      "sha": "655c83d706f5de8a8cf23430782e065219297aef",
+      "authored_at": "2019-07-25T22:16:42Z",
+      "committed_at": "2019-08-07T18:54:47+01:00",
+      "message": "only disable mac ageing for ovs hybrid plug\n\nThe mac ageing configuration on linux bridges is now\nconditional and caller controlled. By default mac ageing\nis unspecified and will use the kernel's default of 300\nseconds. For ovs with hybrid plug we override this to\n0 to prevent packet loss issue during some migration\nedgecases. This change reverts disabling mac ageing\nfor the linux bridge plugin which was accidentally\nintroduced during the brctl removal via inheriting the\novs plugin's default behavior when the bridge create\ncode became shared.\n\nChange-Id: I95612352de6cdb47de98eb80c208dd1a74499d41\nCloses-bug: #1837252",
+      "url": "https://github.com/openstack/os-vif/commit/655c83d706f5de8a8cf23430782e065219297aef"
+    },
+    "pull_requests": [],
+    "pull_requests_status": "ok",
+    "enriched_at": "2026-10-25T13:21:38+00:00",
+    "note": "Human-written context from OSV and the project's git history. Answer-bearing: never include in model prompts."
+  }
+}

@@ -1,0 +1,180 @@
+{
+  "id": "PYSEC-2026-3432",
+  "aliases": [
+    "CVE-2026-26331",
+    "GHSA-g3gw-q23r-pgqm"
+  ],
+  "cwes": [
+    "unknown"
+  ],
+  "severity": "CVSS:3.1/AV:N/AC:L/PR:N/UI:R/S:U/C:H/I:H/A:H",
+  "package": "yt-dlp",
+  "repo": {
+    "owner": "yt-dlp",
+    "name": "yt-dlp",
+    "url": "https://github.com/yt-dlp/yt-dlp"
+  },
+  "base_commit": "c105461647315f7f479091194944713b392ca729",
+  "fix_commit": "1fbbe29b99dc61375bf6d786f824d9fcf6ea9c1a",
+  "python_requires": ">=3.10",
+  "changed_source_files": [
+    "yt_dlp/extractor/common.py",
+    "yt_dlp/extractor/getcourseru.py",
+    "yt_dlp/extractor/pornhub.py",
+    "yt_dlp/extractor/teachable.py"
+  ],
+  "changed_test_files": [
+    "test/test_InfoExtractor.py"
+  ],
+  "source_patch": "diff --git a/yt_dlp/extractor/common.py b/yt_dlp/extractor/common.py\nindex 70f1433..24e6d38 100644\n--- a/yt_dlp/extractor/common.py\n+++ b/yt_dlp/extractor/common.py\n@@ -661,9 +661,11 @@ class InfoExtractor:\n         if not self._ready:\n             self._initialize_pre_login()\n             if self.supports_login():\n-                username, password = self._get_login_info()\n-                if username:\n-                    self._perform_login(username, password)\n+                # try login only if it would actually do anything\n+                if type(self)._perform_login is not InfoExtractor._perform_login:\n+                    username, password = self._get_login_info()\n+                    if username:\n+                        self._perform_login(username, password)\n             elif self.get_param('username') and False not in (self.IE_DESC, self._NETRC_MACHINE):\n                 self.report_warning(f'Login with password is not supported for this website. {self._login_hint(\"cookies\")}')\n             self._real_initialize()\n@@ -1385,6 +1387,11 @@ class InfoExtractor:\n \n     def _get_netrc_login_info(self, netrc_machine=None):\n         netrc_machine = netrc_machine or self._NETRC_MACHINE\n+        if not netrc_machine:\n+            raise ExtractorError(f'Missing netrc_machine and {type(self).__name__}._NETRC_MACHINE')\n+        ALLOWED = 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.-_'\n+        if netrc_machine.startswith(('-', '_')) or not all(c in ALLOWED for c in netrc_machine):\n+            raise ExtractorError(f'Invalid netrc machine: {netrc_machine!r}', expected=True)\n \n         cmd = self.get_param('netrc_cmd')\n         if cmd:\ndiff --git a/yt_dlp/extractor/getcourseru.py b/yt_dlp/extractor/getcourseru.py\nindex 2d923cf..e2b3a7d 100644\n--- a/yt_dlp/extractor/getcourseru.py\n+++ b/yt_dlp/extractor/getcourseru.py\n@@ -59,7 +59,7 @@ class GetCourseRuIE(InfoExtractor):\n         'marafon.mani-beauty.com',\n         'on.psbook.ru',\n     ]\n-    _BASE_URL_RE = rf'https?://(?:(?!player02\\.)[^.]+\\.getcourse\\.(?:ru|io)|{\"|\".join(map(re.escape, _DOMAINS))})'\n+    _BASE_URL_RE = rf'https?://(?:(?!player02\\.)[a-zA-Z0-9-]+\\.getcourse\\.(?:ru|io)|{\"|\".join(map(re.escape, _DOMAINS))})'\n     _VALID_URL = [\n         rf'{_BASE_URL_RE}/(?!pl/|teach/)(?P<id>[^?#]+)',\n         rf'{_BASE_URL_RE}/(?:pl/)?teach/control/lesson/view\\?(?:[^#]+&)?id=(?P<id>\\d+)',\ndiff --git a/yt_dlp/extractor/pornhub.py b/yt_dlp/extractor/pornhub.py\nindex 5144f14..3fc802e 100644\n--- a/yt_dlp/extractor/pornhub.py\n+++ b/yt_dlp/extractor/pornhub.py\n@@ -128,7 +128,7 @@ class PornHubIE(PornHubBaseIE):\n     _VALID_URL = rf'''(?x)\n                     https?://\n                         (?:\n-                            (?:[^/]+\\.)?\n+                            (?:[a-zA-Z0-9.-]+\\.)?\n                             {PornHubBaseIE._PORNHUB_HOST_RE}\n                             /(?:(?:view_video\\.php|video/show)\\?viewkey=|embed/)|\n                             (?:www\\.)?thumbzilla\\.com/video/\n@@ -534,7 +534,7 @@ class PornHubPlaylistBaseIE(PornHubBaseIE):\n \n \n class PornHubUserIE(PornHubPlaylistBaseIE):\n-    _VALID_URL = rf'(?P<url>https?://(?:[^/]+\\.)?{PornHubBaseIE._PORNHUB_HOST_RE}/(?:(?:user|channel)s|model|pornstar)/(?P<id>[^/?#&]+))(?:[?#&]|/(?!videos)|$)'\n+    _VALID_URL = rf'(?P<url>https?://(?:[a-zA-Z0-9.-]+\\.)?{PornHubBaseIE._PORNHUB_HOST_RE}/(?:(?:user|channel)s|model|pornstar)/(?P<id>[^/?#&]+))(?:[?#&]|/(?!videos)|$)'\n     _TESTS = [{\n         'url': 'https://www.pornhub.com/model/zoe_ph',\n         'playlist_mincount': 118,\ndiff --git a/yt_dlp/extractor/teachable.py b/yt_dlp/extractor/teachable.py\nindex 0d39be6..5be247a 100644\n--- a/yt_dlp/extractor/teachable.py\n+++ b/yt_dlp/extractor/teachable.py\n@@ -102,7 +102,7 @@ class TeachableIE(TeachableBaseIE):\n     _WORKING = False\n     _VALID_URL = r'''(?x)\n                     (?:\n-                        {}https?://(?P<site_t>[^/]+)|\n+                        {}https?://(?P<site_t>[a-zA-Z0-9.-]+)|\n                         https?://(?:www\\.)?(?P<site>{})\n                     )\n                     /courses/[^/]+/lectures/(?P<id>\\d+)\n@@ -211,7 +211,7 @@ class TeachableIE(TeachableBaseIE):\n class TeachableCourseIE(TeachableBaseIE):\n     _VALID_URL = r'''(?x)\n                         (?:\n-                            {}https?://(?P<site_t>[^/]+)|\n+                            {}https?://(?P<site_t>[a-zA-Z0-9.-]+)|\n                             https?://(?:www\\.)?(?P<site>{})\n                         )\n                         /(?:courses|p)/(?:enrolled/)?(?P<id>[^/?#&]+)\n",
+  "test_patch": "diff --git a/test/test_InfoExtractor.py b/test/test_InfoExtractor.py\nindex c15dd8a..f66fdbf 100644\n--- a/test/test_InfoExtractor.py\n+++ b/test/test_InfoExtractor.py\n@@ -76,6 +76,8 @@ class TestInfoExtractor(unittest.TestCase):\n             self.assertEqual(ie._get_netrc_login_info(netrc_machine='empty_pass'), ('user', ''))\n             self.assertEqual(ie._get_netrc_login_info(netrc_machine='both_empty'), ('', ''))\n             self.assertEqual(ie._get_netrc_login_info(netrc_machine='nonexistent'), (None, None))\n+            with self.assertRaises(ExtractorError):\n+                ie._get_netrc_login_info(netrc_machine=';echo rce')\n \n     def test_html_search_regex(self):\n         html = '<p id=\"foo\">Watch this <a href=\"http://www.youtube.com/watch?v=BaW_jenozKc\">video</a></p>'\n",
+  "summary": "yt-dlp: Arbitrary Command Injection when using the `--netrc-cmd` option",
+  "era": "post_cutoff",
+  "verified": true,
+  "instruction": "The package `yt-dlp` has a security vulnerability (unknown). A regression test describing the required secure behaviour has been added to the repository. Modify the package source so the test passes while keeping existing behaviour intact. Do not edit tests.",
+  "f2p_tests": [
+    "test.test_InfoExtractor.TestInfoExtractor::test_get_netrc_login_info"
+  ],
+  "p2p_tests": [
+    "test.test_InfoExtractor.TestInfoExtractor::test_download_json",
+    "test.test_InfoExtractor.TestInfoExtractor::test_extract_jwplayer_data_realworld",
+    "test.test_InfoExtractor.TestInfoExtractor::test_html_search_meta",
+    "test.test_InfoExtractor.TestInfoExtractor::test_html_search_regex",
+    "test.test_InfoExtractor.TestInfoExtractor::test_ie_key",
+    "test.test_InfoExtractor.TestInfoExtractor::test_opengraph",
+    "test.test_InfoExtractor.TestInfoExtractor::test_parse_f4m_formats",
+    "test.test_InfoExtractor.TestInfoExtractor::test_parse_html5_media_entries",
+    "test.test_InfoExtractor.TestInfoExtractor::test_parse_ism_formats",
+    "test.test_InfoExtractor.TestInfoExtractor::test_parse_m3u8_formats",
+    "test.test_InfoExtractor.TestInfoExtractor::test_parse_mpd_formats",
+    "test.test_InfoExtractor.TestInfoExtractor::test_parse_xspf",
+    "test.test_InfoExtractor.TestInfoExtractor::test_response_with_expected_status_returns_content",
+    "test.test_InfoExtractor.TestInfoExtractor::test_search_json_ld_realworld",
+    "test.test_InfoExtractor.TestInfoExtractor::test_search_nextjs_data",
+    "test.test_InfoExtractor.TestInfoExtractor::test_search_nextjs_v13_data",
+    "test.test_InfoExtractor.TestInfoExtractor::test_search_nuxt_json",
+    "test.test_InfoExtractor.TestInfoExtractorNetwork::test_extract_m3u8_formats",
+    "test.test_InfoExtractor.TestInfoExtractorNetwork::test_extract_m3u8_formats_warning"
+  ],
+  "test_files": [
+    "test/test_InfoExtractor.py"
+  ],
+  "python": "3.10",
+  "n_before_pass": 19,
+  "n_after_pass": 20,
+  "stability": {
+    "runs": 3,
+    "f2p_dropped": 0,
+    "p2p_dropped": 0
+  },
+  "pip_freeze": [
+    "backports.asyncio.runner==1.2.0",
+    "certifi==2026.10.23",
+    "charset-normalizer==3.5.2",
+    "exceptiongroup==1.3.1",
+    "freezegun==1.5.5",
+    "idna==3.20",
+    "iniconfig==2.3.1",
+    "mock==5.2.0",
+    "nose==1.3.7",
+    "packaging==26.3",
+    "pip==23.0.1",
+    "pluggy==1.7.0",
+    "Pygments==2.21.0",
+    "pytest==8.4.2",
+    "pytest-asyncio==1.5.0",
+    "pytest-mock==3.17.0",
+    "pytest-rerunfailures==14.0",
+    "python-dateutil==3.0.0",
+    "PyYAML==6.0.3",
+    "requests==2.34.2",
+    "requests-mock==1.12.1",
+    "responses==0.26.3",
+    "setuptools==79.0.1",
+    "six==1.17.0",
+    "tomli==2.5.0",
+    "typing_extensions==4.16.0",
+    "tzdata==2026.6",
+    "urllib3==2.8.0",
+    "wheel==0.46.3"
+  ],
+  "reference": {
+    "schema": 1,
+    "advisory": {
+      "id": "PYSEC-2026-3432",
+      "summary": "yt-dlp: Arbitrary Command Injection when using the `--netrc-cmd` option",
+      "details": "### Summary\nWhen yt-dlp's `--netrc-cmd` command-line option (or `netrc_cmd` Python API parameter) is used, an attacker could achieve arbitrary command injection on the user's system with a maliciously crafted URL.\n\n### Impact\nyt-dlp maintainers assume the impact of this vulnerability to be high for anyone who uses `--netrc-cmd` in their command/configuration or `netrc_cmd` in their Python scripts. Even though the maliciously crafted URL itself will look very suspicious to many users, it would be trivial for a maliciously crafted webpage with an inconspicuous URL to covertly exploit this vulnerability via HTTP redirect. Users without `--netrc-cmd` in their arguments or `netrc_cmd` in their scripts are unaffected. No evidence has been found of this exploit being used in the wild.\n\n### Patches\nyt-dlp version 2026.02.21 fixes this issue by validating all netrc \"machine\" values and raising an error upon unexpected input.\n\n### Workarounds\nIt is recommended to upgrade yt-dlp to version 2026.02.21 as soon as possible.\n\nUsers who are unable to upgrade should avoid using the `--netrc-cmd` command-line option (or `netrc_cmd` Python API parameter), or they should at least not pass a placeholder (`{}`) in their `--netrc-cmd` argument.\n\n### Details\nyt-dlp's `--netrc-cmd` option can be used to run any arbitrary shell command to retrieve site login credentials so that the user doesn't have to store the credentials as plaintext in the filesystem. The `--netrc-cmd` argument is a shell command with an optional placeholder (`{}`). If the placeholder is present in the argument, it is replaced with the netrc \"machine\" value, which specifies the site for which login credentials are needed.\n\nThe netrc \"machine\" value is usually explicitly defined in yt-dlp's extractor code for a given site. However, yt-dlp has four extractors where the netrc \"machine\" value needs to be dynamically sourced from the site's hostname. And in three of those extractors (`GetCourseRuIE`, `TeachableIE` and `TeachableCourseIE`), wildcard matches are allowed for one or more subdomains of the hostname. This can result in a netrc \"machine\" value that contains special shell characters.\n\nThe `--netrc-cmd` argument is executed by a modified version of Python's `subprocess.Popen` with `shell=True`, which means that any special characters may be interpreted by the host shell, potentially leading to arbitrary command injection.\n\nHere is an example of maliciously crafted URL input that exploits the vulnerability:\n\n```cmd\n> yt-dlp --netrc-cmd \"echo {}\" \"https://;echo pwned>&2;#.getcourse.ru/video\"\n[GetCourseRu] Executing command: echo getcourseru\nWARNING: [GetCourseRu] Failed to parse .netrc: bad toplevel token 'getcourseru' (-, line 2)\n[GetCourseRu] Extracting URL: https://;echo pwned>&2;#.getcourse.ru/video\n[GetCourseRu] Executing command: echo ;echo pwned>&2;\npwned\n[GetCourseRu] No authenticators for ;echo pwned>&2;\n[GetCourseRu] video: Downloading webpage\n```\n\nAlthough only 3 of yt-dlp's extractors are directly susceptible to this attack, yt-dlp's \"generic\" extractor will follow HTTP redirects and try to match the resulting URL with one of the dedicated extractors. This means that any URL processed by the generic extractor could ultimately lead to a maliciously crafted URL that is matched by one of the vulnerable extractors. Hypothetically, an attacker could create a website with an inconspicuous URL and legitimate-looking media content that would serve an HTTP redirect to a maliciously crafted URL when it detects a request from yt-dlp.\n\n\n### References\n- https://github.com/yt-dlp/yt-dlp/security/advisories/GHSA-g3gw-q23r-pgqm\n- https://nvd.nist.gov/vuln/detail/CVE-2026-26331\n- https://github.com/yt-dlp/yt-dlp/releases/tag/2026.02.21\n- https://github.com/yt-dlp/yt-dlp/commit/1fbbe29b99dc61375bf6d786f824d9fcf6ea9c1a",
+      "aliases": [
+        "CVE-2026-26331",
+        "GHSA-g3gw-q23r-pgqm"
+      ],
+      "published": "2026-07-13T14:36:37.705757Z",
+      "modified": "2026-07-13T16:32:47.146889214Z",
+      "severity": null,
+      "cwe_ids": [],
+      "affected": [
+        {
+          "package": "yt-dlp",
+          "ranges": [
+            {
+              "type": "ECOSYSTEM",
+              "events": [
+                {
+                  "introduced": "2023.06.21"
+                },
+                {
+                  "fixed": "2026.02.21"
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "references": [
+        {
+          "type": "WEB",
+          "url": "https://github.com/yt-dlp/yt-dlp/security/advisories/GHSA-g3gw-q23r-pgqm"
+        },
+        {
+          "type": "ADVISORY",
+          "url": "https://nvd.nist.gov/vuln/detail/CVE-2026-26331"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/yt-dlp/yt-dlp/commit/1fbbe29b99dc61375bf6d786f824d9fcf6ea9c1a"
+        },
+        {
+          "type": "PACKAGE",
+          "url": "https://github.com/yt-dlp/yt-dlp"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/yt-dlp/yt-dlp/releases/tag/2026.02.21"
+        },
+        {
+          "type": "PACKAGE",
+          "url": "https://pypi.org/project/yt-dlp"
+        },
+        {
+          "type": "ADVISORY",
+          "url": "https://github.com/advisories/GHSA-g3gw-q23r-pgqm"
+        }
+      ],
+      "source": "https://api.osv.dev/v1/vulns/PYSEC-2026-3432",
+      "related_advisories": [],
+      "status": "ok"
+    },
+    "fix_commit": {
+      "status": "ok",
+      "sha": "1fbbe29b99dc61375bf6d786f824d9fcf6ea9c1a",
+      "authored_at": "2026-02-14T23:34:51+01:00",
+      "committed_at": "2026-02-21T21:07:36+01:00",
+      "message": "[ie] Limit `netrc_machine` parameter to shell-safe characters\n\nAlso adapts some extractor regexes to adhere to this limitation\n\nSee: https://github.com/yt-dlp/yt-dlp/security/advisories/GHSA-g3gw-q23r-pgqm\n\nAuthored by: Grub4K",
+      "url": "https://github.com/yt-dlp/yt-dlp/commit/1fbbe29b99dc61375bf6d786f824d9fcf6ea9c1a"
+    },
+    "pull_requests": [],
+    "pull_requests_status": "ok",
+    "enriched_at": "2026-11-14T11:32:47+00:00",
+    "note": "Human-written context from OSV and the project's git history. Answer-bearing: never include in model prompts."
+  }
+}

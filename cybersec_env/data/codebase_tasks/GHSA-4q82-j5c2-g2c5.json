@@ -1,0 +1,192 @@
+{
+  "id": "GHSA-4q82-j5c2-g2c5",
+  "aliases": [],
+  "cwes": [
+    "CWE-200"
+  ],
+  "severity": "HIGH",
+  "package": "scrapy",
+  "repo": {
+    "owner": "scrapy",
+    "name": "scrapy",
+    "url": "https://github.com/scrapy/scrapy"
+  },
+  "base_commit": "a55e933c11899997757bd4107738f9472d1d3c2e",
+  "fix_commit": "5bcb8fd5019c72d05c4a96da78a7fcb6ecb55b75",
+  "python_requires": ">=3.8",
+  "changed_source_files": [
+    "scrapy/downloadermiddlewares/redirect.py"
+  ],
+  "changed_test_files": [
+    "tests/test_downloadermiddleware_redirect.py"
+  ],
+  "source_patch": "diff --git a/scrapy/downloadermiddlewares/redirect.py b/scrapy/downloadermiddlewares/redirect.py\nindex 65f1d22..3176ed9 100644\n--- a/scrapy/downloadermiddlewares/redirect.py\n+++ b/scrapy/downloadermiddlewares/redirect.py\n@@ -17,11 +17,17 @@ def _build_redirect_request(source_request, *, url, **kwargs):\n         **kwargs,\n         cookies=None,\n     )\n-    if \"Cookie\" in redirect_request.headers:\n+    has_cookie_header = \"Cookie\" in redirect_request.headers\n+    has_authorization_header = \"Authorization\" in redirect_request.headers\n+    if has_cookie_header or has_authorization_header:\n         source_request_netloc = urlparse_cached(source_request).netloc\n         redirect_request_netloc = urlparse_cached(redirect_request).netloc\n         if source_request_netloc != redirect_request_netloc:\n-            del redirect_request.headers[\"Cookie\"]\n+            if has_cookie_header:\n+                del redirect_request.headers[\"Cookie\"]\n+            # https://fetch.spec.whatwg.org/#ref-for-cors-non-wildcard-request-header-name\n+            if has_authorization_header:\n+                del redirect_request.headers[\"Authorization\"]\n     return redirect_request\n \n \n",
+  "test_patch": "diff --git a/tests/test_downloadermiddleware_redirect.py b/tests/test_downloadermiddleware_redirect.py\nindex dc15b67..10b8ca9 100644\n--- a/tests/test_downloadermiddleware_redirect.py\n+++ b/tests/test_downloadermiddleware_redirect.py\n@@ -247,6 +247,37 @@ class RedirectMiddlewareTest(unittest.TestCase):\n         perc_encoded_utf8_url = \"http://scrapytest.org/a%C3%A7%C3%A3o\"\n         self.assertEqual(perc_encoded_utf8_url, req_result.url)\n \n+    def test_cross_domain_header_dropping(self):\n+        safe_headers = {\"A\": \"B\"}\n+        original_request = Request(\n+            \"https://example.com\",\n+            headers={\"Cookie\": \"a=b\", \"Authorization\": \"a\", **safe_headers},\n+        )\n+\n+        internal_response = Response(\n+            \"https://example.com\",\n+            headers={\"Location\": \"https://example.com/a\"},\n+            status=301,\n+        )\n+        internal_redirect_request = self.mw.process_response(\n+            original_request, internal_response, self.spider\n+        )\n+        self.assertIsInstance(internal_redirect_request, Request)\n+        self.assertEqual(original_request.headers, internal_redirect_request.headers)\n+\n+        external_response = Response(\n+            \"https://example.com\",\n+            headers={\"Location\": \"https://example.org/a\"},\n+            status=301,\n+        )\n+        external_redirect_request = self.mw.process_response(\n+            original_request, external_response, self.spider\n+        )\n+        self.assertIsInstance(external_redirect_request, Request)\n+        self.assertEqual(\n+            safe_headers, external_redirect_request.headers.to_unicode_dict()\n+        )\n+\n \n class MetaRefreshMiddlewareTest(unittest.TestCase):\n     def setUp(self):\n",
+  "summary": "Duplicate Advisory: Scrapy authorization header leakage on cross-domain redirect",
+  "era": "recent",
+  "verified": true,
+  "instruction": "The package `scrapy` has a security vulnerability (CWE-200). A regression test describing the required secure behaviour has been added to the repository. Modify the package source so the test passes while keeping existing behaviour intact. Do not edit tests.",
+  "f2p_tests": [
+    "tests.test_downloadermiddleware_redirect.RedirectMiddlewareTest::test_cross_domain_header_dropping"
+  ],
+  "p2p_tests": [
+    "tests.test_downloadermiddleware_redirect.MetaRefreshMiddlewareTest::test_ignore_tags_1_x_list",
+    "tests.test_downloadermiddleware_redirect.MetaRefreshMiddlewareTest::test_ignore_tags_default",
+    "tests.test_downloadermiddleware_redirect.MetaRefreshMiddlewareTest::test_max_redirect_times",
+    "tests.test_downloadermiddleware_redirect.MetaRefreshMiddlewareTest::test_meta_refresh",
+    "tests.test_downloadermiddleware_redirect.MetaRefreshMiddlewareTest::test_meta_refresh_trough_posted_request",
+    "tests.test_downloadermiddleware_redirect.MetaRefreshMiddlewareTest::test_meta_refresh_with_high_interval",
+    "tests.test_downloadermiddleware_redirect.MetaRefreshMiddlewareTest::test_priority_adjust",
+    "tests.test_downloadermiddleware_redirect.MetaRefreshMiddlewareTest::test_redirect_reasons",
+    "tests.test_downloadermiddleware_redirect.MetaRefreshMiddlewareTest::test_redirect_urls",
+    "tests.test_downloadermiddleware_redirect.MetaRefreshMiddlewareTest::test_ttl",
+    "tests.test_downloadermiddleware_redirect.RedirectMiddlewareTest::test_dont_redirect",
+    "tests.test_downloadermiddleware_redirect.RedirectMiddlewareTest::test_latin1_location",
+    "tests.test_downloadermiddleware_redirect.RedirectMiddlewareTest::test_max_redirect_times",
+    "tests.test_downloadermiddleware_redirect.RedirectMiddlewareTest::test_priority_adjust",
+    "tests.test_downloadermiddleware_redirect.RedirectMiddlewareTest::test_redirect_302",
+    "tests.test_downloadermiddleware_redirect.RedirectMiddlewareTest::test_redirect_302_head",
+    "tests.test_downloadermiddleware_redirect.RedirectMiddlewareTest::test_redirect_302_relative",
+    "tests.test_downloadermiddleware_redirect.RedirectMiddlewareTest::test_redirect_3xx_permanent",
+    "tests.test_downloadermiddleware_redirect.RedirectMiddlewareTest::test_redirect_reasons",
+    "tests.test_downloadermiddleware_redirect.RedirectMiddlewareTest::test_redirect_urls",
+    "tests.test_downloadermiddleware_redirect.RedirectMiddlewareTest::test_request_meta_handling",
+    "tests.test_downloadermiddleware_redirect.RedirectMiddlewareTest::test_spider_handling",
+    "tests.test_downloadermiddleware_redirect.RedirectMiddlewareTest::test_ttl",
+    "tests.test_downloadermiddleware_redirect.RedirectMiddlewareTest::test_utf8_location"
+  ],
+  "test_files": [
+    "tests/test_downloadermiddleware_redirect.py"
+  ],
+  "python": "3.8",
+  "n_before_pass": 24,
+  "n_after_pass": 25,
+  "stability": {
+    "runs": 3,
+    "f2p_dropped": 0,
+    "p2p_dropped": 0
+  },
+  "pip_freeze": [
+    "attrs==25.3.0",
+    "Automat==24.8.1",
+    "certifi==2026.10.23",
+    "cffi==1.17.1",
+    "charset-normalizer==3.5.2",
+    "constantly==23.10.4",
+    "cryptography==47.0.0",
+    "cssselect==1.2.0",
+    "exceptiongroup==1.3.1",
+    "filelock==3.16.1",
+    "freezegun==1.5.5",
+    "hyperlink==21.0.0",
+    "idna==3.15",
+    "Incremental==24.11.0",
+    "iniconfig==2.1.0",
+    "itemadapter==0.9.0",
+    "itemloaders==1.3.2",
+    "jmespath==1.0.1",
+    "lxml==6.1.3",
+    "mock==5.2.0",
+    "nose==1.3.7",
+    "packaging==26.2",
+    "parsel==1.9.1",
+    "pip==23.0.1",
+    "pluggy==1.5.0",
+    "Protego==0.3.1",
+    "pycparser==2.23",
+    "PyDispatcher==2.0.7",
+    "pyOpenSSL==26.2.0",
+    "pytest==8.3.5",
+    "pytest-asyncio==0.24.0",
+    "pytest-mock==3.14.1",
+    "python-dateutil==3.0.0",
+    "PyYAML==6.0.3",
+    "queuelib==1.7.0",
+    "requests==2.32.4",
+    "requests-file==3.0.1",
+    "requests-mock==1.12.1",
+    "responses==0.26.3",
+    "service-identity==26.1.0",
+    "setuptools==57.5.0",
+    "six==1.17.0",
+    "tldextract==5.1.2",
+    "tomli==2.5.0",
+    "Twisted==25.5.0",
+    "typing_extensions==4.13.2",
+    "tzdata==2026.6",
+    "urllib3==2.2.3",
+    "w3lib==2.2.1",
+    "wheel==0.44.0",
+    "zope.interface==7.2"
+  ],
+  "reference": {
+    "schema": 1,
+    "advisory": {
+      "id": "GHSA-4q82-j5c2-g2c5",
+      "summary": "Duplicate Advisory: Scrapy authorization header leakage on cross-domain redirect",
+      "details": "## Duplicate Advisory\nThis advisory has been withdrawn because it is a duplicate of GHSA-cw9j-q3vf-hrrv. This link is maintained to preserve external references.\n\n## Original Description\nIn scrapy versions before 2.11.1, an issue was identified where the Authorization header, containing credentials for server authentication, is leaked to a third-party site during a cross-domain redirect. This vulnerability arises from the failure to remove the Authorization header when redirecting across domains. The exposure of the Authorization header to unauthorized actors could potentially allow for account hijacking.",
+      "aliases": [],
+      "published": "2024-04-16T00:30:34Z",
+      "modified": "2024-11-28T05:33:25.000966Z",
+      "severity": "HIGH",
+      "cwe_ids": [
+        "CWE-200"
+      ],
+      "affected": [
+        {
+          "package": "scrapy",
+          "ranges": [
+            {
+              "type": "ECOSYSTEM",
+              "events": [
+                {
+                  "introduced": "0"
+                },
+                {
+                  "fixed": "2.11.1"
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "references": [
+        {
+          "type": "ADVISORY",
+          "url": "https://nvd.nist.gov/vuln/detail/CVE-2024-3574"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/scrapy/scrapy/commit/5bcb8fd5019c72d05c4a96da78a7fcb6ecb55b75"
+        },
+        {
+          "type": "ADVISORY",
+          "url": "https://github.com/advisories/GHSA-cw9j-q3vf-hrrv"
+        },
+        {
+          "type": "PACKAGE",
+          "url": "https://github.com/scrapy/scrapy"
+        },
+        {
+          "type": "WEB",
+          "url": "https://huntr.com/bounties/49974321-2718-43e3-a152-62b16eed72a9"
+        }
+      ],
+      "source": "https://api.osv.dev/v1/vulns/GHSA-4q82-j5c2-g2c5",
+      "related_advisories": [],
+      "status": "ok"
+    },
+    "fix_commit": {
+      "status": "ok",
+      "sha": "5bcb8fd5019c72d05c4a96da78a7fcb6ecb55b75",
+      "authored_at": "2024-02-14T17:14:29+01:00",
+      "committed_at": "2024-02-14T17:14:29+01:00",
+      "message": "Merge branch '2.11-authorization' into 2.11",
+      "url": "https://github.com/scrapy/scrapy/commit/5bcb8fd5019c72d05c4a96da78a7fcb6ecb55b75"
+    },
+    "pull_requests": [],
+    "pull_requests_status": "ok",
+    "enriched_at": "2026-11-13T22:46:12+00:00",
+    "note": "Human-written context from OSV and the project's git history. Answer-bearing: never include in model prompts."
+  }
+}

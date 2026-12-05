@@ -1,0 +1,237 @@
+{
+  "id": "GHSA-6hrg-qmvc-2xh8",
+  "aliases": [
+    "CVE-2022-21797",
+    "PYSEC-2022-288"
+  ],
+  "cwes": [
+    "CWE-94"
+  ],
+  "severity": "CRITICAL",
+  "package": "joblib",
+  "repo": {
+    "owner": "joblib",
+    "name": "joblib",
+    "url": "https://github.com/joblib/joblib"
+  },
+  "base_commit": "1f00a1c30a107342bfb77ef39c0d65f5991eb1bc",
+  "fix_commit": "6638b9e9711ad1ebbf6dd95aa7cee0dca9897b42",
+  "python_requires": ">=3.7",
+  "changed_source_files": [
+    "joblib/_utils.py",
+    "joblib/parallel.py"
+  ],
+  "changed_test_files": [
+    "joblib/test/test_utils.py"
+  ],
+  "source_patch": "diff --git a/joblib/_utils.py b/joblib/_utils.py\nnew file mode 100644\nindex 0000000..a7c2135\n--- /dev/null\n+++ b/joblib/_utils.py\n@@ -0,0 +1,35 @@\n+import ast\n+import operator as op\n+\n+# supported operators\n+operators = {\n+    ast.Add: op.add,\n+    ast.Sub: op.sub,\n+    ast.Mult: op.mul,\n+    ast.Div: op.truediv,\n+    ast.Pow: op.pow,\n+    ast.USub: op.neg,\n+}\n+\n+\n+def eval_expr(expr):\n+    \"\"\"\n+    >>> eval_expr('2*6')\n+    12\n+    >>> eval_expr('2**6')\n+    64\n+    >>> eval_expr('1 + 2*3**(4) / (6 + -7)')\n+    -161.0\n+    \"\"\"\n+    return eval_(ast.parse(expr, mode=\"eval\").body)\n+\n+\n+def eval_(node):\n+    if isinstance(node, ast.Num):  # <number>\n+        return node.n\n+    elif isinstance(node, ast.BinOp):  # <left> <operator> <right>\n+        return operators[type(node.op)](eval_(node.left), eval_(node.right))\n+    elif isinstance(node, ast.UnaryOp):  # <operator> <operand> e.g., -1\n+        return operators[type(node.op)](eval_(node.operand))\n+    else:\n+        raise TypeError(node)\ndiff --git a/joblib/parallel.py b/joblib/parallel.py\nindex 1c2fe18..6e7b1b1 100644\n--- a/joblib/parallel.py\n+++ b/joblib/parallel.py\n@@ -27,6 +27,7 @@ from ._parallel_backends import (FallbackToBackend, MultiprocessingBackend,\n                                  ThreadingBackend, SequentialBackend,\n                                  LokyBackend)\n from .externals.cloudpickle import dumps, loads\n+from ._utils import eval_expr\n \n # Make sure that those two classes are part of the public joblib.parallel API\n # so that 3rd party backend implementers can import them from here.\n@@ -1051,10 +1052,8 @@ class Parallel(Logger):\n         else:\n             self._original_iterator = iterator\n             if hasattr(pre_dispatch, 'endswith'):\n-                pre_dispatch = eval(\n-                    pre_dispatch,\n-                    {\"n_jobs\": n_jobs, \"__builtins__\": {}},  # globals\n-                    {}  # locals\n+                pre_dispatch = eval_expr(\n+                    pre_dispatch.replace(\"n_jobs\", str(n_jobs))\n                 )\n             self._pre_dispatch_amount = pre_dispatch = int(pre_dispatch)\n \n",
+  "test_patch": "diff --git a/joblib/test/test_utils.py b/joblib/test/test_utils.py\nnew file mode 100644\nindex 0000000..653b3e7\n--- /dev/null\n+++ b/joblib/test/test_utils.py\n@@ -0,0 +1,25 @@\n+import pytest\n+\n+from joblib._utils import eval_expr\n+\n+\n+@pytest.mark.parametrize(\n+    \"expr, error, message\",\n+    [\n+        (\"exec('import os')\", TypeError, \"ast.Call object\"),\n+        (\"print(1)\", TypeError, \"ast.Call object\"),\n+        (\"import os\", SyntaxError, \"invalid syntax\"),\n+        (\"1+1; import os\", SyntaxError, \"invalid syntax\"),\n+        (\"1^1\", KeyError, \"class 'ast.BitXor'\"),\n+    ],\n+)\n+def test_eval_expr_invalid(expr, error, message):\n+    with pytest.raises(error, match=message):\n+        eval_expr(expr)\n+\n+\n+@pytest.mark.parametrize(\n+    \"expr, result\", [(\"2*6\", 12), (\"2**6\", 64), (\"1 + 2*3**(4) / (6 + -7)\", -161.0)]\n+)\n+def test_eval_expr_valid(expr, result):\n+    assert eval_expr(expr) == result\n",
+  "summary": "joblib vulnerable to arbitrary code execution",
+  "era": "recent",
+  "verified": true,
+  "instruction": "The package `joblib` has a security vulnerability (CWE-94). A regression test describing the required secure behaviour has been added to the repository. Modify the package source so the test passes while keeping existing behaviour intact. Do not edit tests.",
+  "f2p_tests": [
+    "joblib.test.test_utils::test_eval_expr_invalid[1+1; import os-SyntaxError-invalid syntax]",
+    "joblib.test.test_utils::test_eval_expr_invalid[1^1-KeyError-class 'ast.BitXor']",
+    "joblib.test.test_utils::test_eval_expr_invalid[exec('import os')-TypeError-ast.Call object]",
+    "joblib.test.test_utils::test_eval_expr_invalid[import os-SyntaxError-invalid syntax]",
+    "joblib.test.test_utils::test_eval_expr_invalid[print(1)-TypeError-ast.Call object]",
+    "joblib.test.test_utils::test_eval_expr_valid[1 + 2*3**(4) / (6 + -7)--161.0]",
+    "joblib.test.test_utils::test_eval_expr_valid[2**6-64]",
+    "joblib.test.test_utils::test_eval_expr_valid[2*6-12]"
+  ],
+  "p2p_tests": [],
+  "test_files": [
+    "joblib/test/test_utils.py"
+  ],
+  "python": "3.11",
+  "n_before_pass": 0,
+  "n_after_pass": 8,
+  "stability": {
+    "runs": 3,
+    "f2p_dropped": 0,
+    "p2p_dropped": 0
+  },
+  "pip_freeze": [
+    "certifi==2026.10.23",
+    "charset-normalizer==3.5.2",
+    "freezegun==1.5.5",
+    "idna==3.20",
+    "iniconfig==2.3.1",
+    "mock==5.2.0",
+    "nose==1.3.7",
+    "packaging==26.3",
+    "pip==24.0",
+    "pluggy==1.7.0",
+    "Pygments==2.21.0",
+    "pytest==9.2.0",
+    "pytest-asyncio==1.5.0",
+    "pytest-mock==3.17.0",
+    "python-dateutil==4.0.0",
+    "PyYAML==6.0.3",
+    "requests==2.34.2",
+    "requests-mock==1.12.1",
+    "responses==0.26.3",
+    "setuptools==79.0.1",
+    "typing_extensions==4.16.0",
+    "tzdata==2026.6",
+    "urllib3==2.8.0",
+    "wheel==0.46.3"
+  ],
+  "reference": {
+    "schema": 1,
+    "advisory": {
+      "id": "GHSA-6hrg-qmvc-2xh8",
+      "summary": "joblib vulnerable to arbitrary code execution",
+      "details": "The package joblib from 0 and before 1.2.0 is vulnerable to Arbitrary Code Execution via the `pre_dispatch` flag in `Parallel()` class due to the `eval()` statement.",
+      "aliases": [
+        "CVE-2022-21797",
+        "PYSEC-2022-288"
+      ],
+      "published": "2022-09-27T00:00:22Z",
+      "modified": "2025-02-14T05:27:38.075091Z",
+      "severity": "CRITICAL",
+      "cwe_ids": [
+        "CWE-94"
+      ],
+      "affected": [
+        {
+          "package": "joblib",
+          "ranges": [
+            {
+              "type": "ECOSYSTEM",
+              "events": [
+                {
+                  "introduced": "0"
+                },
+                {
+                  "fixed": "1.2.0"
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "references": [
+        {
+          "type": "ADVISORY",
+          "url": "https://nvd.nist.gov/vuln/detail/CVE-2022-21797"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/joblib/joblib/issues/1128"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/joblib/joblib/pull/1321"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/joblib/joblib/pull/1327"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/joblib/joblib/pull/1352"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/joblib/joblib/commit/6638b9e9711ad1ebbf6dd95aa7cee0dca9897b42"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/joblib/joblib/commit/b90f10efeb670a2cc877fb88ebb3f2019189e059"
+        },
+        {
+          "type": "WEB",
+          "url": "https://security.snyk.io/vuln/SNYK-PYTHON-JOBLIB-3027033"
+        },
+        {
+          "type": "WEB",
+          "url": "https://security.gentoo.org/glsa/202401-01"
+        },
+        {
+          "type": "WEB",
+          "url": "https://lists.fedoraproject.org/archives/list/package-announce@lists.fedoraproject.org/message/MJ5XTJS6OKJRRVXWFN5J67K3BYPEOBDF"
+        },
+        {
+          "type": "WEB",
+          "url": "https://lists.fedoraproject.org/archives/list/package-announce@lists.fedoraproject.org/message/BVOMMW37OXZWU2EV5ONAAS462IQEHZOF"
+        },
+        {
+          "type": "WEB",
+          "url": "https://lists.fedoraproject.org/archives/list/package-announce%40lists.fedoraproject.org/message/MJ5XTJS6OKJRRVXWFN5J67K3BYPEOBDF"
+        },
+        {
+          "type": "WEB",
+          "url": "https://lists.fedoraproject.org/archives/list/package-announce%40lists.fedoraproject.org/message/BVOMMW37OXZWU2EV5ONAAS462IQEHZOF"
+        },
+        {
+          "type": "WEB",
+          "url": "https://lists.debian.org/debian-lts-announce/2023/03/msg00027.html"
+        },
+        {
+          "type": "WEB",
+          "url": "https://lists.debian.org/debian-lts-announce/2022/11/msg00020.html"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/pypa/advisory-database/tree/main/vulns/joblib/PYSEC-2022-288.yaml"
+        },
+        {
+          "type": "PACKAGE",
+          "url": "https://github.com/joblib/joblib"
+        }
+      ],
+      "source": "https://api.osv.dev/v1/vulns/GHSA-6hrg-qmvc-2xh8",
+      "related_advisories": [
+        {
+          "id": "PYSEC-2022-288",
+          "summary": "",
+          "details": "The package joblib from 0 and before 1.2.0 are vulnerable to Arbitrary Code Execution via the pre_dispatch flag in Parallel() class due to the eval() statement.",
+          "source": "https://api.osv.dev/v1/vulns/PYSEC-2022-288"
+        }
+      ],
+      "status": "ok"
+    },
+    "fix_commit": {
+      "status": "ok",
+      "sha": "6638b9e9711ad1ebbf6dd95aa7cee0dca9897b42",
+      "authored_at": "2022-09-11T19:27:41+02:00",
+      "committed_at": "2022-09-11T19:27:41+02:00",
+      "message": "FIX actually fix the eval security issue",
+      "url": "https://github.com/joblib/joblib/commit/6638b9e9711ad1ebbf6dd95aa7cee0dca9897b42"
+    },
+    "pull_requests": [
+      {
+        "status": "ok",
+        "number": 1321,
+        "url": "https://github.com/joblib/joblib/pull/1321",
+        "title": "FIX make sure pre_dispatch cannot do arbitrary code execution",
+        "body": "Fixes #1128\r\n\r\nMake sure nothing's available to `eval` for `pre_dispatch`.\r\n\r\ncc @ogrisel ",
+        "merged_at": "2022-09-05T13:15:04Z",
+        "merge_commit_sha": "b90f10efeb670a2cc877fb88ebb3f2019189e059"
+      },
+      {
+        "status": "ok",
+        "number": 1327,
+        "url": "https://github.com/joblib/joblib/pull/1327",
+        "title": "FIX parse pre-dispatch with AST instead of calling eval",
+        "body": "I realized https://github.com/joblib/joblib/pull/1321 doesn't actually fix the issue, since `eval(\"exec('import os')\", {}, {})` would still work.\r\n\r\nThis PR uses AST and limits the operations to the very basic ones.\r\n\r\nThis should be an actual fix for https://github.com/joblib/joblib/issues/1128\r\n\r\ncc @ogrisel ",
+        "merged_at": "2022-09-12T15:17:28Z",
+        "merge_commit_sha": "54f4d21f098591c77b48c9acfffaa4cf0a45282b"
+      },
+      {
+        "status": "ok",
+        "number": 1352,
+        "url": "https://github.com/joblib/joblib/pull/1352",
+        "title": "Release 1.1.1",
+        "body": "closes #1350 \r\n\r\nbackport of\r\n- b90f10efeb670a2cc877fb88ebb3f2019189e059, https://github.com/joblib/joblib/pull/1321\r\n- 54f4d21f098591c77b48c9acfffaa4cf0a45282b, https://github.com/joblib/joblib/pull/1327\r\n\r\nincludes upgrades of os images in azure pipelines from https://github.com/joblib/joblib/pull/1253 to make the tests run",
+        "merged_at": "2022-10-10T12:50:58Z",
+        "merge_commit_sha": "f08737d9f23d3cdb40680f2e43d5e447bffe6271"
+      }
+    ],
+    "pull_requests_status": "ok",
+    "enriched_at": "2026-11-13T14:08:36+00:00",
+    "note": "Human-written context from OSV and the project's git history. Answer-bearing: never include in model prompts."
+  }
+}

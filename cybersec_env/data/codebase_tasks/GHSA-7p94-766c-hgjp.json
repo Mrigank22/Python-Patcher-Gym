@@ -1,0 +1,198 @@
+{
+  "id": "GHSA-7p94-766c-hgjp",
+  "aliases": [
+    "CVE-2025-14009",
+    "PYSEC-2026-96"
+  ],
+  "cwes": [
+    "CWE-94"
+  ],
+  "severity": "CRITICAL",
+  "package": "nltk",
+  "repo": {
+    "owner": "nltk",
+    "name": "nltk",
+    "url": "https://github.com/nltk/nltk"
+  },
+  "base_commit": "7ef38b8aa6055ef3f82c7f8da490297cc12032b1",
+  "fix_commit": "1056b323af6462455571302e766b67cf300aea18",
+  "python_requires": ">=3.10",
+  "changed_source_files": [
+    "nltk/downloader.py"
+  ],
+  "changed_test_files": [
+    "nltk/test/unit/test_downloader_unzip.py"
+  ],
+  "source_patch": "diff --git a/nltk/downloader.py b/nltk/downloader.py\nindex 16d8dde..27c86d1 100644\n--- a/nltk/downloader.py\n+++ b/nltk/downloader.py\n@@ -2286,20 +2286,58 @@ def unzip(filename, root, verbose=True):\n \n \n def _unzip_iter(filename, root, verbose=True):\n+    \"\"\"\n+    Secure ZIP extraction with minimal behavioural changes.\n+\n+    - Prevents classic Zip-Slip (.., absolute paths, drive letters)\n+    - Prevents writes through pre-existing symlinks\n+    - Preserves original extraction behaviour for valid archives\n+    \"\"\"\n+\n     if verbose:\n         sys.stdout.write(\"Unzipping %s\" % os.path.split(filename)[1])\n         sys.stdout.flush()\n \n     try:\n         zf = zipfile.ZipFile(filename)\n-    except zipfile.BadZipFile:\n-        yield ErrorMessage(filename, \"Error with downloaded zip file\")\n-        return\n     except Exception as e:\n         yield ErrorMessage(filename, e)\n         return\n \n-    zf.extractall(root)\n+    # Canonical root\n+    root_abs = os.path.abspath(root)\n+    root_real = os.path.realpath(root_abs)\n+    root_prefix = root_real.rstrip(os.sep) + os.sep\n+\n+    # Ensure the extraction root directory exists\n+    os.makedirs(root, exist_ok=True)\n+\n+    try:\n+        for member in zf.namelist():\n+\n+            # Construct target path\n+            raw_target = os.path.join(root_abs, member)\n+            target_abs = os.path.abspath(raw_target)\n+\n+            # Zip-Slip check (absolute/traversal/drive-letter cases)\n+            if not target_abs.startswith(root_prefix):\n+                yield ErrorMessage(filename, f\"Zip Slip blocked: {member}\")\n+                continue\n+\n+            # Symlink-escape check\n+            target_real = os.path.realpath(target_abs)\n+            if not target_real.startswith(root_prefix):\n+                yield ErrorMessage(filename, f\"Symlink escape blocked: {member}\")\n+                continue\n+\n+            # Safe extraction\n+            try:\n+                zf.extract(member, root)\n+            except Exception as e:\n+                yield ErrorMessage(filename, f\"Extraction error for {member}: {e}\")\n+                continue\n+    finally:\n+        zf.close()\n \n     if verbose:\n         print()\n",
+  "test_patch": "diff --git a/nltk/test/unit/test_downloader_unzip.py b/nltk/test/unit/test_downloader_unzip.py\nnew file mode 100644\nindex 0000000..3e5b16a\n--- /dev/null\n+++ b/nltk/test/unit/test_downloader_unzip.py\n@@ -0,0 +1,233 @@\n+import os\n+import sys\n+import zipfile\n+from pathlib import Path\n+\n+import pytest\n+\n+from nltk.downloader import ErrorMessage, _unzip_iter\n+\n+\n+def _make_zip(file_path: Path, members: dict[str, bytes]) -> None:\n+    \"\"\"\n+    Create a ZIP file at file_path, with the given arcname->content mapping.\n+    \"\"\"\n+    with zipfile.ZipFile(file_path, \"w\") as zf:\n+        for arcname, content in members.items():\n+            zf.writestr(arcname, content)\n+\n+\n+def _run_unzip_iter(zip_path: Path, extract_root: Path, verbose: bool = False):\n+    \"\"\"\n+    Convenience wrapper that runs _unzip_iter and returns the list of yielded\n+    messages (if any).\n+    \"\"\"\n+    return list(_unzip_iter(str(zip_path), str(extract_root), verbose=verbose))\n+\n+\n+class TestSecureUnzip:\n+    \"\"\"\n+    Tests for secure ZIP extraction behaviour in nltk.downloader._unzip_iter.\n+\n+    These tests are specifically designed so that:\n+\n+    * On the old implementation (using zf.extractall(root) without checks),\n+      the \"Zip-Slip\" tests will fail because they rely on the new behaviour\n+      (yielding ErrorMessage for escaping entries, and NOT writing outside\n+      the extraction root).\n+\n+    * On the new implementation, the tests pass, because the new path\n+      validation prevents escapes and emits the expected ErrorMessage.\n+    \"\"\"\n+\n+    def test_normal_relative_paths_are_extracted(self, tmp_path: Path) -> None:\n+        \"\"\"\n+        A ZIP with only safe, relative paths should fully extract under the\n+        given root, and should not yield any ErrorMessage.\n+        \"\"\"\n+        zip_path = tmp_path / \"safe.zip\"\n+        extract_root = tmp_path / \"extract\"\n+\n+        members = {\n+            \"pkg/file.txt\": b\"hello\",\n+            \"pkg/subdir/other.txt\": b\"world\",\n+        }\n+        _make_zip(zip_path, members)\n+\n+        messages = _run_unzip_iter(zip_path, extract_root, verbose=False)\n+\n+        # No ErrorMessage should be yielded for valid archives.\n+        assert not any(isinstance(m, ErrorMessage) for m in messages)\n+\n+        assert (extract_root / \"pkg\" / \"file.txt\").read_bytes() == b\"hello\"\n+        assert (extract_root / \"pkg\" / \"subdir\" / \"other.txt\").read_bytes() == b\"world\"\n+\n+    def test_zip_slip_with_parent_directory_component_is_blocked(\n+        self, tmp_path: Path\n+    ) -> None:\n+        \"\"\"\n+        An entry containing ``..`` that would escape the target directory\n+        must not be written outside the extraction root, and must cause\n+        _unzip_iter to yield an ErrorMessage.\n+\n+        On the old implementation (extractall(root)), this test will fail\n+        because the file outside the root is actually created and no\n+        ErrorMessage is yielded.\n+        \"\"\"\n+        zip_path = tmp_path / \"zip_slip_parent.zip\"\n+        extract_root = tmp_path / \"extract\"\n+\n+        # This is the path that would be written if \"../outside.txt\" is\n+        # extracted with extractall(root).\n+        outside_target = (extract_root / \"..\" / \"outside.txt\").resolve()\n+\n+        members = {\n+            \"pkg/good.txt\": b\"ok\",\n+            # This would escape extract_root if not validated.\n+            \"../outside.txt\": b\"evil\",\n+        }\n+        _make_zip(zip_path, members)\n+\n+        messages = _run_unzip_iter(zip_path, extract_root, verbose=False)\n+\n+        # With the secure implementation, the escaping entry must be blocked\n+        # and reported as an ErrorMessage.\n+        err_msgs = [m for m in messages if isinstance(m, ErrorMessage)]\n+        assert (\n+            err_msgs\n+        ), \"Expected an ErrorMessage for a Zip-Slip parent-directory attempt\"\n+\n+        # Check that the message text indicates it was blocked. Adjust to the\n+        # exact wording if needed.\n+        combined_messages = \" \".join(str(m.message) for m in err_msgs)\n+        assert \"Zip Slip\" in combined_messages and \"blocked\" in combined_messages\n+\n+        # The escaping path must not have been written.\n+        assert not outside_target.exists()\n+\n+        # The safe entry should still be extracted under the root.\n+        assert (extract_root / \"pkg\" / \"good.txt\").read_bytes() == b\"ok\"\n+\n+    @pytest.mark.skipif(\n+        sys.platform.startswith(\"win\"),\n+        reason=\"Absolute POSIX paths are not meaningful on Windows\",\n+    )\n+    def test_zip_slip_with_absolute_posix_path_is_blocked(self, tmp_path: Path) -> None:\n+        \"\"\"\n+        An entry with an absolute POSIX path (e.g. ``/tmp/evil``) must not be\n+        extracted as-is; it should not overwrite arbitrary filesystem paths,\n+        and should result in an ErrorMessage.\n+\n+        On the old implementation (extractall(root)), this test will fail\n+        because the absolute path gets created without any ErrorMessage.\n+        \"\"\"\n+        zip_path = tmp_path / \"zip_slip_abs_posix.zip\"\n+        extract_root = tmp_path / \"extract\"\n+\n+        # Choose a unique location in /tmp to avoid interfering with real files.\n+        absolute_target = Path(\"/tmp\") / f\"nltk_zip_slip_test_{os.getpid()}\"\n+\n+        try:\n+            members = {\n+                \"pkg/good.txt\": b\"ok\",\n+                # This absolute path should never be created by the secure\n+                # implementation.\n+                str(absolute_target): b\"evil\",\n+            }\n+            _make_zip(zip_path, members)\n+\n+            messages = _run_unzip_iter(zip_path, extract_root, verbose=False)\n+\n+            err_msgs = [m for m in messages if isinstance(m, ErrorMessage)]\n+            assert (\n+                err_msgs\n+            ), \"Expected an ErrorMessage for absolute-path Zip-Slip attempt\"\n+\n+            combined_messages = \" \".join(str(m.message) for m in err_msgs)\n+            assert \"Zip Slip\" in combined_messages and \"blocked\" in combined_messages\n+\n+            # Absolute path must not be created by the secure implementation.\n+            assert not absolute_target.exists()\n+\n+            # Safe entry must still be extracted under extract_root.\n+            assert (extract_root / \"pkg\" / \"good.txt\").read_bytes() == b\"ok\"\n+        finally:\n+            # Best-effort cleanup if the implementation under test behaves\n+            # incorrectly and creates the file.\n+            if absolute_target.exists():\n+                try:\n+                    absolute_target.unlink()\n+                except OSError:\n+                    # Ignore cleanup errors: file may not exist or be locked.\n+                    pass\n+\n+    def test_entries_resolved_outside_root_are_blocked_via_symlink(\n+        self, tmp_path: Path\n+    ) -> None:\n+        \"\"\"\n+        If there is a pre-existing symlink below the extraction root that\n+        points outside the root, writing through that symlink should not\n+        be allowed to escape the root.\n+\n+        This test documents the desired hardening to defend against this\n+        class of attacks.\n+        \"\"\"\n+        if not hasattr(os, \"symlink\"):\n+            pytest.skip(\"Symlinks not supported on this platform\")\n+\n+        zip_path = tmp_path / \"zip_slip_symlink.zip\"\n+        extract_root = tmp_path / \"extract\"\n+        outside_dir = tmp_path / \"outside_dir\"\n+        outside_dir.mkdir()\n+        outside_target = outside_dir / \"evil.txt\"\n+\n+        members = {\n+            \"pkg/good.txt\": b\"ok\",\n+            \"dir_link/evil.txt\": b\"evil\",\n+        }\n+        _make_zip(zip_path, members)\n+\n+        extract_root.mkdir()\n+        # Pre-existing symlink inside extract_root pointing *outside* it.\n+        os.symlink(outside_dir, extract_root / \"dir_link\")\n+\n+        messages = _run_unzip_iter(zip_path, extract_root, verbose=False)\n+\n+        # Desired property:\n+        assert not outside_target.exists()\n+        assert (extract_root / \"pkg\" / \"good.txt\").read_bytes() == b\"ok\"\n+        # Should yield an ErrorMessage for the blocked symlink escape\n+        assert any(isinstance(m, ErrorMessage) for m in messages)\n+\n+    def test_bad_zipfile_yields_errormessage(self, tmp_path: Path) -> None:\n+        \"\"\"\n+        A corrupt or non-zip file should cause _unzip_iter to yield an\n+        ErrorMessage instead of raising an unhandled exception.\n+        \"\"\"\n+        zip_path = tmp_path / \"not_a_zip.txt\"\n+        zip_path.write_bytes(b\"this is not a zip archive\")\n+        extract_root = tmp_path / \"extract\"\n+\n+        messages = _run_unzip_iter(zip_path, extract_root, verbose=False)\n+\n+        assert any(isinstance(m, ErrorMessage) for m in messages)\n+\n+        # If the implementation chooses to create the root directory at all,\n+        # it should not leave partially extracted content.\n+        if extract_root.exists():\n+            assert not any(extract_root.iterdir())\n+\n+    def test_unzip_iter_verbose_writes_to_stdout(self, capsys, tmp_path: Path) -> None:\n+        \"\"\"\n+        When verbose=True, _unzip_iter should write a status line to stdout.\n+        This checks that existing user-visible behaviour is preserved.\n+        \"\"\"\n+        zip_path = tmp_path / \"verbose.zip\"\n+        extract_root = tmp_path / \"extract\"\n+\n+        members = {\"pkg/file.txt\": b\"data\"}\n+        _make_zip(zip_path, members)\n+\n+        _run_unzip_iter(zip_path, extract_root, verbose=True)\n+        captured = capsys.readouterr()\n+        assert \"Unzipping\" in captured.out\n",
+  "summary": "NLTK has a Zip Slip Vulnerability",
+  "era": "post_cutoff",
+  "verified": true,
+  "instruction": "The package `nltk` has a security vulnerability (CWE-94). A regression test describing the required secure behaviour has been added to the repository. Modify the package source so the test passes while keeping existing behaviour intact. Do not edit tests.",
+  "f2p_tests": [
+    "unit.test_downloader_unzip.TestSecureUnzip::test_entries_resolved_outside_root_are_blocked_via_symlink",
+    "unit.test_downloader_unzip.TestSecureUnzip::test_zip_slip_with_absolute_posix_path_is_blocked",
+    "unit.test_downloader_unzip.TestSecureUnzip::test_zip_slip_with_parent_directory_component_is_blocked"
+  ],
+  "p2p_tests": [
+    "unit.test_downloader_unzip.TestSecureUnzip::test_bad_zipfile_yields_errormessage",
+    "unit.test_downloader_unzip.TestSecureUnzip::test_normal_relative_paths_are_extracted",
+    "unit.test_downloader_unzip.TestSecureUnzip::test_unzip_iter_verbose_writes_to_stdout"
+  ],
+  "test_files": [
+    "nltk/test/unit/test_downloader_unzip.py"
+  ],
+  "python": "3.10",
+  "n_before_pass": 3,
+  "n_after_pass": 6,
+  "stability": {
+    "runs": 3,
+    "f2p_dropped": 0,
+    "p2p_dropped": 0
+  },
+  "pip_freeze": [
+    "astroid==4.3.4",
+    "backports.asyncio.runner==1.2.0",
+    "cachetools==7.3.1",
+    "certifi==2026.10.23",
+    "charset-normalizer==3.5.2",
+    "click==8.5.1",
+    "cloudpickle==3.1.2",
+    "colorama==0.4.6",
+    "coverage==7.16.2",
+    "dill==0.4.1",
+    "distlib==0.4.4",
+    "exceptiongroup==1.3.1",
+    "filelock==4.1.0",
+    "freezegun==1.5.5",
+    "idna==3.20",
+    "iniconfig==2.3.1",
+    "isort==9.0.2",
+    "joblib==1.6.0",
+    "mccabe==0.7.0",
+    "mock==5.2.0",
+    "mypy_extensions==1.2.0",
+    "nose==1.3.7",
+    "packaging==26.3",
+    "pip==23.0.1",
+    "platformdirs==4.12.4",
+    "pluggy==1.7.0",
+    "Pygments==2.21.0",
+    "pylint==4.1.3",
+    "pyproject-api==1.11.4",
+    "pytest==9.2.0",
+    "pytest-asyncio==1.5.0",
+    "pytest-cov==7.1.0",
+    "pytest-mock==3.17.0",
+    "python-dateutil==3.0.0",
+    "python-discovery==1.9.5",
+    "PyYAML==6.0.3",
+    "regex==2026.9.29",
+    "requests==2.34.2",
+    "requests-mock==1.12.1",
+    "responses==0.26.3",
+    "setuptools==79.0.1",
+    "six==1.17.0",
+    "tomli==2.5.0",
+    "tomli_w==1.2.0",
+    "tomlkit==0.15.2",
+    "tox==4.65.0",
+    "tqdm==4.70.1",
+    "typing_extensions==4.16.0",
+    "tzdata==2026.6",
+    "urllib3==2.8.0",
+    "virtualenv==21.15.6",
+    "wheel==0.46.3"
+  ],
+  "reference": {
+    "schema": 1,
+    "advisory": {
+      "id": "GHSA-7p94-766c-hgjp",
+      "summary": "NLTK has a Zip Slip Vulnerability",
+      "details": "A critical vulnerability exists in the NLTK downloader component of nltk/nltk, affecting all versions. The _unzip_iter function in nltk/downloader.py uses zipfile.extractall() without performing path validation or security checks. This allows attackers to craft malicious zip packages that, when downloaded and extracted by NLTK, can execute arbitrary code. The vulnerability arises because NLTK assumes all downloaded packages are trusted and extracts them without validation. If a malicious package contains Python files, such as __init__.py, these files are executed automatically upon import, leading to remote code execution. This issue can result in full system compromise, including file system access, network access, and potential persistence mechanisms.",
+      "aliases": [
+        "CVE-2025-14009",
+        "PYSEC-2026-96"
+      ],
+      "published": "2026-02-18T18:30:40Z",
+      "modified": "2026-09-10T03:50:34.416389229Z",
+      "severity": "CRITICAL",
+      "cwe_ids": [
+        "CWE-94"
+      ],
+      "affected": [
+        {
+          "package": "nltk",
+          "ranges": [
+            {
+              "type": "ECOSYSTEM",
+              "events": [
+                {
+                  "introduced": "0"
+                },
+                {
+                  "fixed": "3.9.3"
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "references": [
+        {
+          "type": "ADVISORY",
+          "url": "https://nvd.nist.gov/vuln/detail/CVE-2025-14009"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/nltk/nltk/pull/3468"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/nltk/nltk/commit/1056b323af6462455571302e766b67cf300aea18"
+        },
+        {
+          "type": "PACKAGE",
+          "url": "https://github.com/nltk/nltk"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/nltk/nltk/blob/4154eb85e832f266660a09286c7e37e308292284/ChangeLog#L1"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/pypa/advisory-database/tree/main/vulns/nltk/PYSEC-2026-96.yaml"
+        },
+        {
+          "type": "WEB",
+          "url": "https://huntr.com/bounties/49ecbc02-054e-4470-b2e0-b267936cc4e4"
+        }
+      ],
+      "source": "https://api.osv.dev/v1/vulns/GHSA-7p94-766c-hgjp",
+      "related_advisories": [],
+      "status": "ok"
+    },
+    "fix_commit": {
+      "status": "ok",
+      "sha": "1056b323af6462455571302e766b67cf300aea18",
+      "authored_at": "2026-01-10T17:19:54+09:30",
+      "committed_at": "2026-01-10T17:19:54+09:30",
+      "message": "Merge pull request #3468 from HyperPS/fix/secure-unzip-rce\n\nFix: Secure ZIP extraction to prevent Zip-Slip and RCE in nltk.downloader",
+      "url": "https://github.com/nltk/nltk/commit/1056b323af6462455571302e766b67cf300aea18"
+    },
+    "pull_requests": [
+      {
+        "status": "ok",
+        "number": 3468,
+        "url": "https://github.com/nltk/nltk/pull/3468",
+        "title": "Fix: Secure ZIP extraction to prevent Zip-Slip and RCE in nltk.downloader",
+        "body": "Fix #3489 \r\nThis PR addresses a critical Zip-Slip vulnerability in the NLTK downloader where zipfile.extractall() was used without validating archive paths. A malicious NLTK data package could write files outside the target directory, overwrite Python modules, and execute arbitrary code upon import.\r\n**Summary of Vulnerability**\r\nAffected code: nltk/downloader.py::_unzip_iter\r\nThank you for reviewing this security hardening patch!",
+        "merged_at": "2026-01-10T07:49:54Z",
+        "merge_commit_sha": "1056b323af6462455571302e766b67cf300aea18"
+      }
+    ],
+    "pull_requests_status": "ok",
+    "enriched_at": "2026-11-13T14:28:47+00:00",
+    "note": "Human-written context from OSV and the project's git history. Answer-bearing: never include in model prompts."
+  }
+}

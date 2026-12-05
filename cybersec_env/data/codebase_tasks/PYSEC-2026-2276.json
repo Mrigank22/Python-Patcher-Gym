@@ -1,0 +1,160 @@
+{
+  "id": "PYSEC-2026-2276",
+  "aliases": [
+    "CVE-2026-32716",
+    "GHSA-w8fp-g9rh-34jh"
+  ],
+  "cwes": [
+    "unknown"
+  ],
+  "severity": "CVSS:3.1/AV:N/AC:L/PR:L/UI:N/S:U/C:H/I:N/A:N",
+  "package": "scitokens",
+  "repo": {
+    "owner": "scitokens",
+    "name": "scitokens",
+    "url": "https://github.com/scitokens/scitokens"
+  },
+  "base_commit": "66b075c35da18f8364276553513a53c596b4b8e3",
+  "fix_commit": "7a237c0f642efb9e8c36ac564b745895cca83583",
+  "python_requires": ">=3.5",
+  "changed_source_files": [
+    "src/scitokens/scitokens.py"
+  ],
+  "changed_test_files": [
+    "tests/test_scitokens.py"
+  ],
+  "source_patch": "diff --git a/src/scitokens/scitokens.py b/src/scitokens/scitokens.py\nindex 0f095b1..001b77a 100644\n--- a/src/scitokens/scitokens.py\n+++ b/src/scitokens/scitokens.py\n@@ -683,6 +683,16 @@ class Enforcer(object):\n             norm_path = '/'\n         return (authz, norm_path)\n \n+    @staticmethod\n+    def _scope_path_matches(requested_path, allowed_path):\n+        if allowed_path == '/':\n+            return True\n+        if requested_path == allowed_path:\n+            return True\n+        if allowed_path.endswith('/'):\n+            return requested_path.startswith(allowed_path)\n+        return requested_path.startswith(allowed_path + '/')\n+\n     def _validate_scp(self, value):\n         if not isinstance(value, list):\n             value = [value]\n@@ -693,7 +703,7 @@ class Enforcer(object):\n                 norm_requested_path = urltools.normalize_path(self._test_path)\n             for scope in value:\n                 authz, norm_path = self._check_scope(scope)\n-                if (self._test_authz == authz) and norm_requested_path.startswith(norm_path):\n+                if (self._test_authz == authz) and self._scope_path_matches(norm_requested_path, norm_path):\n                     return True\n             return False\n         else:\n@@ -713,7 +723,7 @@ class Enforcer(object):\n             # Split on spaces\n             for scope in value.split(\" \"):\n                 authz, norm_path = self._check_scope(scope)\n-                if (self._test_authz == authz) and norm_requested_path.startswith(norm_path):\n+                if (self._test_authz == authz) and self._scope_path_matches(norm_requested_path, norm_path):\n                     return True\n             return False\n         else:\n@@ -722,4 +732,3 @@ class Enforcer(object):\n                 authz, norm_path = self._check_scope(scope)\n                 self._token_scopes.add((authz, norm_path))\n             return True\n-\n",
+  "test_patch": "diff --git a/tests/test_scitokens.py b/tests/test_scitokens.py\nindex 5917f36..62f7c6a 100644\n--- a/tests/test_scitokens.py\n+++ b/tests/test_scitokens.py\n@@ -201,6 +201,26 @@ class TestEnforcer(unittest.TestCase):\n         with self.assertRaises(scitokens.scitokens.InvalidPathError):\n             print(enf.test(self._token, \"write\", \"~/foo\"))\n \n+    def test_enforce_scp_path_boundaries(self):\n+        enf = scitokens.Enforcer(self._test_issuer)\n+        enf.add_validator(\"foo\", self.always_accept)\n+\n+        self._token[\"scp\"] = [\"read:/john\"]\n+        self.assertTrue(enf.test(self._token, \"read\", \"/john\"), msg=enf.last_failure)\n+        self.assertTrue(enf.test(self._token, \"read\", \"/john/file\"), msg=enf.last_failure)\n+        self.assertFalse(enf.test(self._token, \"read\", \"/johnathan\"), msg=enf.last_failure)\n+        self.assertFalse(enf.test(self._token, \"read\", \"/johnny\"), msg=enf.last_failure)\n+\n+        self._token[\"scp\"] = [\"read:/john/file\"]\n+        self.assertFalse(enf.test(self._token, \"read\", \"/john\"), msg=enf.last_failure)\n+\n+        self._token[\"scp\"] = [\"read:/\"]\n+        self.assertTrue(enf.test(self._token, \"read\", \"/arbitrary/path\"), msg=enf.last_failure)\n+\n+        self._token[\"scp\"] = [\"read://john\"]\n+        self.assertTrue(enf.test(self._token, \"read\", \"//john//file\"), msg=enf.last_failure)\n+        self.assertFalse(enf.test(self._token, \"read\", \"//johnathan\"), msg=enf.last_failure)\n+\n     def test_issuer(self):\n         \"\"\"\n         Test the issuer claim, with support for multiple valid issuers.\n@@ -263,6 +283,26 @@ class TestEnforcer(unittest.TestCase):\n         with self.assertRaises(scitokens.scitokens.InvalidPathError):\n             print(enf.test(self._token, \"write\", \"~/foo\"))\n \n+    def test_enforce_scope_path_boundaries(self):\n+        enf = scitokens.Enforcer(self._test_issuer)\n+        enf.add_validator(\"foo\", self.always_accept)\n+\n+        self._token[\"scope\"] = \"read:/john\"\n+        self.assertTrue(enf.test(self._token, \"read\", \"/john\"), msg=enf.last_failure)\n+        self.assertTrue(enf.test(self._token, \"read\", \"/john/file\"), msg=enf.last_failure)\n+        self.assertFalse(enf.test(self._token, \"read\", \"/johnathan\"), msg=enf.last_failure)\n+        self.assertFalse(enf.test(self._token, \"read\", \"/johnny\"), msg=enf.last_failure)\n+\n+        self._token[\"scope\"] = \"read:/john/file\"\n+        self.assertFalse(enf.test(self._token, \"read\", \"/john\"), msg=enf.last_failure)\n+\n+        self._token[\"scope\"] = \"read:/\"\n+        self.assertTrue(enf.test(self._token, \"read\", \"/arbitrary/path\"), msg=enf.last_failure)\n+\n+        self._token[\"scope\"] = \"read://john\"\n+        self.assertTrue(enf.test(self._token, \"read\", \"//john//file\"), msg=enf.last_failure)\n+        self.assertFalse(enf.test(self._token, \"read\", \"//johnathan\"), msg=enf.last_failure)\n+\n \n     def test_aud(self):\n         \"\"\"\n",
+  "summary": "",
+  "era": "post_cutoff",
+  "verified": true,
+  "instruction": "The package `scitokens` has a security vulnerability (unknown). A regression test describing the required secure behaviour has been added to the repository. Modify the package source so the test passes while keeping existing behaviour intact. Do not edit tests.",
+  "f2p_tests": [
+    "tests.test_scitokens.TestEnforcer::test_enforce_scope_path_boundaries",
+    "tests.test_scitokens.TestEnforcer::test_enforce_scp_path_boundaries"
+  ],
+  "p2p_tests": [
+    "tests.test_scitokens.TestEnforcer::test_aud",
+    "tests.test_scitokens.TestEnforcer::test_enforce",
+    "tests.test_scitokens.TestEnforcer::test_enforce_scope",
+    "tests.test_scitokens.TestEnforcer::test_enforce_v2",
+    "tests.test_scitokens.TestEnforcer::test_gen_acls",
+    "tests.test_scitokens.TestEnforcer::test_getitem",
+    "tests.test_scitokens.TestEnforcer::test_issuer",
+    "tests.test_scitokens.TestEnforcer::test_multiple_aud",
+    "tests.test_scitokens.TestEnforcer::test_sub",
+    "tests.test_scitokens.TestEnforcer::test_v2",
+    "tests.test_scitokens.TestValidation::test_valid"
+  ],
+  "test_files": [
+    "tests/test_scitokens.py"
+  ],
+  "python": "3.11",
+  "n_before_pass": 11,
+  "n_after_pass": 13,
+  "stability": {
+    "runs": 3,
+    "f2p_dropped": 0,
+    "p2p_dropped": 0
+  },
+  "pip_freeze": [
+    "certifi==2026.10.23",
+    "cffi==2.1.1",
+    "charset-normalizer==3.5.2",
+    "cryptography==50.0.2",
+    "freezegun==1.5.5",
+    "idna==3.20",
+    "iniconfig==2.3.1",
+    "mock==5.2.0",
+    "nose==1.3.7",
+    "packaging==26.3",
+    "pip==24.0",
+    "pluggy==1.7.0",
+    "pycparser==3.12",
+    "Pygments==2.21.0",
+    "PyJWT==2.15.1",
+    "pytest==9.2.0",
+    "pytest-asyncio==1.5.0",
+    "pytest-mock==3.17.0",
+    "python-dateutil==4.0.0",
+    "PyYAML==6.0.3",
+    "requests==2.34.2",
+    "requests-mock==1.12.1",
+    "responses==0.26.3",
+    "setuptools==79.0.1",
+    "typing_extensions==4.16.0",
+    "tzdata==2026.6",
+    "urllib3==2.8.0",
+    "wheel==0.46.3"
+  ],
+  "reference": {
+    "schema": 1,
+    "advisory": {
+      "id": "PYSEC-2026-2276",
+      "summary": "",
+      "details": "SciTokens is a reference library for generating and using SciTokens. Prior to version 1.9.6, the Enforcer incorrectly validates scope paths by using a simple prefix match (startswith). This allows a token with access to a specific path (e.g., /john) to also access sibling paths that start with the same prefix (e.g., /johnathan, /johnny), which is an Authorization Bypass. This issue has been patched in version 1.9.6.",
+      "aliases": [
+        "CVE-2026-32716",
+        "GHSA-w8fp-g9rh-34jh"
+      ],
+      "published": "2026-03-31T03:15:57.143Z",
+      "modified": "2026-07-13T07:15:42.279003548Z",
+      "severity": null,
+      "cwe_ids": [],
+      "affected": [
+        {
+          "package": "scitokens",
+          "ranges": [
+            {
+              "type": "ECOSYSTEM",
+              "events": [
+                {
+                  "introduced": "0"
+                },
+                {
+                  "fixed": "1.9.6"
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "references": [
+        {
+          "type": "ADVISORY",
+          "url": "https://github.com/scitokens/scitokens/releases/tag/v1.9.6"
+        },
+        {
+          "type": "FIX",
+          "url": "https://github.com/scitokens/scitokens/commit/7a237c0f642efb9e8c36ac564b745895cca83583"
+        },
+        {
+          "type": "EVIDENCE",
+          "url": "https://github.com/scitokens/scitokens/security/advisories/GHSA-w8fp-g9rh-34jh"
+        }
+      ],
+      "source": "https://api.osv.dev/v1/vulns/PYSEC-2026-2276",
+      "related_advisories": [
+        {
+          "id": "GHSA-w8fp-g9rh-34jh",
+          "summary": "SciTokens has an Authorization Bypass via Incorrect Scope Path Prefix Checking",
+          "details": "### Summary\nThe `Enforcer` incorrectly validates scope paths by using a simple prefix match (`startswith`). This allows a token with access to a specific path (e.g., `/john`) to also access sibling paths that start with the same prefix (e.g., `/johnathan`, `/johnny`), which is an **Authorization Bypass**.\n\n### Details\n**File:** `src/scitokens/scitokens.py`  \n**Methods:** `_validate_scp` and `_validate_scope`\n\n### Vulnerable Code Snippets:\n\n**In `_validate_scp` (around line 696):**\n```python\n    for scope in value:\n        authz, norm_path = self._check_scope(scope)\n        if (self._test_authz == authz) and norm_requested_path.startswith(norm_path):\n            return True\n```\n\n**In `_validate_scope` (around line 722):**\n```python\n    for scope in value.split(\" \"):\n        authz, norm_path = self._check_scope(scope)\n        if (self._test_authz == authz) and norm_requested_path.startswith(norm_path):\n            return True\n```\n\nIf `norm_path` (authorized) is `/john` and `norm_requested_path` (requested) is `/johnathan`, `startswith` returns `True`, incorrectly granting access.\n\n### PoC\n```\n\nimport scitokens\nimport sys\n\ndef poc_scope_bypass():\n    \"\"\"\n    Demonstrate an Authorization Bypass vulnerability in scope path checking.\n    \"\"\"\n    print(\"--- PoC: Incorrect Scope Path Checking (Authorization Bypass) ---\")\n    \n    issuer = \"https://scitokens.org/unittest\"\n    enforcer = scitokens.Enforcer(issuer)\n    \n    # Create a token with access to /john\n    token = scitokens.SciToken()\n    token['iss'] = issuer\n    token['scope'] = \"read:/john\"\n    \n    print(f\"Authorized path in scope: /john\")\n    \n    # 1. Test access to /john/file (should be allowed)\n    print(f\"[1] Testing legitimate subpath: /john/file\")\n    if enforcer.test(token, 'read', '/john/file'):\n        print(\"    -> Access GRANTED (Correct behavior)\")\n    else:\n        print(\"    -> Access DENIED (Incorrect behavior - should have access to subpaths)\")\n\n    # 2. Test access to /johnathan (SHOULD BE DENIED)\n    print(f\"[2] Testing illegitimate sibling path: /johnathan\")\n    if enforcer.test(token, 'read', '/johnathan'):\n        print(\"    -> [VULNERABILITY] Access GRANTED! This is an authorization bypass.\")\n    else:\n        print(\"    -> Access DENIED (Correct behavior - fix is working)\")\n\n    # 3. Test access to /johnny (SHOULD BE DENIED)\n    print(f\"[3] Testing illegitimate sibling path: /johnny\")\n    if enforcer.test(token, 'read', '/johnny'):\n        print(\"    -> [VULNERABILITY] Access GRANTED! This is an authorization bypass.\")\n    else:\n        print(\"    -> Access DENIED (Correct behavior - fix is working)\")\n\nif __name__ == \"__main__\":\n    # Ensure scitokens from src/ is available\n    sys.path.insert(0, \"src\")\n    poc_scope_bypass()\n\n```\n### Impact\nThis bug allows a user to access resources they are not authorized for. For example, if a system uses usernames as top-level directories in a shared storage, a user `john` might be able to read or write to the directory of user `johnathan` simply because their names share a prefix.",
+          "source": "https://api.osv.dev/v1/vulns/GHSA-w8fp-g9rh-34jh"
+        }
+      ],
+      "status": "ok"
+    },
+    "fix_commit": {
+      "status": "ok",
+      "sha": "7a237c0f642efb9e8c36ac564b745895cca83583",
+      "authored_at": "2026-03-13T10:49:49-05:00",
+      "committed_at": "2026-03-13T11:09:36-05:00",
+      "message": "Add scope path matching logic and corresponding unit tests for Enforcer",
+      "url": "https://github.com/scitokens/scitokens/commit/7a237c0f642efb9e8c36ac564b745895cca83583"
+    },
+    "pull_requests": [],
+    "pull_requests_status": "ok",
+    "enriched_at": "2026-11-14T01:34:37+00:00",
+    "note": "Human-written context from OSV and the project's git history. Answer-bearing: never include in model prompts."
+  }
+}

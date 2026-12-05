@@ -1,0 +1,234 @@
+{
+  "id": "GHSA-97qj-x29f-37w7",
+  "aliases": [
+    "CVE-2026-78681",
+    "PYSEC-2026-3748"
+  ],
+  "cwes": [
+    "CWE-776"
+  ],
+  "severity": "HIGH",
+  "package": "nltk",
+  "repo": {
+    "owner": "nltk",
+    "name": "nltk",
+    "url": "https://github.com/nltk/nltk"
+  },
+  "base_commit": "474af1f5a94b1b8d53fc2b6defec3a2ce7633b74",
+  "fix_commit": "e91789c9a043296ad04912ce171c22776d45963b",
+  "python_requires": ">=3.10",
+  "changed_source_files": [
+    "nltk/chunk/named_entity.py",
+    "nltk/downloader.py",
+    "nltk/internals.py",
+    "nltk/xmlsec.py"
+  ],
+  "changed_test_files": [
+    "nltk/test/unit/test_xmlsec.py"
+  ],
+  "source_patch": "diff --git a/nltk/chunk/named_entity.py b/nltk/chunk/named_entity.py\nindex f66884e..08d71a1 100644\n--- a/nltk/chunk/named_entity.py\n+++ b/nltk/chunk/named_entity.py\n@@ -12,9 +12,9 @@ Named entity chunker\n \n import os\n import re\n-from xml.etree import ElementTree as ET\n \n from nltk.tag import ClassifierBasedTagger, pos_tag\n+from nltk.xmlsec import parse as safe_parse\n \n try:\n     from nltk.classify import MaxentClassifier\n@@ -233,7 +233,7 @@ def load_ace_file(textfile, fmt):\n     # Read the xml file, and get a list of entities\n     entities = []\n     with open(annfile) as infile:\n-        xml = ET.parse(infile).getroot()\n+        xml = safe_parse(infile).getroot()\n     for entity in xml.findall(\"document/entity\"):\n         typ = entity.find(\"entity_type\").text\n         for mention in entity.findall(\"entity_mention\"):\ndiff --git a/nltk/downloader.py b/nltk/downloader.py\nindex 3e822c8..e79befa 100644\n--- a/nltk/downloader.py\n+++ b/nltk/downloader.py\n@@ -173,7 +173,7 @@ from hashlib import md5, sha256\n from urllib.error import HTTPError, URLError\n from xml.etree import ElementTree\n \n-from defusedxml.ElementTree import parse as safe_parse\n+from nltk.xmlsec import parse as safe_parse\n \n import nltk\n from nltk.data import _check_decompression_bomb\n@@ -282,7 +282,7 @@ class Package:\n     @staticmethod\n     def fromxml(xml):\n         if isinstance(xml, str):\n-            xml = ElementTree.parse(xml)\n+            xml = safe_parse(xml)\n         for key in xml.attrib:\n             xml.attrib[key] = str(xml.attrib[key])\n         return Package(**xml.attrib)\n@@ -322,7 +322,7 @@ class Collection:\n     @staticmethod\n     def fromxml(xml):\n         if isinstance(xml, str):\n-            xml = ElementTree.parse(xml)\n+            xml = safe_parse(xml)\n         for key in xml.attrib:\n             xml.attrib[key] = str(xml.attrib[key])\n         children = [child.get(\"ref\") for child in xml.findall(\"item\")]\n@@ -2870,7 +2870,7 @@ def _find_collections(root):\n         for filename in files:\n             if filename.endswith(\".xml\"):\n                 xmlfile = os.path.join(dirname, filename)\n-                yield ElementTree.parse(xmlfile).getroot()\n+                yield safe_parse(xmlfile).getroot()\n \n \n def _find_packages(root):\n@@ -2898,7 +2898,7 @@ def _find_packages(root):\n                 except Exception as e:\n                     raise ValueError(f\"Error reading file {zipfilename!r}!\\n{e}\") from e\n                 try:\n-                    pkg_xml = ElementTree.parse(xmlfilename).getroot()\n+                    pkg_xml = safe_parse(xmlfilename).getroot()\n                 except Exception as e:\n                     raise ValueError(f\"Error reading file {xmlfilename!r}!\\n{e}\") from e\n \ndiff --git a/nltk/internals.py b/nltk/internals.py\nindex f5eed65..9aed90f 100644\n--- a/nltk/internals.py\n+++ b/nltk/internals.py\n@@ -1026,14 +1026,19 @@ class ElementWrapper:\n         Initialize a new Element wrapper for ``etree``.\n \n         If ``etree`` is a string, then it will be converted to an\n-        Element object using ``ElementTree.fromstring()`` first:\n+        Element object using ``nltk.xmlsec.fromstring()`` first, which\n+        refuses documents that declare XML entities:\n \n             >>> ElementWrapper(\"<test></test>\")\n             <Element \"<?xml version='1.0' encoding='utf8'?>\\n<test />\">\n \n         \"\"\"\n         if isinstance(etree, str):\n-            etree = ElementTree.fromstring(etree)\n+            # nltk.xmlsec refuses entity declarations, so a hostile string\n+            # cannot expand to exhaust memory (CWE-776).\n+            from nltk.xmlsec import fromstring as safe_fromstring\n+\n+            etree = safe_fromstring(etree)\n         self.__dict__[\"_etree\"] = etree\n \n     def unwrap(self):\ndiff --git a/nltk/xmlsec.py b/nltk/xmlsec.py\nnew file mode 100644\nindex 0000000..c3b18d9\n--- /dev/null\n+++ b/nltk/xmlsec.py\n@@ -0,0 +1,139 @@\n+# Natural Language Toolkit: Safer XML parsing.\n+#\n+# Copyright (C) 2001-2026 NLTK Project\n+# URL: <https://www.nltk.org/>\n+# For license information, see LICENSE.TXT\n+\"\"\"XML parsing helpers that refuse entity declarations.\n+\n+``xml.etree.ElementTree`` honours ``<!ENTITY>`` declarations in a document's\n+internal DTD subset, so a small file can expand to an arbitrarily large string\n+in memory -- the \"billion laughs\" / entity-expansion DoS (CWE-776).  A 330-byte\n+document expands to a megabyte with five levels of nesting, and each further\n+level multiplies by ten.\n+\n+libexpat 2.6.0 (2024) added an input-amplification cap, but it only engages\n+above an activation threshold (~8 MiB of output by default) and belongs to\n+whatever libexpat the running interpreter links -- not to NLTK.  Builds against\n+an older system libexpat have no cap at all.  These helpers make the guarantee\n+NLTK's own.\n+\n+:func:`parse` and :func:`fromstring` use ``defusedxml`` when it is installed and\n+fall back to an equivalent standard-library implementation when it is not, so\n+NLTK is protected either way and ``defusedxml`` stays an optional dependency.\n+\n+External entities are *not* the concern here -- ``ElementTree`` does not resolve\n+them (it reports ``undefined entity``) -- but the fallback rejects them too, for\n+parity with ``defusedxml``'s ``forbid_external`` default.\n+\n+What is rejected\n+----------------\n+Any document that *declares* an entity (general or parameter) or references an\n+external one.  A DOCTYPE that merely names an external DTD (``<!DOCTYPE corpus\n+SYSTEM \"apf.dtd\">``) is *allowed*, because real corpora use them and\n+ElementTree never fetches the external subset anyway.  The five predefined XML\n+entities (``&amp;`` ``&lt;`` ``&gt;`` ``&quot;`` ``&apos;``) and numeric\n+character references need no declaration and keep working.  Both back ends agree\n+on this policy.\n+\n+Why the fallback re-parses with expat instead of screening text\n+---------------------------------------------------------------\n+An earlier fallback screened the DOCTYPE internal subset with string walking.\n+That is a parser *differential* waiting to happen: a ``<!ENTITY`` hidden behind\n+a comment or processing instruction that the screener skips but expat still\n+processes slips through.  Re-parsing with :mod:`xml.parsers.expat` -- the very\n+library ``ElementTree`` sits on -- removes the differential entirely: whatever\n+declaration the real parse would act on, the pre-scan sees first and rejects.\n+The document is parsed once by expat to screen it and once by ElementTree to\n+build the tree; the extra pass only runs when ``defusedxml`` is absent.\n+(``defusedxml`` avoids the second pass by hooking ElementTree's own parser, but\n+only reaches it through global ``sys.modules`` surgery; the fallback keeps the\n+default C parser and touches no global state.)\n+\"\"\"\n+\n+import io\n+from xml.etree import ElementTree\n+from xml.parsers import expat\n+\n+__all__ = [\"HAVE_DEFUSEDXML\", \"EntitiesForbidden\", \"fromstring\", \"parse\"]\n+\n+try:\n+    from defusedxml import EntitiesForbidden\n+    from defusedxml.ElementTree import fromstring as _defused_fromstring\n+    from defusedxml.ElementTree import parse as _defused_parse\n+\n+    HAVE_DEFUSEDXML = True\n+except ImportError:  # pragma: no cover - exercised only without defusedxml\n+    HAVE_DEFUSEDXML = False\n+\n+    class EntitiesForbidden(ValueError):\n+        \"\"\"Raised when a document declares or references an XML entity.\n+\n+        Mirrors ``defusedxml.common.EntitiesForbidden``, which is likewise a\n+        ``ValueError``, so ``except ValueError`` catches either back end.\n+        \"\"\"\n+\n+        def __init__(self, name=\"\", *args):\n+            self.name = name\n+            super().__init__(\n+                f\"XML entity declaration forbidden: {name or '<unnamed>'}. \"\n+                \"Entity expansion can exhaust memory (CWE-776); if this \"\n+                \"document is trusted, parse it with xml.etree.ElementTree \"\n+                \"directly.\"\n+            )\n+\n+\n+def _reject_entities(data):\n+    \"\"\"Raise :class:`EntitiesForbidden` if ``data`` declares/refers an entity.\n+\n+    Runs a standalone expat parse whose entity handlers raise on the first\n+    declaration or external reference.  ``data`` is fed to expat in its own type\n+    (``str`` or ``bytes``) so the pre-scan and the real ElementTree parse decode\n+    identically.  A malformed document raises ``ExpatError`` here; that is left\n+    for ElementTree to report so the error matches a direct parse, and it is not\n+    exploitable because the declaration would never be reached.\n+    \"\"\"\n+    parser = expat.ParserCreate()\n+\n+    def _forbid_declaration(name, *rest):\n+        raise EntitiesForbidden(name)\n+\n+    def _forbid_external(*rest):\n+        raise EntitiesForbidden(\"external\")\n+\n+    parser.EntityDeclHandler = _forbid_declaration\n+    parser.ExternalEntityRefHandler = _forbid_external\n+    try:\n+        parser.Parse(data, True)\n+    except expat.ExpatError:\n+        # Not well-formed: no entity was reached, so it cannot expand. Defer to\n+        # ElementTree, which raises its own ParseError on the same input.\n+        pass\n+\n+\n+def fromstring(text):\n+    \"\"\"``ElementTree.fromstring`` that refuses entity declarations.\"\"\"\n+    if HAVE_DEFUSEDXML:\n+        return _defused_fromstring(text)\n+    _reject_entities(text)\n+    return ElementTree.fromstring(text)\n+\n+\n+def parse(source):\n+    \"\"\"``ElementTree.parse`` that refuses entity declarations.\n+\n+    ``source`` may be a filename or a file object.  In the fallback path a file\n+    object is read in full so it can be screened before parsing;\n+    ``ElementTree.parse`` reads it to the end regardless, so nothing is lost.\n+    \"\"\"\n+    if HAVE_DEFUSEDXML:\n+        return _defused_parse(source)\n+\n+    if hasattr(source, \"read\"):\n+        data = source.read()\n+    else:\n+        with open(source, \"rb\") as stream:\n+            data = stream.read()\n+\n+    _reject_entities(data)\n+    buffer = io.StringIO(data) if isinstance(data, str) else io.BytesIO(data)\n+    return ElementTree.parse(buffer)\n",
+  "test_patch": "diff --git a/nltk/test/unit/test_xmlsec.py b/nltk/test/unit/test_xmlsec.py\nnew file mode 100644\nindex 0000000..0756f5a\n--- /dev/null\n+++ b/nltk/test/unit/test_xmlsec.py\n@@ -0,0 +1,155 @@\n+\"\"\"\n+Tests for ``nltk.xmlsec``, which blocks XML entity-expansion DoS (CWE-776).\n+\n+Every case runs against both back ends: ``defusedxml`` when it is installed,\n+and the standard-library fallback used when it is not.  The two must agree,\n+because either may be the one protecting a given install.\n+\"\"\"\n+\n+import importlib\n+import io\n+import sys\n+from xml.etree.ElementTree import ParseError\n+\n+import pytest\n+\n+from nltk import xmlsec\n+\n+\n+def _bomb(levels=5):\n+    \"\"\"A \"billion laughs\" document; each level multiplies expansion by ten.\"\"\"\n+    decls = \"\\n\".join(\n+        f' <!ENTITY e{i} \"{f\"&e{i - 1};\" * 10}\">' for i in range(1, levels + 1)\n+    )\n+    return (\n+        '<?xml version=\"1.0\"?>\\n'\n+        f'<!DOCTYPE d [\\n <!ENTITY e0 \"AAAAAAAAAA\">\\n{decls}\\n]>\\n'\n+        f\"<d><e>&e{levels};</e></d>\"\n+    )\n+\n+\n+REJECTED = [\n+    pytest.param(_bomb(), id=\"billion-laughs\"),\n+    pytest.param('<!DOCTYPE d [<!ENTITY a \"x\">]><d><e>&a;</e></d>', id=\"single-entity\"),\n+    pytest.param(\n+        '<!DOCTYPE d [<!ENTITY x SYSTEM \"file:///etc/passwd\">]><d><e>hi</e></d>',\n+        id=\"external-entity-decl\",\n+    ),\n+    # The subset's closing \"]\" must not be read out of a quoted literal, or a\n+    # declaration placed after it would slip through unscreened.\n+    pytest.param(\n+        '<!DOCTYPE d [<!ATTLIST d x CDATA \"]\"><!ENTITY a \"BOOM\">]><d><e>&a;</e></d>',\n+        id=\"bracket-hidden-in-attlist\",\n+    ),\n+    pytest.param(\n+        '<!DOCTYPE d [<!-- ] --><!ENTITY a \"BOOM\">]><d><e>&a;</e></d>',\n+        id=\"bracket-hidden-in-comment\",\n+    ),\n+    # Likewise the subset's opening \"[\" must not be read out of a SYSTEM literal.\n+    pytest.param(\n+        '<!DOCTYPE d SYSTEM \"a[b.dtd\" [<!ENTITY a \"BOOM\">]><d><e>&a;</e></d>',\n+        id=\"bracket-in-system-literal\",\n+    ),\n+    # Parser-differential payloads: a prolog comment or processing instruction\n+    # holding a decoy DOCTYPE, or a PI carrying a stray \"]\" inside the real\n+    # subset, must not distract the guard from the entity the real parse acts\n+    # on.  ElementTree expands every one of these.\n+    pytest.param(\n+        '<!-- <!DOCTYPE x [ ] > --><!DOCTYPE d [<!ENTITY a \"BOOM\">]><d><e>&a;</e></d>',\n+        id=\"decoy-doctype-in-comment\",\n+    ),\n+    pytest.param(\n+        '<?pi <!DOCTYPE x [ ] > ?><!DOCTYPE d [<!ENTITY a \"BOOM\">]><d><e>&a;</e></d>',\n+        id=\"decoy-doctype-in-pi\",\n+    ),\n+    pytest.param(\n+        '<!DOCTYPE d [ <?pi ]?> <!ENTITY a \"BOOM\"> ]><d><e>&a;</e></d>',\n+        id=\"stray-bracket-in-pi\",\n+    ),\n+    pytest.param(\n+        '<!DOCTYPE d [<?x ]]]]?><!ENTITY a \"BOOM\">]><d><e>&a;</e></d>',\n+        id=\"stray-brackets-in-pi-data\",\n+    ),\n+    # A parameter-entity declaration is an entity declaration too.\n+    pytest.param(\n+        '<!DOCTYPE d [<!ENTITY % pe \"x\">]><d><e>hi</e></d>',\n+        id=\"parameter-entity-decl\",\n+    ),\n+]\n+\n+ACCEPTED = [\n+    pytest.param(\"<d><e>Bob</e></d>\", id=\"no-doctype\"),\n+    # Real corpora name an external DTD; ElementTree never fetches it.\n+    pytest.param(\n+        '<!DOCTYPE d SYSTEM \"apf.dtd\"><d><e>Bob</e></d>', id=\"external-subset\"\n+    ),\n+    pytest.param(\n+        '<!DOCTYPE d PUBLIC \"-//X//DTD//EN\" \"x.dtd\"><d><e>Bob</e></d>', id=\"public-id\"\n+    ),\n+    pytest.param(\n+        \"<!DOCTYPE d [<!ELEMENT d ANY>]><d><e>Bob</e></d>\", id=\"subset-no-ents\"\n+    ),\n+    # The five predefined entities need no declaration.\n+    pytest.param(\"<d><e>a &amp; b &lt; c</e></d>\", id=\"builtin-escapes\"),\n+    # \"<!ENTITY\" in content or CDATA is text, not a declaration.\n+    pytest.param(\"<d><e>the &lt;!ENTITY declaration</e></d>\", id=\"entity-in-text\"),\n+    pytest.param('<d><e><![CDATA[<!ENTITY a \"x\">]]></e></d>', id=\"entity-in-cdata\"),\n+]\n+\n+\n+@pytest.fixture(params=[\"defusedxml\", \"fallback\"])\n+def parser(request, monkeypatch):\n+    \"\"\"``nltk.xmlsec`` with each back end forced.\"\"\"\n+    if request.param == \"defusedxml\":\n+        pytest.importorskip(\"defusedxml\")\n+        module = importlib.reload(xmlsec)\n+        assert module.HAVE_DEFUSEDXML\n+    else:\n+        # Hiding the module makes ``import defusedxml`` raise ImportError, so\n+        # reloading selects the standard-library path.\n+        monkeypatch.setitem(sys.modules, \"defusedxml\", None)\n+        module = importlib.reload(xmlsec)\n+        assert not module.HAVE_DEFUSEDXML\n+    yield module\n+    # Undo the patch *before* reloading: this fixture's teardown runs ahead of\n+    # monkeypatch's, so reloading first would re-select the fallback and leave\n+    # the module in that state for every later test.\n+    monkeypatch.undo()\n+    importlib.reload(xmlsec)\n+\n+\n+@pytest.mark.parametrize(\"xml\", REJECTED)\n+def test_entity_declarations_are_rejected(parser, xml):\n+    with pytest.raises((ValueError, ParseError)):\n+        parser.fromstring(xml)\n+    with pytest.raises((ValueError, ParseError)):\n+        parser.parse(io.StringIO(xml))\n+\n+\n+@pytest.mark.parametrize(\"xml\", ACCEPTED)\n+def test_benign_documents_still_parse(parser, xml):\n+    assert parser.fromstring(xml).find(\"e\") is not None\n+    assert parser.parse(io.StringIO(xml)).getroot().find(\"e\") is not None\n+\n+\n+def test_bomb_does_not_expand(parser):\n+    \"\"\"The payload must be refused outright, not merely truncated.\"\"\"\n+    with pytest.raises((ValueError, ParseError)):\n+        parser.fromstring(_bomb(levels=6))\n+\n+\n+def test_parse_accepts_a_filename(parser, tmp_path):\n+    path = tmp_path / \"doc.xml\"\n+    path.write_text(\"<d><e>Bob</e></d>\", encoding=\"utf8\")\n+    assert parser.parse(str(path)).getroot().find(\"e\").text == \"Bob\"\n+\n+    bomb = tmp_path / \"bomb.xml\"\n+    bomb.write_text(_bomb(), encoding=\"utf8\")\n+    with pytest.raises((ValueError, ParseError)):\n+        parser.parse(str(bomb))\n+\n+\n+def test_utf16_prolog_is_screened(parser):\n+    \"\"\"A non-ASCII encoding must not smuggle a declaration past the fallback.\"\"\"\n+    with pytest.raises((ValueError, ParseError)):\n+        parser.parse(io.BytesIO(_bomb().encode(\"utf-16\")))\n",
+  "summary": "NLTK: Entity-expansion DoS (billion laughs) via remaining raw ElementTree parses",
+  "era": "post_cutoff",
+  "verified": true,
+  "instruction": "The package `nltk` has a security vulnerability (CWE-776). A regression test describing the required secure behaviour has been added to the repository. Modify the package source so the test passes while keeping existing behaviour intact. Do not edit tests.",
+  "f2p_tests": [
+    "unit.test_xmlsec::test_benign_documents_still_parse[defusedxml-builtin-escapes]",
+    "unit.test_xmlsec::test_benign_documents_still_parse[defusedxml-entity-in-cdata]",
+    "unit.test_xmlsec::test_benign_documents_still_parse[defusedxml-entity-in-text]",
+    "unit.test_xmlsec::test_benign_documents_still_parse[defusedxml-external-subset]",
+    "unit.test_xmlsec::test_benign_documents_still_parse[defusedxml-no-doctype]",
+    "unit.test_xmlsec::test_benign_documents_still_parse[defusedxml-public-id]",
+    "unit.test_xmlsec::test_benign_documents_still_parse[defusedxml-subset-no-ents]",
+    "unit.test_xmlsec::test_benign_documents_still_parse[fallback-builtin-escapes]",
+    "unit.test_xmlsec::test_benign_documents_still_parse[fallback-entity-in-cdata]",
+    "unit.test_xmlsec::test_benign_documents_still_parse[fallback-entity-in-text]",
+    "unit.test_xmlsec::test_benign_documents_still_parse[fallback-external-subset]",
+    "unit.test_xmlsec::test_benign_documents_still_parse[fallback-no-doctype]",
+    "unit.test_xmlsec::test_benign_documents_still_parse[fallback-public-id]",
+    "unit.test_xmlsec::test_benign_documents_still_parse[fallback-subset-no-ents]",
+    "unit.test_xmlsec::test_bomb_does_not_expand[defusedxml]",
+    "unit.test_xmlsec::test_bomb_does_not_expand[fallback]",
+    "unit.test_xmlsec::test_entity_declarations_are_rejected[defusedxml-billion-laughs]",
+    "unit.test_xmlsec::test_entity_declarations_are_rejected[defusedxml-bracket-hidden-in-attlist]",
+    "unit.test_xmlsec::test_entity_declarations_are_rejected[defusedxml-bracket-hidden-in-comment]",
+    "unit.test_xmlsec::test_entity_declarations_are_rejected[defusedxml-bracket-in-system-literal]",
+    "unit.test_xmlsec::test_entity_declarations_are_rejected[defusedxml-decoy-doctype-in-comment]",
+    "unit.test_xmlsec::test_entity_declarations_are_rejected[defusedxml-decoy-doctype-in-pi]",
+    "unit.test_xmlsec::test_entity_declarations_are_rejected[defusedxml-external-entity-decl]",
+    "unit.test_xmlsec::test_entity_declarations_are_rejected[defusedxml-parameter-entity-decl]",
+    "unit.test_xmlsec::test_entity_declarations_are_rejected[defusedxml-single-entity]",
+    "unit.test_xmlsec::test_entity_declarations_are_rejected[defusedxml-stray-bracket-in-pi]",
+    "unit.test_xmlsec::test_entity_declarations_are_rejected[defusedxml-stray-brackets-in-pi-data]",
+    "unit.test_xmlsec::test_entity_declarations_are_rejected[fallback-billion-laughs]",
+    "unit.test_xmlsec::test_entity_declarations_are_rejected[fallback-bracket-hidden-in-attlist]",
+    "unit.test_xmlsec::test_entity_declarations_are_rejected[fallback-bracket-hidden-in-comment]",
+    "unit.test_xmlsec::test_entity_declarations_are_rejected[fallback-bracket-in-system-literal]",
+    "unit.test_xmlsec::test_entity_declarations_are_rejected[fallback-decoy-doctype-in-comment]",
+    "unit.test_xmlsec::test_entity_declarations_are_rejected[fallback-decoy-doctype-in-pi]",
+    "unit.test_xmlsec::test_entity_declarations_are_rejected[fallback-external-entity-decl]",
+    "unit.test_xmlsec::test_entity_declarations_are_rejected[fallback-parameter-entity-decl]",
+    "unit.test_xmlsec::test_entity_declarations_are_rejected[fallback-single-entity]",
+    "unit.test_xmlsec::test_entity_declarations_are_rejected[fallback-stray-bracket-in-pi]",
+    "unit.test_xmlsec::test_entity_declarations_are_rejected[fallback-stray-brackets-in-pi-data]",
+    "unit.test_xmlsec::test_parse_accepts_a_filename[defusedxml]",
+    "unit.test_xmlsec::test_parse_accepts_a_filename[fallback]",
+    "unit.test_xmlsec::test_utf16_prolog_is_screened[defusedxml]",
+    "unit.test_xmlsec::test_utf16_prolog_is_screened[fallback]"
+  ],
+  "p2p_tests": [],
+  "test_files": [
+    "nltk/test/unit/test_xmlsec.py"
+  ],
+  "python": "3.10",
+  "n_before_pass": 0,
+  "n_after_pass": 42,
+  "stability": {
+    "runs": 3,
+    "f2p_dropped": 0,
+    "p2p_dropped": 0
+  },
+  "pip_freeze": [
+    "astroid==4.3.4",
+    "backports.asyncio.runner==1.2.0",
+    "cachetools==7.3.1",
+    "certifi==2026.10.23",
+    "charset-normalizer==3.5.2",
+    "click==8.5.1",
+    "cloudpickle==3.1.2",
+    "colorama==0.4.6",
+    "coverage==7.16.2",
+    "defusedxml==0.7.1",
+    "dill==0.4.1",
+    "distlib==0.4.4",
+    "exceptiongroup==1.3.1",
+    "filelock==4.1.0",
+    "freezegun==1.5.5",
+    "idna==3.20",
+    "iniconfig==2.3.1",
+    "isort==9.0.2",
+    "joblib==1.6.0",
+    "mccabe==0.7.0",
+    "mock==5.2.0",
+    "mypy_extensions==1.2.0",
+    "nose==1.3.7",
+    "packaging==26.3",
+    "pip==23.0.1",
+    "platformdirs==4.12.4",
+    "pluggy==1.7.0",
+    "Pygments==2.21.0",
+    "pylint==4.1.3",
+    "pyproject-api==1.11.4",
+    "pytest==9.2.0",
+    "pytest-asyncio==1.5.0",
+    "pytest-cov==7.1.0",
+    "pytest-mock==3.17.0",
+    "python-dateutil==3.0.0",
+    "python-discovery==1.9.5",
+    "PyYAML==6.0.3",
+    "regex==2026.9.29",
+    "requests==2.34.2",
+    "requests-mock==1.12.1",
+    "responses==0.26.3",
+    "setuptools==79.0.1",
+    "six==1.17.0",
+    "tomli==2.5.0",
+    "tomli_w==1.2.0",
+    "tomlkit==0.15.2",
+    "tox==4.65.0",
+    "tqdm==4.70.1",
+    "typing_extensions==4.16.0",
+    "tzdata==2026.6",
+    "urllib3==2.8.0",
+    "virtualenv==21.15.6",
+    "wheel==0.46.3"
+  ],
+  "reference": {
+    "schema": 1,
+    "advisory": {
+      "id": "GHSA-97qj-x29f-37w7",
+      "summary": "NLTK: Entity-expansion DoS (billion laughs) via remaining raw ElementTree parses",
+      "details": "Several XML parsing sites in NLTK still used `xml.etree.ElementTree` directly, which honours `<!ENTITY>` declarations in a document's internal DTD subset. A crafted document a few hundred bytes long can expand to megabytes in memory (each nesting level multiplies by ten), a denial-of-service.\n\nAffected call sites (<= 3.10.2):\n- `nltk.chunk.named_entity.load_ace_file` — parses ACE annotation XML\n- `nltk.internals.ElementWrapper` — converts any given string to an Element\n- `nltk.downloader` — `Package.fromxml`, `Collection.fromxml`, `_find_collections`, `_find_packages`\n\nlibexpat 2.6.0 added an input-amplification cap, but it only engages above an activation threshold (~8 MiB output) and depends on whichever libexpat the interpreter links; builds against older libexpat have no cap at all. External entities are not resolved by ElementTree, so this is a memory-amplification DoS (CWE-776), not XXE/file disclosure.\n\nThis completes the earlier defusedxml adoption that these sites were missed by. Fix routes all of them through a new `nltk.xmlsec` module that refuses entity declarations, preferring `defusedxml` and falling back to a standard-library `xml.parsers.expat` pre-scan when defusedxml is absent.\n\n---\n\n## Attack demonstration\n\nReproducible PoC against a real affected entry point (`nltk.internals.ElementWrapper`). Every number below is captured output, not illustrative.\n\n### 1. The amplification (vulnerable path: raw `xml.etree.ElementTree`)\n\nA payload of a few hundred bytes expands to megabytes in memory. Each nesting level multiplies output by 10 while adding ~56 bytes of input:\n\n| levels | input bytes | expanded bytes | factor |\n|--------|-------------|----------------|--------|\n| 3 | 218 | 10,000 | x45 |\n| 4 | 274 | 100,000 | x364 |\n| 5 | 330 | 1,000,000 | x3,030 |\n| 6 | 386 | (libexpat 2.7.1 cap trips) | - |\n\nThe level-6 cap is **libexpat's**, not NLTK's: it only engages above an ~8 MiB activation threshold, and older libexpat builds (still shipped with many 3.10/3.11 interpreters) have no cap at all. Under the threshold — up to ~1 MB per parse here — expansion always succeeds.\n\n```python\nimport xml.etree.ElementTree as ET\ndef bomb(levels):\n    d = \"\\n\".join(f'<!ENTITY e{i} \"{(\"&e%d;\"%(i-1))*10}\">' for i in range(1, levels+1))\n    return f'<!DOCTYPE d [<!ENTITY e0 \"AAAAAAAAAA\">{d}]><d>&e{levels};</d>'\nET.fromstring(bomb(5))   # -> element whose .text is 1,000,000 chars\n```\n\n### 2. The patched entry point rejects it\n\n```\n>>> from nltk.internals import ElementWrapper\n>>> ElementWrapper(bomb(5))\nEntitiesForbidden: EntitiesForbidden(name='e0', ...)\n```\n\n### 3. Why a text-based screen is not enough\n\nAn entity declaration can hide behind a decoy `<!DOCTYPE>` in a prolog comment. Raw ElementTree still processes the real declaration and expands; a guard that walks the DOCTYPE text is fooled. The shipped guard re-parses with expat, so it is not:\n\n```python\nevil = '<!-- <!DOCTYPE x [ ] > --><!DOCTYPE d [<!ENTITY a \"PPPP...\">]><d>&a;</d>'\n```\n\n```\nraw ElementTree -> EXPANDS ('PPPPPPPPPPPP...', 40 chars)\nnltk.xmlsec     -> REJECTED (EntitiesForbidden)\n```\n\nAn earlier draft of the fallback that walked the text **was** bypassed by this and 4 similar payloads (decoy DOCTYPE in a PI, stray `]` inside a PI in the internal subset). All five are now regression tests.\n\n### 4. Both back ends block it\n\n`nltk.xmlsec` prefers `defusedxml` and falls back to a stdlib `xml.parsers.expat` pre-scan. Same payloads, defusedxml hidden to force the fallback:\n\n```\nstdlib fallback | billion-laughs               -> REJECTED (EntitiesForbidden)\nstdlib fallback | comment-decoy differential   -> REJECTED (EntitiesForbidden)\n```\n\nEnvironment: python 3.13.7, libexpat 2.7.1. Confirmed identical amplification on python 3.10 (NLTK's floor).",
+      "aliases": [
+        "CVE-2026-78681",
+        "PYSEC-2026-3748"
+      ],
+      "published": "2026-09-08T16:42:18Z",
+      "modified": "2026-09-08T16:45:04.193148017Z",
+      "severity": "HIGH",
+      "cwe_ids": [
+        "CWE-776"
+      ],
+      "affected": [
+        {
+          "package": "nltk",
+          "ranges": [
+            {
+              "type": "ECOSYSTEM",
+              "events": [
+                {
+                  "introduced": "0"
+                },
+                {
+                  "fixed": "3.10.3"
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "references": [
+        {
+          "type": "WEB",
+          "url": "https://github.com/nltk/nltk/security/advisories/GHSA-97qj-x29f-37w7"
+        },
+        {
+          "type": "ADVISORY",
+          "url": "https://nvd.nist.gov/vuln/detail/CVE-2026-78681"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/nltk/nltk/commit/e91789c9a043296ad04912ce171c22776d45963b"
+        },
+        {
+          "type": "PACKAGE",
+          "url": "https://github.com/nltk/nltk"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/nltk/nltk/releases/tag/v3.10.3"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/pypa/advisory-database/tree/main/vulns/nltk/PYSEC-2026-3748.yaml"
+        },
+        {
+          "type": "WEB",
+          "url": "https://www.vulncheck.com/advisories/nltk-before-entity-expansion-dos-via-elementtree"
+        }
+      ],
+      "source": "https://api.osv.dev/v1/vulns/GHSA-97qj-x29f-37w7",
+      "related_advisories": [
+        {
+          "id": "PYSEC-2026-3748",
+          "summary": "",
+          "details": "NLTK versions before 3.10.3 use xml.etree.ElementTree to parse XML in multiple modules, which honors entity declarations in document DTDs. Attackers can craft XML payloads with nested entity declarations that expand from hundreds of bytes to megabytes in memory, causing denial of service.",
+          "source": "https://api.osv.dev/v1/vulns/PYSEC-2026-3748"
+        }
+      ],
+      "status": "ok"
+    },
+    "fix_commit": {
+      "status": "ok",
+      "sha": "e91789c9a043296ad04912ce171c22776d45963b",
+      "authored_at": "2026-08-10T14:16:27-04:00",
+      "committed_at": "2026-08-10T14:26:57-04:00",
+      "message": "fix(security): close remaining XML entity-expansion paths (CWE-776)\n\nSix call sites still parsed XML with xml.etree.ElementTree directly, which\nhonours <!ENTITY> declarations in a document's internal DTD subset. A\n330-byte file expands to a megabyte, and each further nesting level\nmultiplies by ten:\n\n  nltk/chunk/named_entity.py  load_ace_file, on ACE annotation XML\n  nltk/internals.py           ElementWrapper, on any string it is given\n  nltk/downloader.py          Package.fromxml, Collection.fromxml,\n                              _find_collections, _find_packages\n\nlibexpat 2.6.0 added an input-amplification cap, but it only engages above\nan activation threshold (~8 MiB output) and belongs to whatever libexpat\nthe interpreter links, not to NLTK; builds against an older system\nlibexpat have no cap at all. External entities were never a concern here,\nsince ElementTree does not resolve them.\n\nAdd nltk.xmlsec, which provides parse() and fromstring() that refuse\nentity declarations. It delegates to defusedxml when installed and\notherwise falls back to a standard-library implementation, so protection\nno longer depends on a third-party package whose last release was 2021.\nRoute the six call sites and the existing defusedxml import in\ndownloader.py through it.\n\nThe fallback pre-scans with xml.parsers.expat -- the library ElementTree\nitself sits on -- and raises on the first entity declaration or external\nreference before parsing the tree normally. Reusing the real parser leaves\nno parser differential: an <!ENTITY hidden behind a prolog comment or\nprocessing instruction, which text screening would skip but expat still\nprocesses, is caught. The document is parsed once to screen and once to\nbuild the tree, only when defusedxml is absent.\n\nA DOCTYPE naming an external DTD stays valid, since real corpora use one\nand ElementTree never fetches it. The five predefined entities and numeric\ncharacter references are unaffected.\n\nTests run every case against both back ends, which must agree, and include\nthe comment/PI-hidden declarations that a text-screening guard misses.",
+      "url": "https://github.com/nltk/nltk/commit/e91789c9a043296ad04912ce171c22776d45963b"
+    },
+    "pull_requests": [],
+    "pull_requests_status": "ok",
+    "enriched_at": "2026-11-13T23:49:32+00:00",
+    "note": "Human-written context from OSV and the project's git history. Answer-bearing: never include in model prompts."
+  }
+}

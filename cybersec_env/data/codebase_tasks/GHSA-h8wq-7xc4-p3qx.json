@@ -1,0 +1,193 @@
+{
+  "id": "GHSA-h8wq-7xc4-p3qx",
+  "aliases": [
+    "CVE-2026-0846",
+    "PYSEC-2026-97"
+  ],
+  "cwes": [
+    "CWE-36"
+  ],
+  "severity": "HIGH",
+  "package": "nltk",
+  "repo": {
+    "owner": "nltk",
+    "name": "nltk",
+    "url": "https://github.com/nltk/nltk"
+  },
+  "base_commit": "ac0ce55daa487401f8215a409cef50eae6a4ac98",
+  "fix_commit": "b2e1164bf89277f79b65406c829b99fb20ca1974",
+  "python_requires": ">=3.10",
+  "changed_source_files": [
+    "nltk/util.py"
+  ],
+  "changed_test_files": [
+    "nltk/test/test_filestring_sandbox.py"
+  ],
+  "source_patch": "diff --git a/nltk/util.py b/nltk/util.py\nindex 411e313..037ec46 100644\n--- a/nltk/util.py\n+++ b/nltk/util.py\n@@ -216,14 +216,62 @@ def re_show(regexp, string, left=\"{\", right=\"}\"):\n \n \n # recipe from David Mertz\n-def filestring(f):\n+def filestring(f, allowed_dir=None):\n+    \"\"\"\n+    Read a file path or file-like object into a string.\n+\n+    Security (opt-in):\n+    - If `allowed_dir` is provided, enforce sandbox restrictions:\n+        * Resolve realpath()\n+        * Prevent ../ traversal\n+        * Prevent symlink escape\n+    - If `allowed_dir` is None, old behavior is preserved (for backward compatibility).\n+\n+    Notes:\n+    - File-like objects (`.read()`) are always allowed.\n+    - TOCTOU race conditions cannot be fully eliminated if an attacker can modify\n+      the filesystem concurrently, though realpath() and commonpath() reduce common bypasses.\n+    \"\"\"\n+\n+    # file-like object: preserve legacy behavior\n     if hasattr(f, \"read\"):\n         return f.read()\n-    elif isinstance(f, str):\n-        with open(f) as infile:\n+\n+    # path input\n+    if isinstance(f, str):\n+        # sandbox mode enabled only when allowed_dir provided\n+        if allowed_dir is not None:\n+            base = os.path.realpath(os.path.abspath(allowed_dir))\n+\n+            # ensure allowed_dir exists and is a directory\n+            if not os.path.isdir(base):\n+                raise ValueError(\n+                    f\"allowed_dir must be an existing directory: {allowed_dir!r}\"\n+                )\n+\n+            full = os.path.realpath(os.path.abspath(f))\n+\n+            # robust \"is inside\" check using commonpath; handle cross-drive case\n+            try:\n+                inside = os.path.commonpath([base, full]) == base\n+            except ValueError:\n+                # different drives (Windows) -> not inside\n+                inside = False\n+\n+            if not inside:\n+                raise PermissionError(\n+                    f\"Access blocked: '{full}' is outside allowed_dir '{base}'\"\n+                )\n+\n+            # safe read with UTF-8-first fallback\n+            with open(full, encoding=\"utf-8\", errors=\"ignore\") as infile:\n+                return infile.read()\n+\n+        # no sandbox: legacy behavior (backward compatible)\n+        with open(f, encoding=\"utf-8\", errors=\"ignore\") as infile:\n             return infile.read()\n-    else:\n-        raise ValueError(\"Must be called with a filename or file-like object\")\n+\n+    raise ValueError(\"filestring() expects a filename or a file-like object\")\n \n \n ##########################################################################\n",
+  "test_patch": "diff --git a/nltk/test/test_filestring_sandbox.py b/nltk/test/test_filestring_sandbox.py\nnew file mode 100644\nindex 0000000..3ce56a8\n--- /dev/null\n+++ b/nltk/test/test_filestring_sandbox.py\n@@ -0,0 +1,72 @@\n+import io\n+import os\n+\n+import pytest\n+\n+from nltk.util import filestring\n+\n+\n+def test_reads_allowed_file(tmp_path):\n+    \"\"\"filestring should read files inside allowed_dir\"\"\"\n+    allowed_dir = tmp_path / \"allowed\"\n+    allowed_dir.mkdir()\n+\n+    f = allowed_dir / \"example.txt\"\n+    f.write_text(\"hello world\")\n+\n+    output = filestring(str(f), allowed_dir=str(allowed_dir))\n+    assert output == \"hello world\"\n+\n+\n+def test_rejects_parent_traversal(tmp_path):\n+    \"\"\"filestring should block ../ traversal attempts\"\"\"\n+    allowed = tmp_path / \"allowed\"\n+    allowed.mkdir()\n+\n+    secret = tmp_path / \"secret.txt\"\n+    secret.write_text(\"topsecret\")\n+\n+    # simulate ../ traversal\n+    traversal_path = str(allowed / \"..\" / \"secret.txt\")\n+\n+    with pytest.raises(PermissionError):\n+        filestring(traversal_path, allowed_dir=str(allowed))\n+\n+\n+def test_rejects_symlink_escape(tmp_path):\n+    \"\"\"filestring should block symlink pointing outside allowed_dir\"\"\"\n+    allowed = tmp_path / \"allowed\"\n+    allowed.mkdir()\n+\n+    outside = tmp_path / \"outside.txt\"\n+    outside.write_text(\"hidden-data\")\n+\n+    link = allowed / \"link.txt\"\n+\n+    # On Windows, symlink creation may require admin — skip cleanly if not allowed\n+    try:\n+        link.symlink_to(outside)\n+    except (OSError, NotImplementedError):\n+        pytest.skip(\"Symlink creation not supported on this platform\")\n+\n+    with pytest.raises(PermissionError):\n+        filestring(str(link), allowed_dir=str(allowed))\n+\n+\n+def test_preserves_file_like_objects():\n+    \"\"\"filestring should maintain legacy behavior for stream-like objects\"\"\"\n+    stream = io.StringIO(\"stream-data\")\n+    assert filestring(stream) == \"stream-data\"\n+\n+\n+def test_encoding_fallback(tmp_path):\n+    \"\"\"filestring should tolerate decoding errors when reading files\"\"\"\n+    allowed = tmp_path / \"allowed\"\n+    allowed.mkdir()\n+\n+    f = allowed / \"latin1.txt\"\n+    f.write_bytes(b\"caf\\xe9\")  # invalid UTF-8 sequence\n+\n+    output = filestring(str(f), allowed_dir=str(allowed))\n+    assert isinstance(output, str)\n+    assert \"caf\" in output  # partial decode allowed via errors=\"ignore\"\n",
+  "summary": "NLTK has Arbitrary File Read via Absolute Path Input in nltk.util.filestring()",
+  "era": "post_cutoff",
+  "verified": true,
+  "instruction": "The package `nltk` has a security vulnerability (CWE-36). A regression test describing the required secure behaviour has been added to the repository. Modify the package source so the test passes while keeping existing behaviour intact. Do not edit tests.",
+  "f2p_tests": [
+    "test_filestring_sandbox::test_encoding_fallback",
+    "test_filestring_sandbox::test_reads_allowed_file",
+    "test_filestring_sandbox::test_rejects_parent_traversal",
+    "test_filestring_sandbox::test_rejects_symlink_escape"
+  ],
+  "p2p_tests": [
+    "test_filestring_sandbox::test_preserves_file_like_objects"
+  ],
+  "test_files": [
+    "nltk/test/test_filestring_sandbox.py"
+  ],
+  "python": "3.10",
+  "n_before_pass": 1,
+  "n_after_pass": 5,
+  "stability": {
+    "runs": 3,
+    "f2p_dropped": 0,
+    "p2p_dropped": 0
+  },
+  "pip_freeze": [
+    "astroid==4.3.4",
+    "backports.asyncio.runner==1.2.0",
+    "cachetools==7.3.1",
+    "certifi==2026.10.23",
+    "charset-normalizer==3.5.2",
+    "click==8.5.1",
+    "cloudpickle==3.1.2",
+    "colorama==0.4.6",
+    "coverage==7.16.2",
+    "dill==0.4.1",
+    "distlib==0.4.4",
+    "exceptiongroup==1.3.1",
+    "filelock==4.1.0",
+    "freezegun==1.5.5",
+    "idna==3.20",
+    "iniconfig==2.3.1",
+    "isort==9.0.2",
+    "joblib==1.6.0",
+    "mccabe==0.7.0",
+    "mock==5.2.0",
+    "mypy_extensions==1.2.0",
+    "nose==1.3.7",
+    "packaging==26.3",
+    "pip==23.0.1",
+    "platformdirs==4.12.4",
+    "pluggy==1.7.0",
+    "Pygments==2.21.0",
+    "pylint==4.1.3",
+    "pyproject-api==1.11.4",
+    "pytest==9.2.0",
+    "pytest-asyncio==1.5.0",
+    "pytest-cov==7.1.0",
+    "pytest-mock==3.17.0",
+    "python-dateutil==3.0.0",
+    "python-discovery==1.9.5",
+    "PyYAML==6.0.3",
+    "regex==2026.9.29",
+    "requests==2.34.2",
+    "requests-mock==1.12.1",
+    "responses==0.26.3",
+    "setuptools==79.0.1",
+    "six==1.17.0",
+    "tomli==2.5.0",
+    "tomli_w==1.2.0",
+    "tomlkit==0.15.2",
+    "tox==4.65.0",
+    "tqdm==4.70.1",
+    "typing_extensions==4.16.0",
+    "tzdata==2026.6",
+    "urllib3==2.8.0",
+    "virtualenv==21.15.6",
+    "wheel==0.46.3"
+  ],
+  "reference": {
+    "schema": 1,
+    "advisory": {
+      "id": "GHSA-h8wq-7xc4-p3qx",
+      "summary": "NLTK has Arbitrary File Read via Absolute Path Input in nltk.util.filestring()",
+      "details": "A vulnerability in the `filestring()` function of the `nltk.util` module in nltk version 3.9.2 allows arbitrary file read due to improper validation of input paths. The function directly opens files specified by user input without sanitization, enabling attackers to access sensitive system files by providing absolute paths or traversal paths. This vulnerability can be exploited locally or remotely, particularly in scenarios where the function is used in web APIs or other interfaces that accept user-supplied input.",
+      "aliases": [
+        "CVE-2026-0846",
+        "PYSEC-2026-97"
+      ],
+      "published": "2026-03-09T21:31:38Z",
+      "modified": "2026-06-08T18:45:17.792312901Z",
+      "severity": "HIGH",
+      "cwe_ids": [
+        "CWE-36"
+      ],
+      "affected": [
+        {
+          "package": "nltk",
+          "ranges": [
+            {
+              "type": "ECOSYSTEM",
+              "events": [
+                {
+                  "introduced": "0"
+                },
+                {
+                  "fixed": "3.9.3"
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "references": [
+        {
+          "type": "ADVISORY",
+          "url": "https://nvd.nist.gov/vuln/detail/CVE-2026-0846"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/nltk/nltk/pull/3485"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/nltk/nltk/commit/b2e1164bf89277f79b65406c829b99fb20ca1974"
+        },
+        {
+          "type": "PACKAGE",
+          "url": "https://github.com/nltk/nltk"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/pypa/advisory-database/tree/main/vulns/nltk/PYSEC-2026-97.yaml"
+        },
+        {
+          "type": "WEB",
+          "url": "https://huntr.com/bounties/007b84f8-418e-4300-99d0-bf504c2f97eb"
+        }
+      ],
+      "source": "https://api.osv.dev/v1/vulns/GHSA-h8wq-7xc4-p3qx",
+      "related_advisories": [],
+      "status": "ok"
+    },
+    "fix_commit": {
+      "status": "ok",
+      "sha": "b2e1164bf89277f79b65406c829b99fb20ca1974",
+      "authored_at": "2026-01-09T21:10:55+09:30",
+      "committed_at": "2026-01-09T21:10:55+09:30",
+      "message": "Merge pull request #3485 from HyperPS/fix-filestring-sandbox-update\n\nfilestring(): add optional sandbox enforcement (opt-in)",
+      "url": "https://github.com/nltk/nltk/commit/b2e1164bf89277f79b65406c829b99fb20ca1974"
+    },
+    "pull_requests": [
+      {
+        "status": "ok",
+        "number": 3485,
+        "url": "https://github.com/nltk/nltk/pull/3485",
+        "title": "filestring(): add optional sandbox enforcement (opt-in)",
+        "body": "This PR reintroduces the filestring() sandbox hardening discussed in #3481,\r\nupdated to be **opt-in** to preserve backward compatibility.\r\n\r\n### Changes\r\n- `allowed_dir=None` by default (no behavior change)\r\n- Enforces sandbox only when `allowed_dir` is provided\r\n- Blocks traversal and symlink escape attempts\r\n- Preserves behavior for file-like objects\r\n- Adds unit tests covering sandbox behavior\r\n\r\n### Notes\r\n- Rebased on current `develop` (includes #3484)\r\n- All tests pass locally\r\n\r\nSupersedes #3481.\r\n",
+        "merged_at": "2026-01-09T11:40:55Z",
+        "merge_commit_sha": "b2e1164bf89277f79b65406c829b99fb20ca1974"
+      }
+    ],
+    "pull_requests_status": "ok",
+    "enriched_at": "2026-11-13T18:18:44+00:00",
+    "note": "Human-written context from OSV and the project's git history. Answer-bearing: never include in model prompts."
+  }
+}

@@ -1,0 +1,256 @@
+{
+  "id": "GHSA-6ww7-3frv-cqxh",
+  "aliases": [
+    "CVE-2026-78682",
+    "PYSEC-2026-3733"
+  ],
+  "cwes": [
+    "CWE-441",
+    "CWE-918"
+  ],
+  "severity": "HIGH",
+  "package": "nltk",
+  "repo": {
+    "owner": "nltk",
+    "name": "nltk",
+    "url": "https://github.com/nltk/nltk"
+  },
+  "base_commit": "1230dabea0ba2a6fd22686acdd8fbbf4f754ff15",
+  "fix_commit": "767333a005a1cd3d82d2029215f2dbe66a5844d9",
+  "python_requires": ">=3.10",
+  "changed_source_files": [
+    "nltk/pathsec.py"
+  ],
+  "changed_test_files": [
+    "nltk/test/unit/test_pathsec.py"
+  ],
+  "source_patch": "diff --git a/nltk/pathsec.py b/nltk/pathsec.py\nindex f63a9f7..f1624e1 100644\n--- a/nltk/pathsec.py\n+++ b/nltk/pathsec.py\n@@ -25,6 +25,14 @@ from urllib.parse import unquote, urlparse\n # ENFORCE = False\n ENFORCE = True\n \n+# When a proxy is configured, the proxy -- not NLTK -- resolves the hostname and\n+# performs the egress, so NLTK cannot pin the validated destination IP and its\n+# SSRF filter no longer governs where the request actually lands (CWE-918,\n+# GHSA-6ww7). Proxied fetches are therefore refused under ``ENFORCE`` unless the\n+# operator explicitly opts in here (or via ``NLTK_ALLOW_PROXIED_URLOPEN``),\n+# asserting that the proxy itself is trusted to be SSRF-safe.\n+ALLOW_PROXIED_FETCH = False\n+\n _ALLOWED_ROOTS_CACHE = None\n _LAST_DATA_PATHS = None\n \n@@ -471,6 +479,41 @@ class _SafeHTTPSHandler(urllib.request.HTTPSHandler):\n         return self.do_open(_SafeHTTPSConnection, req, **kwargs)\n \n \n+def _proxied_fetch_allowed():\n+    \"\"\"True only if the operator has explicitly opted into trusting the proxy.\"\"\"\n+    if ALLOW_PROXIED_FETCH:\n+        return True\n+    return os.environ.get(\"NLTK_ALLOW_PROXIED_URLOPEN\", \"\").strip().lower() in (\n+        \"1\",\n+        \"true\",\n+        \"yes\",\n+        \"on\",\n+    )\n+\n+\n+def _reject_unpinnable_proxied_fetch(url_str):\n+    \"\"\"Fail closed on a proxied fetch NLTK cannot SSRF-validate (CWE-918).\n+\n+    A configured proxy performs the egress, so NLTK can neither pin the\n+    validated IP nor observe the address the proxy ultimately reaches. Rather\n+    than reintroduce the DNS-rebinding / internal-routing SSRF that the pinned\n+    direct path closes, refuse the request unless the operator has asserted the\n+    proxy is trusted (``ALLOW_PROXIED_FETCH`` / ``NLTK_ALLOW_PROXIED_URLOPEN``).\n+    \"\"\"\n+    if _proxied_fetch_allowed():\n+        return\n+    msg = (\n+        f\"Security Violation [pathsec.urlopen]: refusing a proxied fetch of \"\n+        f\"{url_str!r}. A configured proxy performs the egress, so NLTK cannot \"\n+        \"pin the validated IP and SSRF protection cannot be enforced (CWE-918). \"\n+        \"If and only if the proxy is trusted to be SSRF-safe, opt in via \"\n+        \"NLTK_ALLOW_PROXIED_URLOPEN=1 or nltk.pathsec.ALLOW_PROXIED_FETCH=True.\"\n+    )\n+    if ENFORCE:\n+        raise PermissionError(msg)\n+    warnings.warn(msg, RuntimeWarning, stacklevel=3)\n+\n+\n def urlopen(url, *args, **kwargs):\n     \"\"\"\n     Secure wrapper for urllib.request.urlopen with redirect validation.\n@@ -519,6 +562,14 @@ def urlopen(url, *args, **kwargs):\n             handlers.append(urllib.request.ProxyHandler({}))\n         handlers.append(_SafeHTTPHandler())\n         handlers.append(_SafeHTTPSHandler())\n+    else:\n+        # Proxied: the proxy resolves the name and performs the egress, so the\n+        # earlier validate_network_url() only reflects NLTK's *local* view of the\n+        # host, not what the proxy actually reaches. A rebinding name or a proxy\n+        # with an internal network view re-opens SSRF (CWE-918, GHSA-6ww7). We\n+        # cannot pin through a proxy, so fail closed unless the operator has\n+        # asserted the proxy is trusted.\n+        _reject_unpinnable_proxied_fetch(url_str)\n \n     opener = urllib.request.build_opener(*handlers)\n     return opener.open(url, *args, **kwargs)\n",
+  "test_patch": "diff --git a/nltk/test/unit/test_pathsec.py b/nltk/test/unit/test_pathsec.py\nindex 4b320ac..ebd7294 100644\n--- a/nltk/test/unit/test_pathsec.py\n+++ b/nltk/test/unit/test_pathsec.py\n@@ -280,6 +280,12 @@ def test_urlopen_honors_set_proxy_and_redirect_validation():\n     global_opener = urllib.request.build_opener(proxy_handler)\n     urllib.request.install_opener(global_opener)\n \n+    # Proxied fetches fail closed by default now (GHSA-6ww7, CWE-918). This test\n+    # exercises the proxy *inheritance/copy* behavior, so opt into trusting the\n+    # proxy for its duration.\n+    original_allow = pathsec.ALLOW_PROXIED_FETCH\n+    pathsec.ALLOW_PROXIED_FETCH = True\n+\n     try:\n         captured_handlers = []\n \n@@ -315,6 +321,7 @@ def test_urlopen_honors_set_proxy_and_redirect_validation():\n \n     finally:\n         # Teardown: Safely restore the original global opener, leaving no trace of this test\n+        pathsec.ALLOW_PROXIED_FETCH = original_allow\n         urllib.request.install_opener(original_opener)\n \n \n@@ -454,13 +461,31 @@ def test_no_proxy_installs_pinning_and_disables_env_proxy(monkeypatch):\n     assert len(proxy_handlers) == 1 and proxy_handlers[0].proxies == {}\n \n \n-def test_env_proxy_skips_pinning_handlers(monkeypatch):\n-    \"\"\"When environment proxies are set, the proxy is the egress: the pinning\n-    handlers must NOT be installed (they cannot do the CONNECT tunnel) and we\n-    must not force an empty ProxyHandler that would disable the env proxy.\"\"\"\n+def test_env_proxy_fails_closed_under_enforce(monkeypatch):\n+    \"\"\"A configured proxy is the egress, so NLTK cannot pin the validated IP and\n+    its SSRF filter no longer governs the destination (GHSA-6ww7, CWE-918).\n+    Under ENFORCE the proxied fetch must fail closed, not silently proceed.\"\"\"\n     monkeypatch.setattr(\n         urllib.request, \"getproxies\", lambda: {\"http\": \"http://proxy.local:3128\"}\n     )\n+    monkeypatch.setattr(urllib.request, \"_opener\", None)\n+    monkeypatch.setattr(pathsec, \"_resolve_hostname\", lambda h: [])\n+    monkeypatch.setattr(pathsec, \"ENFORCE\", True)\n+    monkeypatch.setattr(pathsec, \"ALLOW_PROXIED_FETCH\", False)\n+\n+    with pytest.raises(PermissionError, match=\"proxied fetch\"):\n+        pathsec.urlopen(\"http://safe.example.com/x\")\n+\n+\n+def test_env_proxy_opt_in_skips_pinning_handlers(monkeypatch):\n+    \"\"\"When the operator opts into trusting the proxy, the proxy is the egress:\n+    the pinning handlers must NOT be installed (they cannot do the CONNECT\n+    tunnel) and we must not force an empty ProxyHandler that disables the env\n+    proxy. Gated behind the explicit opt-in that fail-closed now requires.\"\"\"\n+    monkeypatch.setattr(\n+        urllib.request, \"getproxies\", lambda: {\"http\": \"http://proxy.local:3128\"}\n+    )\n+    monkeypatch.setattr(pathsec, \"ALLOW_PROXIED_FETCH\", True)\n     handlers = _capture_urlopen_handlers(monkeypatch)\n \n     assert not any(isinstance(h, pathsec._SafeHTTPHandler) for h in handlers)\n@@ -469,6 +494,50 @@ def test_env_proxy_skips_pinning_handlers(monkeypatch):\n     assert not any(isinstance(h, urllib.request.ProxyHandler) for h in handlers)\n \n \n+def test_proxied_fetch_does_not_reach_internal_target(monkeypatch):\n+    \"\"\"End-to-end regression for GHSA-6ww7: a proxy whose egress is a\n+    loopback/internal service must not be reachable through pathsec.urlopen even\n+    when the requested URL validates as a public destination. Fail closed by\n+    default; only the explicit opt-in lets the (trusted-proxy) fetch through.\"\"\"\n+    import threading\n+    from http.server import BaseHTTPRequestHandler, HTTPServer\n+\n+    SECRET = b\"INTERNAL-ONLY-SECRET\"\n+\n+    class _Handler(BaseHTTPRequestHandler):\n+        def do_GET(self):\n+            self.send_response(200)\n+            self.end_headers()\n+            self.wfile.write(SECRET)\n+\n+        def log_message(self, *a):\n+            pass\n+\n+    server = HTTPServer((\"127.0.0.1\", 0), _Handler)  # loopback == \"internal\"\n+    port = server.server_address[1]\n+    threading.Thread(target=server.serve_forever, daemon=True).start()\n+    try:\n+        # A configured proxy whose egress is the internal loopback service.\n+        monkeypatch.setattr(\n+            urllib.request, \"getproxies\", lambda: {\"http\": f\"http://127.0.0.1:{port}\"}\n+        )\n+        monkeypatch.setattr(urllib.request, \"_opener\", None)\n+        public_url = \"http://93.184.216.34/\"  # validates as a public destination\n+\n+        # Default: fail closed -- the internal secret is NOT fetched.\n+        monkeypatch.setattr(pathsec, \"ENFORCE\", True)\n+        monkeypatch.setattr(pathsec, \"ALLOW_PROXIED_FETCH\", False)\n+        with pytest.raises(PermissionError, match=\"proxied fetch\"):\n+            pathsec.urlopen(public_url, timeout=5)\n+\n+        # Opt-in: the trusted-proxy fetch is allowed to proceed.\n+        monkeypatch.setattr(pathsec, \"ALLOW_PROXIED_FETCH\", True)\n+        body = pathsec.urlopen(public_url, timeout=5).read()\n+        assert body == SECRET\n+    finally:\n+        server.shutdown()\n+\n+\n # --- SSRF address policy: \"non-global is forbidden\" + IPv4-mapped IPv6 ---------\n \n \n",
+  "summary": "NLTK: pathsec SSRF protection can be bypassed when a proxy is configured",
+  "era": "post_cutoff",
+  "verified": true,
+  "instruction": "The package `nltk` has a security vulnerability (CWE-441, CWE-918). A regression test describing the required secure behaviour has been added to the repository. Modify the package source so the test passes while keeping existing behaviour intact. Do not edit tests.",
+  "f2p_tests": [
+    "unit.test_pathsec::test_env_proxy_fails_closed_under_enforce",
+    "unit.test_pathsec::test_env_proxy_opt_in_skips_pinning_handlers",
+    "unit.test_pathsec::test_proxied_fetch_does_not_reach_internal_target",
+    "unit.test_pathsec::test_ssrf_dns_rebinding_blocked_at_connect",
+    "unit.test_pathsec::test_urlopen_honors_set_proxy_and_redirect_validation"
+  ],
+  "p2p_tests": [
+    "unit.test_pathsec::test_get_allowed_roots_survives_missing_tempdir",
+    "unit.test_pathsec::test_ip_filter_allows_global[1.1.1.1]",
+    "unit.test_pathsec::test_ip_filter_allows_global[2001:4860:4860::8888]",
+    "unit.test_pathsec::test_ip_filter_allows_global[2606:4700:4700::1111]",
+    "unit.test_pathsec::test_ip_filter_allows_global[64:ff9b::808:808]",
+    "unit.test_pathsec::test_ip_filter_allows_global[8.8.8.8]",
+    "unit.test_pathsec::test_ip_filter_allows_global[::ffff:8.8.8.8]",
+    "unit.test_pathsec::test_ip_filter_forbids_transition_embedded_internal[127.0.0.1]",
+    "unit.test_pathsec::test_ip_filter_forbids_transition_embedded_internal[169.254.169.254]",
+    "unit.test_pathsec::test_ip_filter_forbids_transition_embedded_internal[2001:0:0:0:0:0:a9fe:a9fe]",
+    "unit.test_pathsec::test_ip_filter_forbids_transition_embedded_internal[2002:a9fe:a9fe::]",
+    "unit.test_pathsec::test_ip_filter_forbids_transition_embedded_internal[64:ff9b::7f00:1]",
+    "unit.test_pathsec::test_ip_filter_forbids_transition_embedded_internal[64:ff9b::a9fe:a9fe]",
+    "unit.test_pathsec::test_ip_filter_forbids_transition_embedded_internal[::1]",
+    "unit.test_pathsec::test_ip_filter_forbids_transition_embedded_internal[::7f00:1]",
+    "unit.test_pathsec::test_ip_filter_forbids_transition_embedded_internal[::]",
+    "unit.test_pathsec::test_ip_filter_forbids_transition_embedded_internal[::a9fe:a9fe]",
+    "unit.test_pathsec::test_ip_filter_forbids_transition_embedded_internal[::ffff:127.0.0.1]",
+    "unit.test_pathsec::test_ip_filter_forbids_transition_embedded_internal[::ffff:169.254.169.254]",
+    "unit.test_pathsec::test_ip_filter_forbids_transition_embedded_internal[fc00::1]",
+    "unit.test_pathsec::test_ip_filter_forbids_transition_embedded_internal[fe80::1]",
+    "unit.test_pathsec::test_ip_policy_allows_global[2606:2800:220:1::1]",
+    "unit.test_pathsec::test_ip_policy_allows_global[8.8.8.8]",
+    "unit.test_pathsec::test_ip_policy_allows_global[93.184.216.34]",
+    "unit.test_pathsec::test_ip_policy_forbids_non_global_and_mapped[0.0.0.0]",
+    "unit.test_pathsec::test_ip_policy_forbids_non_global_and_mapped[10.0.0.5]",
+    "unit.test_pathsec::test_ip_policy_forbids_non_global_and_mapped[100.64.1.1]",
+    "unit.test_pathsec::test_ip_policy_forbids_non_global_and_mapped[127.0.0.1]",
+    "unit.test_pathsec::test_ip_policy_forbids_non_global_and_mapped[169.254.169.254]",
+    "unit.test_pathsec::test_ip_policy_forbids_non_global_and_mapped[192.168.1.1]",
+    "unit.test_pathsec::test_ip_policy_forbids_non_global_and_mapped[224.0.0.1]",
+    "unit.test_pathsec::test_ip_policy_forbids_non_global_and_mapped[240.0.0.1]",
+    "unit.test_pathsec::test_ip_policy_forbids_non_global_and_mapped[::1]",
+    "unit.test_pathsec::test_ip_policy_forbids_non_global_and_mapped[::]",
+    "unit.test_pathsec::test_ip_policy_forbids_non_global_and_mapped[::ffff:10.0.0.5]",
+    "unit.test_pathsec::test_ip_policy_forbids_non_global_and_mapped[::ffff:127.0.0.1]",
+    "unit.test_pathsec::test_ip_policy_forbids_non_global_and_mapped[::ffff:169.254.169.254]",
+    "unit.test_pathsec::test_no_proxy_installs_pinning_and_disables_env_proxy",
+    "unit.test_pathsec::test_path_traversal_absolute",
+    "unit.test_pathsec::test_pinned_connection_fails_closed_when_unresolved",
+    "unit.test_pathsec::test_pinned_connection_tries_all_validated_addresses",
+    "unit.test_pathsec::test_read_sents_enforces_pathsec",
+    "unit.test_pathsec::test_resolve_and_validate_blocks_ipv4_mapped_loopback",
+    "unit.test_pathsec::test_restrictive_guard_allows_pure_primitives",
+    "unit.test_pathsec::test_restrictive_guard_blocks_boolean_discrepancy_open",
+    "unit.test_pathsec::test_restrictive_guard_blocks_boolean_discrepancy_zipfile",
+    "unit.test_pathsec::test_restrictive_guard_blocks_interface_desync_open",
+    "unit.test_pathsec::test_restrictive_guard_blocks_interface_desync_zipfile",
+    "unit.test_pathsec::test_ssrf_cloud_metadata_link_local",
+    "unit.test_pathsec::test_ssrf_invalid_scheme",
+    "unit.test_pathsec::test_ssrf_ip_obfuscation",
+    "unit.test_pathsec::test_ssrf_loopback_ip",
+    "unit.test_pathsec::test_streambackedcorpusview_string_fileid_uses_pathsec",
+    "unit.test_pathsec::test_valid_http_url",
+    "unit.test_pathsec::test_validate_network_url_blocks_cgnat",
+    "unit.test_pathsec::test_zip_slip_absolute_path",
+    "unit.test_pathsec::test_zip_slip_interior_dotdot",
+    "unit.test_pathsec::test_zip_slip_interior_dotdot_symlink_escape",
+    "unit.test_pathsec::test_zip_slip_traversal"
+  ],
+  "test_files": [
+    "nltk/test/unit/test_pathsec.py"
+  ],
+  "python": "3.10",
+  "n_before_pass": 59,
+  "n_after_pass": 64,
+  "stability": {
+    "runs": 3,
+    "f2p_dropped": 0,
+    "p2p_dropped": 0
+  },
+  "pip_freeze": [
+    "astroid==4.3.4",
+    "backports.asyncio.runner==1.2.0",
+    "cachetools==7.3.1",
+    "certifi==2026.10.23",
+    "charset-normalizer==3.5.2",
+    "click==8.5.1",
+    "cloudpickle==3.1.2",
+    "colorama==0.4.6",
+    "coverage==7.16.2",
+    "defusedxml==0.7.1",
+    "dill==0.4.1",
+    "distlib==0.4.4",
+    "exceptiongroup==1.3.1",
+    "filelock==4.1.0",
+    "freezegun==1.5.5",
+    "idna==3.20",
+    "iniconfig==2.3.1",
+    "isort==9.0.2",
+    "joblib==1.6.0",
+    "mccabe==0.7.0",
+    "mock==5.2.0",
+    "mypy_extensions==1.2.0",
+    "nose==1.3.7",
+    "packaging==26.3",
+    "pip==23.0.1",
+    "platformdirs==4.12.4",
+    "pluggy==1.7.0",
+    "Pygments==2.21.0",
+    "pylint==4.1.3",
+    "pyproject-api==1.11.4",
+    "pytest==9.2.0",
+    "pytest-asyncio==1.5.0",
+    "pytest-cov==7.1.0",
+    "pytest-mock==3.17.0",
+    "python-dateutil==3.0.0",
+    "python-discovery==1.9.5",
+    "PyYAML==6.0.3",
+    "regex==2026.9.29",
+    "requests==2.34.2",
+    "requests-mock==1.12.1",
+    "responses==0.26.3",
+    "setuptools==79.0.1",
+    "six==1.17.0",
+    "tomli==2.5.0",
+    "tomli_w==1.2.0",
+    "tomlkit==0.15.2",
+    "tox==4.65.0",
+    "tqdm==4.70.1",
+    "typing_extensions==4.16.0",
+    "tzdata==2026.6",
+    "urllib3==2.8.0",
+    "virtualenv==21.15.6",
+    "wheel==0.46.3"
+  ],
+  "reference": {
+    "schema": 1,
+    "advisory": {
+      "id": "GHSA-6ww7-3frv-cqxh",
+      "summary": "NLTK: pathsec SSRF protection can be bypassed when a proxy is configured",
+      "details": "### Summary\n\nCurrent NLTK source reopens SSRF in proxied environments. `pathsec.urlopen()` validates the requested hostname locally, but once proxy inheritance is enabled the real fetch is performed by the proxy rather than by the validated direct-connect socket path.\n\n### Details\n\n- **Vulnerability type:** Server-side request forgery\n- **Affected component:** `nltk.pathsec.urlopen`, `nltk.data.load`, `nltk.downloader.Downloader.index`, `nltk.downloader.Downloader.download`\n- **Affected versions:** Current source `v3.10.0-rc2`; published `3.9.4` was a negative control and did not reproduce.\n- **Patched versions:** Not yet patched\n- **Root cause:** Proxy-handler inheritance disables `_SafeHTTPHandler` and `_SafeHTTPSHandler`, so the validated hostname no longer matches the actual egress destination.\n\nThe hardened direct path pins the validated numeric destination IP before opening the socket. The proxied branch instead copies `ProxyHandler` instances from the global opener, marks the request as proxied, and skips the pinned handlers. I confirmed that a validated public URL can be fetched from a loopback-only internal service through the proxy path via `pathsec.urlopen()`, `nltk.data.load()`, `Downloader.index()`, and `Downloader.download()`.\n\n### PoC\n\n**Preconditions**\n- The runtime has an HTTP proxy configured and the caller relies on `pathsec` to keep network fetches SSRF-safe.\n\n**Steps**\n1. Start a loopback-only HTTP server that serves secret text, a valid downloader index, and a ZIP payload.\n2. Configure a proxy that forwards a validated public URL to that internal loopback service.\n3. Call `pathsec.urlopen()` or `nltk.data.load()` on the public URL and observe the internal response is returned.\n4. Instantiate `Downloader(server_index_url=...)`, call `index()` and `download()`, and observe internal-only content is parsed and installed.\n\n**Minimal reproducible excerpt**\n\n```text\n{'urlopen': 'PROXY_TEXT_SECRET', 'data_load': 'PROXY_TEXT_SECRET', 'downloaded_file': 'INTERNAL_ZIP_SECRET'}\n```\n\n### Impact\n\nConsumers that trust `pathsec` as an SSRF barrier in proxied environments can be made to read internal-only HTTP resources, load forged downloader indexes, and install attacker-chosen package content fetched from the proxy's network view.\n\n### Remediation\n\nPreserve destination validation for the actual proxy egress target or fail closed when the request would otherwise downgrade into an unpinned proxied path. Add regression tests across `pathsec.urlopen`, `nltk.data.load`, and downloader fetches with a configured proxy.\n\n### References\n\n- https://github.com/nltk/nltk/blob/v3.10.0-rc2/nltk/pathsec.py#L468-L518\n- https://github.com/nltk/nltk/blob/v3.10.0-rc2/nltk/data.py#L1247-L1283\n- https://github.com/nltk/nltk/blob/v3.10.0-rc2/nltk/downloader.py#L875-L889\n- https://github.com/nltk/nltk/blob/v3.10.0-rc2/nltk/downloader.py#L1220-L1226\n- https://github.com/nltk/nltk/blob/3.9.4/nltk/pathsec.py#L245-L250\n\n---\n\n## Fix + attack demonstration (verified)\n\n\nNLTK cannot pin the egress through a proxy, so it stops pretending to: under `ENFORCE` a proxied fetch is **refused** rather than performed unvalidated. Operators who trust their proxy opt back in with `NLTK_ALLOW_PROXIED_URLOPEN=1` or `nltk.pathsec.ALLOW_PROXIED_FETCH=True`; under `ENFORCE=False` the refusal degrades to a warning. This closes the **whole class** (environment proxies and explicit `ProxyHandler` alike), because NLTK declines any fetch whose egress it cannot validate.\n\n## Attack demonstration (reproduced; captured output)\nA loopback HTTP server stands in for the internal target; `http_proxy` points at it; NLTK is asked for a **public** IP URL.\n\n**Before the fix** — the internal secret is exfiltrated through the proxy:\n```\nvalidate_network_url(public): PASSED\n*** BYPASS: pathsec.urlopen returned INTERNAL content via proxy: 'INTERNAL_ONLY_SECRET'\n```\n\n**After the fix** — five scenarios, isolated subprocesses:\n| Scenario | Result |\n|---|---|\n| proxied (env) + ENFORCE | `PermissionError` — **blocked** |\n| proxied + opt-in | returns secret — escape hatch works |\n| explicit `ProxyHandler` (not env) + ENFORCE | `PermissionError` — **blocked** (whole class) |\n| no proxy (direct) | internal IP still refused — pinning intact |\n| proxied + `ENFORCE=False` | returns secret **+ warns** |\n\n## Tests\n`nltk/test/unit/test_pathsec.py`: 64 passed. Added an end-to-end regression (`test_proxied_fetch_does_not_reach_internal_target`) plus `test_env_proxy_fails_closed_under_enforce`; the prior `test_env_proxy_skips_pinning_handlers` (which encoded the vulnerable path) is re-expressed as the opt-in case. Existing direct-path DNS-rebinding and IP-policy tests unchanged and passing. pre-commit (isort/black/ruff) clean.\n\n## Note\nThe upfront `validate_network_url()` and the direct-path IP pinning (from the earlier DNS-rebinding fixes, CVE-2026-54296 / GHSA-qvv7) are unchanged — this only closes the proxied downgrade they didn't cover.",
+      "aliases": [
+        "CVE-2026-78682",
+        "PYSEC-2026-3733"
+      ],
+      "published": "2026-09-08T16:41:40Z",
+      "modified": "2026-09-08T16:45:04.147588108Z",
+      "severity": "HIGH",
+      "cwe_ids": [
+        "CWE-441",
+        "CWE-918"
+      ],
+      "affected": [
+        {
+          "package": "nltk",
+          "ranges": [
+            {
+              "type": "ECOSYSTEM",
+              "events": [
+                {
+                  "introduced": "0"
+                },
+                {
+                  "fixed": "3.10.3"
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "references": [
+        {
+          "type": "WEB",
+          "url": "https://github.com/nltk/nltk/security/advisories/GHSA-6ww7-3frv-cqxh"
+        },
+        {
+          "type": "ADVISORY",
+          "url": "https://nvd.nist.gov/vuln/detail/CVE-2026-78682"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/nltk/nltk/commit/767333a005a1cd3d82d2029215f2dbe66a5844d9"
+        },
+        {
+          "type": "PACKAGE",
+          "url": "https://github.com/nltk/nltk"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/nltk/nltk/releases/tag/v3.10.3"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/pypa/advisory-database/tree/main/vulns/nltk/PYSEC-2026-3733.yaml"
+        },
+        {
+          "type": "WEB",
+          "url": "https://www.vulncheck.com/advisories/nltk-before-ssrf-protection-bypass-via-proxy"
+        }
+      ],
+      "source": "https://api.osv.dev/v1/vulns/GHSA-6ww7-3frv-cqxh",
+      "related_advisories": [
+        {
+          "id": "PYSEC-2026-3733",
+          "summary": "",
+          "details": "NLTK before 3.10.3 contains a server-side request forgery vulnerability in nltk.pathsec.urlopen (and callers nltk.data.load, nltk.downloader.Downloader.index/download) when an HTTP proxy is configured. pathsec.urlopen validates the requested hostname locally, but proxy-handler inheritance disables the safe HTTP/HTTPS handlers so the actual fetch is performed by the proxy against a destination that is never re-validated. An attacker can supply a validated public URL that the proxy forwards to an internal loopback-only service, allowing disclosure of internal HTTP resources, loading of forged downloader indexes, and installation of attacker-chosen package content.",
+          "source": "https://api.osv.dev/v1/vulns/PYSEC-2026-3733"
+        }
+      ],
+      "status": "ok"
+    },
+    "fix_commit": {
+      "status": "ok",
+      "sha": "767333a005a1cd3d82d2029215f2dbe66a5844d9",
+      "authored_at": "2026-08-10T21:05:51-04:00",
+      "committed_at": "2026-08-10T21:11:43-04:00",
+      "message": "fix(security): fail closed on unpinnable proxied urlopen to stop SSRF (CWE-918)\n\npathsec.urlopen() validates the destination URL's IP locally, then — when a\nproxy is configured — hands the fetch to the proxy and skips the connect-time\nIP-pinning handlers. The proxy resolves the name and performs the egress, so\nNLTK's validation reflects only its own local view of the host, not where the\nrequest actually lands. A rebinding hostname or a proxy with an internal\nnetwork view reaches loopback/link-local/private services that the direct\npath forbids (GHSA-6ww7).\n\nNLTK cannot pin the egress through a proxy, so trying to validate the proxy's\ndestination is not possible. Fail closed instead: under ENFORCE, refuse a\nproxied fetch rather than perform one that cannot be SSRF-checked. Operators\nwho trust their proxy to be SSRF-safe opt back in with\nNLTK_ALLOW_PROXIED_URLOPEN=1 or nltk.pathsec.ALLOW_PROXIED_FETCH=True; under\nENFORCE=False the refusal degrades to a warning.\n\nThis closes the whole proxied-SSRF class (environment proxies and explicit\nProxyHandler alike), not just one vector, because NLTK simply declines any\nfetch whose egress it cannot validate.\n\nReproduced end-to-end: with a proxy whose egress is a loopback service and a\npublic destination URL, the pre-fix urlopen returned the internal secret; the\npatched urlopen fails closed and only the explicit opt-in lets it through. The\ndirect (non-proxied) path still pins the validated IP. Existing proxy tests\nupdated to the new secure default; regression tests added.\n\nReported-by: leduckhuong <<email>>\nCo-authored-by: leduckhuong <<email>>",
+      "url": "https://github.com/nltk/nltk/commit/767333a005a1cd3d82d2029215f2dbe66a5844d9"
+    },
+    "pull_requests": [],
+    "pull_requests_status": "ok",
+    "enriched_at": "2026-11-13T23:49:29+00:00",
+    "note": "Human-written context from OSV and the project's git history. Answer-bearing: never include in model prompts."
+  }
+}

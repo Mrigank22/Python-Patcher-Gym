@@ -1,0 +1,264 @@
+{
+  "id": "GHSA-gm8q-m8mv-jj5m",
+  "aliases": [
+    "CVE-2025-64712",
+    "PYSEC-2026-558"
+  ],
+  "cwes": [
+    "CWE-22",
+    "CWE-73"
+  ],
+  "severity": "CRITICAL",
+  "package": "unstructured",
+  "repo": {
+    "owner": "Unstructured-IO",
+    "name": "unstructured",
+    "url": "https://github.com/Unstructured-IO/unstructured"
+  },
+  "base_commit": "1c519efef5f888ae02ee4621b213eda527662d5f",
+  "fix_commit": "b01d35b2373fd087d2e15162b9c021663c97155d",
+  "python_requires": ">=3.10.0",
+  "changed_source_files": [
+    "unstructured/__version__.py",
+    "unstructured/partition/msg.py"
+  ],
+  "changed_test_files": [
+    "test_unstructured/partition/test_msg.py"
+  ],
+  "source_patch": "diff --git a/unstructured/__version__.py b/unstructured/__version__.py\nindex 76895ff..4cd1404 100644\n--- a/unstructured/__version__.py\n+++ b/unstructured/__version__.py\n@@ -1 +1 @@\n-__version__ = \"0.18.17\"  # pragma: no cover\n+__version__ = \"0.18.18\"  # pragma: no cover\ndiff --git a/unstructured/partition/msg.py b/unstructured/partition/msg.py\nindex 7c43f46..d343409 100644\n--- a/unstructured/partition/msg.py\n+++ b/unstructured/partition/msg.py\n@@ -279,8 +279,23 @@ class _AttachmentPartitioner:\n         \"\"\"The original name of the attached file, no path.\n \n         This value is 'unknown' if it is not present in the MSG file (not expected).\n+        The filename is sanitized to prevent path traversal attacks.\n         \"\"\"\n-        return self._attachment.file_name or \"unknown\"\n+        raw_filename = self._attachment.file_name or \"unknown\"\n+\n+        # Sanitize the filename to prevent path traversal attacks\n+        # Remove any path components for both Unix and Windows paths\n+        # Use both separators to handle cross-platform attacks\n+        safe_filename = os.path.basename(raw_filename.replace(\"\\\\\", \"/\"))\n+\n+        # Remove null bytes and other control characters\n+        safe_filename = safe_filename.replace(\"\\0\", \"\")\n+\n+        # If the filename becomes empty after sanitization, use a default\n+        if not safe_filename or safe_filename in (\".\", \"..\"):\n+            safe_filename = \"unknown\"\n+\n+        return safe_filename\n \n     @lazyproperty\n     def _attachment_last_modified(self) -> str | None:\n",
+  "test_patch": "diff --git a/test_unstructured/partition/test_msg.py b/test_unstructured/partition/test_msg.py\nindex 94b12d5..2d77ad6 100644\n--- a/test_unstructured/partition/test_msg.py\n+++ b/test_unstructured/partition/test_msg.py\n@@ -309,6 +309,153 @@ def test_partition_msg_raises_TypeError_for_invalid_languages():\n # ================================================================================================\n \n \n+class DescribeMsgAttachmentFilenameSanitization:\n+    \"\"\"Unit-test suite for filename sanitization in MSG attachments (GHSA-gm8q-m8mv-jj5m).\"\"\"\n+\n+    def it_sanitizes_path_traversal_attempts(self, request: FixtureRequest):\n+        from unstructured.partition.msg import _AttachmentPartitioner\n+\n+        attachment = Mock()\n+        attachment.file_name = \"../../../etc/passwd\"\n+        attachment.file_bytes = b\"malicious content\"\n+        attachment.last_modified = None\n+\n+        opts = Mock()\n+        opts.metadata_last_modified = None\n+\n+        partitioner = _AttachmentPartitioner(attachment, opts)\n+\n+        assert partitioner._attachment_file_name == \"passwd\"\n+\n+    def it_sanitizes_absolute_unix_paths(self, request: FixtureRequest):\n+        from unstructured.partition.msg import _AttachmentPartitioner\n+\n+        attachment = Mock()\n+        attachment.file_name = \"/etc/passwd\"\n+        attachment.file_bytes = b\"malicious content\"\n+        attachment.last_modified = None\n+\n+        opts = Mock()\n+        opts.metadata_last_modified = None\n+\n+        partitioner = _AttachmentPartitioner(attachment, opts)\n+\n+        assert partitioner._attachment_file_name == \"passwd\"\n+\n+    def it_sanitizes_absolute_windows_paths(self, request: FixtureRequest):\n+        from unstructured.partition.msg import _AttachmentPartitioner\n+\n+        attachment = Mock()\n+        attachment.file_name = \"C:\\\\Windows\\\\System32\\\\config\\\\sam\"\n+        attachment.file_bytes = b\"malicious content\"\n+        attachment.last_modified = None\n+\n+        opts = Mock()\n+        opts.metadata_last_modified = None\n+\n+        partitioner = _AttachmentPartitioner(attachment, opts)\n+\n+        assert partitioner._attachment_file_name == \"sam\"\n+\n+    def it_removes_null_bytes_from_filenames(self, request: FixtureRequest):\n+        from unstructured.partition.msg import _AttachmentPartitioner\n+\n+        attachment = Mock()\n+        attachment.file_name = \"file\\x00.txt\"\n+        attachment.file_bytes = b\"content\"\n+        attachment.last_modified = None\n+\n+        opts = Mock()\n+        opts.metadata_last_modified = None\n+\n+        partitioner = _AttachmentPartitioner(attachment, opts)\n+\n+        assert partitioner._attachment_file_name == \"file.txt\"\n+        assert \"\\x00\" not in partitioner._attachment_file_name\n+\n+    def it_handles_dot_and_dotdot_filenames(self, request: FixtureRequest):\n+        from unstructured.partition.msg import _AttachmentPartitioner\n+\n+        opts = Mock()\n+        opts.metadata_last_modified = None\n+\n+        # Test single dot\n+        attachment1 = Mock()\n+        attachment1.file_name = \".\"\n+        attachment1.file_bytes = b\"content\"\n+        attachment1.last_modified = None\n+        partitioner1 = _AttachmentPartitioner(attachment1, opts)\n+        assert partitioner1._attachment_file_name == \"unknown\"\n+\n+        # Test double dot\n+        attachment2 = Mock()\n+        attachment2.file_name = \"..\"\n+        attachment2.file_bytes = b\"content\"\n+        attachment2.last_modified = None\n+        partitioner2 = _AttachmentPartitioner(attachment2, opts)\n+        assert partitioner2._attachment_file_name == \"unknown\"\n+\n+    def it_handles_missing_filename(self, request: FixtureRequest):\n+        from unstructured.partition.msg import _AttachmentPartitioner\n+\n+        attachment = Mock()\n+        attachment.file_name = None\n+        attachment.file_bytes = b\"content\"\n+        attachment.last_modified = None\n+\n+        opts = Mock()\n+        opts.metadata_last_modified = None\n+\n+        partitioner = _AttachmentPartitioner(attachment, opts)\n+\n+        assert partitioner._attachment_file_name == \"unknown\"\n+\n+    def it_allows_valid_filenames_through(self, request: FixtureRequest):\n+        from unstructured.partition.msg import _AttachmentPartitioner\n+\n+        attachment = Mock()\n+        attachment.file_name = \"document.pdf\"\n+        attachment.file_bytes = b\"content\"\n+        attachment.last_modified = None\n+\n+        opts = Mock()\n+        opts.metadata_last_modified = None\n+\n+        partitioner = _AttachmentPartitioner(attachment, opts)\n+\n+        assert partitioner._attachment_file_name == \"document.pdf\"\n+\n+    def it_handles_complex_path_traversal_with_mixed_separators(self, request: FixtureRequest):\n+        from unstructured.partition.msg import _AttachmentPartitioner\n+\n+        attachment = Mock()\n+        attachment.file_name = \"..\\\\../\\\\..\\\\etc/passwd\"\n+        attachment.file_bytes = b\"malicious content\"\n+        attachment.last_modified = None\n+\n+        opts = Mock()\n+        opts.metadata_last_modified = None\n+\n+        partitioner = _AttachmentPartitioner(attachment, opts)\n+\n+        assert partitioner._attachment_file_name == \"passwd\"\n+\n+    def it_handles_empty_string_filename(self, request: FixtureRequest):\n+        from unstructured.partition.msg import _AttachmentPartitioner\n+\n+        attachment = Mock()\n+        attachment.file_name = \"\"\n+        attachment.file_bytes = b\"content\"\n+        attachment.last_modified = None\n+\n+        opts = Mock()\n+        opts.metadata_last_modified = None\n+\n+        partitioner = _AttachmentPartitioner(attachment, opts)\n+\n+        assert partitioner._attachment_file_name == \"unknown\"\n+\n+\n class DescribeMsgPartitionerOptions:\n     \"\"\"Unit-test suite for `unstructured.partition.msg.MsgPartitionerOptions` objects.\"\"\"\n \n",
+  "summary": "Unstructured has Path Traversal via Malicious MSG Attachment that Allows Arbitrary File Write",
+  "era": "post_cutoff",
+  "verified": true,
+  "instruction": "The package `unstructured` has a security vulnerability (CWE-22, CWE-73). A regression test describing the required secure behaviour has been added to the repository. Modify the package source so the test passes while keeping existing behaviour intact. Do not edit tests.",
+  "f2p_tests": [
+    "test_unstructured.partition.test_msg.DescribeMsgAttachmentFilenameSanitization::it_handles_complex_path_traversal_with_mixed_separators",
+    "test_unstructured.partition.test_msg.DescribeMsgAttachmentFilenameSanitization::it_handles_dot_and_dotdot_filenames",
+    "test_unstructured.partition.test_msg.DescribeMsgAttachmentFilenameSanitization::it_removes_null_bytes_from_filenames",
+    "test_unstructured.partition.test_msg.DescribeMsgAttachmentFilenameSanitization::it_sanitizes_absolute_unix_paths",
+    "test_unstructured.partition.test_msg.DescribeMsgAttachmentFilenameSanitization::it_sanitizes_absolute_windows_paths",
+    "test_unstructured.partition.test_msg.DescribeMsgAttachmentFilenameSanitization::it_sanitizes_path_traversal_attempts"
+  ],
+  "p2p_tests": [
+    "test_unstructured.partition.test_msg.DescribeMsgAttachmentFilenameSanitization::it_allows_valid_filenames_through",
+    "test_unstructured.partition.test_msg.DescribeMsgAttachmentFilenameSanitization::it_handles_empty_string_filename",
+    "test_unstructured.partition.test_msg.DescribeMsgAttachmentFilenameSanitization::it_handles_missing_filename",
+    "test_unstructured.partition.test_msg.DescribeMsgPartitionerOptions::and_it_falls_back_to_the_MSG_file_path_arg_when_provided",
+    "test_unstructured.partition.test_msg.DescribeMsgPartitionerOptions::and_it_loads_the_msg_document_from_a_file_like_object_when_provided",
+    "test_unstructured.partition.test_msg.DescribeMsgPartitionerOptions::and_it_uses_the_last_modified_date_from_the_source_file_when_the_message_has_no_sent_date[2024-06-03T20:12:53]",
+    "test_unstructured.partition.test_msg.DescribeMsgPartitionerOptions::and_it_uses_the_last_modified_date_from_the_source_file_when_the_message_has_no_sent_date[None]",
+    "test_unstructured.partition.test_msg.DescribeMsgPartitionerOptions::and_it_uses_the_message_Date_header_when_metadata_last_modified_is_not_provided",
+    "test_unstructured.partition.test_msg.DescribeMsgPartitionerOptions::but_it_raises_when_neither_is_provided",
+    "test_unstructured.partition.test_msg.DescribeMsgPartitionerOptions::but_it_returns_None_when_neither_path_is_available",
+    "test_unstructured.partition.test_msg.DescribeMsgPartitionerOptions::it_knows_when_the_msg_is_encrypted[fake-email.msg-False]",
+    "test_unstructured.partition.test_msg.DescribeMsgPartitionerOptions::it_knows_when_the_msg_is_encrypted[fake-encrypted.msg-True]",
+    "test_unstructured.partition.test_msg.DescribeMsgPartitionerOptions::it_knows_whether_attachments_should_also_be_partitioned[False]",
+    "test_unstructured.partition.test_msg.DescribeMsgPartitionerOptions::it_knows_whether_attachments_should_also_be_partitioned[True]",
+    "test_unstructured.partition.test_msg.DescribeMsgPartitionerOptions::it_loads_the_msg_document_from_a_file_path_when_provided",
+    "test_unstructured.partition.test_msg.DescribeMsgPartitionerOptions::it_provides_access_to_pass_through_kwargs_collected_by_the_partitioner_function",
+    "test_unstructured.partition.test_msg.DescribeMsgPartitionerOptions::it_provides_email_specific_metadata_to_add_to_each_element",
+    "test_unstructured.partition.test_msg.DescribeMsgPartitionerOptions::it_uses_metadata_last_modified_when_provided_by_the_caller",
+    "test_unstructured.partition.test_msg.DescribeMsgPartitionerOptions::it_uses_the_metadata_file_path_arg_when_provided",
+    "test_unstructured.partition.test_msg::test_partition_msg_raises_with_missing_file",
+    "test_unstructured.partition.test_msg::test_partition_msg_raises_with_neither",
+    "test_unstructured.partition.test_msg::test_partition_msg_with_pgp_encrypted_message"
+  ],
+  "test_files": [
+    "test_unstructured/partition/test_msg.py"
+  ],
+  "python": "3.10",
+  "n_before_pass": 22,
+  "n_after_pass": 28,
+  "stability": {
+    "runs": 3,
+    "f2p_dropped": 0,
+    "p2p_dropped": 0
+  },
+  "pip_freeze": [
+    "aiofiles==25.1.0",
+    "annotated-types==0.7.0",
+    "anyio==4.16.0",
+    "autoflake==2.3.1",
+    "backoff==2.2.1",
+    "backports.asyncio.runner==1.2.0",
+    "beautifulsoup4==4.15.0",
+    "black==25.9.0",
+    "build==1.3.0",
+    "certifi==2026.10.23",
+    "cffi==2.1.1",
+    "cfgv==3.4.0",
+    "charset-normalizer==3.5.2",
+    "click==8.3.0",
+    "cloudpickle==3.1.2",
+    "coverage==7.11.0",
+    "cryptography==50.0.2",
+    "dataclasses-json==0.6.7",
+    "defusedxml==0.7.1",
+    "distlib==0.4.0",
+    "emoji==2.16.0",
+    "exceptiongroup==1.3.0",
+    "execnet==2.1.1",
+    "filelock==3.20.0",
+    "filetype==1.2.0",
+    "flake8==7.3.0",
+    "flake8-print==5.0.0",
+    "freezegun==1.5.5",
+    "grpcio==1.76.0",
+    "h11==0.16.0",
+    "html5lib==1.1",
+    "httpcore==1.0.9",
+    "httpx==0.28.1",
+    "identify==2.6.15",
+    "idna==3.20",
+    "iniconfig==2.3.0",
+    "joblib==1.6.0",
+    "langdetect==1.0.9",
+    "liccheck==0.9.2",
+    "lxml==6.1.3",
+    "marshmallow==3.26.2",
+    "mccabe==0.7.0",
+    "mock==5.2.0",
+    "mypy==1.18.2",
+    "mypy_extensions==1.1.0",
+    "nltk==3.10.4",
+    "nodeenv==1.9.1",
+    "nose==1.3.7",
+    "numpy==2.2.6",
+    "olefile==0.47",
+    "packaging==25.0",
+    "pathspec==0.12.1",
+    "pip==23.0.1",
+    "pip-tools==7.5.1",
+    "platformdirs==4.5.0",
+    "pluggy==1.6.0",
+    "pre_commit==4.3.0",
+    "psutil==7.2.2",
+    "pycodestyle==2.14.0",
+    "pycparser==3.11",
+    "pydantic==2.12.4",
+    "pydantic_core==2.41.5",
+    "pyflakes==3.4.0",
+    "Pygments==2.19.2",
+    "pypdf==7.1.0",
+    "pypdfium2==5.15.2",
+    "pyproject_hooks==1.2.0",
+    "pytest==8.4.2",
+    "pytest-asyncio==1.5.0",
+    "pytest-cov==7.0.0",
+    "pytest-mock==3.15.1",
+    "pytest-xdist==3.8.0",
+    "python-dateutil==2.9.0.post0",
+    "python-iso639==2026.7.23",
+    "python-magic==0.4.27",
+    "python-oxmsg==0.0.2",
+    "pytokens==0.3.0",
+    "PyYAML==6.0.3",
+    "RapidFuzz==3.14.5",
+    "regex==2026.9.29",
+    "requests==2.34.2",
+    "requests-mock==1.12.1",
+    "requests-toolbelt==1.0.0",
+    "responses==0.26.3",
+    "ruff==0.14.3",
+    "semantic-version==2.10.0",
+    "setuptools==79.0.1",
+    "six==1.17.0",
+    "soupsieve==2.10",
+    "toml==0.10.2",
+    "tomli==2.3.0",
+    "tqdm==4.70.1",
+    "types-click==7.1.8",
+    "types-Markdown==3.9.0.20250906",
+    "types-requests==2.32.4.20250913",
+    "types-tabulate==0.9.0.20241207",
+    "typing-inspect==0.9.0",
+    "typing-inspection==0.4.2",
+    "typing_extensions==4.15.0",
+    "unstructured-client==0.42.12",
+    "urllib3==2.5.0",
+    "virtualenv==20.35.4",
+    "webencodings==0.6.1",
+    "wheel==0.45.1",
+    "wrapt==2.5.2"
+  ],
+  "reference": {
+    "schema": 1,
+    "advisory": {
+      "id": "GHSA-gm8q-m8mv-jj5m",
+      "summary": "Unstructured has Path Traversal via Malicious MSG Attachment that Allows Arbitrary File Write",
+      "details": "A Path Traversal vulnerability in the `partition_msg` function allows an attacker to write or overwrite arbitrary files on the filesystem when processing malicious MSG files with attachments.\n\n  ## Impact\n  An attacker can craft a malicious .msg file with attachment filenames containing path traversal sequences (e.g.,\n  `../../../etc/cron.d/malicious`). When processed with `process_attachments=True`, the library writes the attachment to an\n  attacker-controlled path, potentially leading to:\n\n  - Arbitrary file overwrite\n  - Remote code execution (via overwriting configuration files, cron jobs, or Python packages)\n  - Data corruption\n  - Denial of service\n\n  ## Affected Functionality\n  The vulnerability affects the MSG file partitioning functionality when `process_attachments=True` is enabled.\n\n  ## Vulnerability Details\n  The library does not sanitize attachment filenames in MSG files before using them in file write operations, allowing directory\n  traversal sequences to escape the intended output directory.\n\n  ## Workarounds\n  Until patched, users can:\n  - Set `process_attachments=False` when processing untrusted MSG files\n  - Avoid processing MSG files from untrusted sources\n  - Implement additional filename validation before processing",
+      "aliases": [
+        "CVE-2025-64712",
+        "PYSEC-2026-558"
+      ],
+      "published": "2026-02-03T17:43:56Z",
+      "modified": "2026-09-10T03:50:34.982019627Z",
+      "severity": "CRITICAL",
+      "cwe_ids": [
+        "CWE-22",
+        "CWE-73"
+      ],
+      "affected": [
+        {
+          "package": "unstructured",
+          "ranges": [
+            {
+              "type": "ECOSYSTEM",
+              "events": [
+                {
+                  "introduced": "0"
+                },
+                {
+                  "fixed": "0.18.18"
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "references": [
+        {
+          "type": "WEB",
+          "url": "https://github.com/Unstructured-IO/unstructured/security/advisories/GHSA-gm8q-m8mv-jj5m"
+        },
+        {
+          "type": "ADVISORY",
+          "url": "https://nvd.nist.gov/vuln/detail/CVE-2025-64712"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/Unstructured-IO/unstructured/commit/b01d35b2373fd087d2e15162b9c021663c97155d"
+        },
+        {
+          "type": "PACKAGE",
+          "url": "https://github.com/Unstructured-IO/unstructured"
+        }
+      ],
+      "source": "https://api.osv.dev/v1/vulns/GHSA-gm8q-m8mv-jj5m",
+      "related_advisories": [],
+      "status": "ok"
+    },
+    "fix_commit": {
+      "status": "ok",
+      "sha": "b01d35b2373fd087d2e15162b9c021663c97155d",
+      "authored_at": "2025-11-06T18:14:56-05:00",
+      "committed_at": "2025-11-06T23:14:56Z",
+      "message": "fix: sanitize MSG attachment filenames to prevent path traversal (GHS… (#4117)\n\nSummary\n\nFixes path traversal vulnerability in email and MSG attachment filename\nhandling (GHSA-gm8q-m8mv-jj5m).\n\nChanges\n\nSecurity Fix\n\nSanitizes attachment filenames in _AttachmentPartitioner for both\nemail.py and msg.py\nUses os.path.basename() to strip path components from filenames\nNormalizes backslashes to forward slashes to handle Windows paths on\nUnix systems\nRemoves null bytes and other control characters\nHandles edge cases (empty strings, \".\", \"..\")\nDefaults to \"unknown\" for invalid or dangerous filenames\nTest Coverage\n\nAdded 17 comprehensive tests covering:\n\nPath traversal attempts (../../../etc/passwd)\nAbsolute Unix paths (/etc/passwd)\nAbsolute Windows paths (C:\\Windows\\System32\\config\\sam)\nNull byte injection (file\\x00.txt)\nDot and dotdot filenames (. and ..)\nMissing/empty filenames\nComplex mixed path separators\nValid filenames (ensuring they pass through unchanged)\nTest Results\n\n✅ All 17 new security tests pass\n✅ All 129 existing tests pass\n✅ No regressions\nSecurity Impact\n\nPrevents attackers from using malicious attachment filenames to write\nfiles outside the intended directory, which could lead to arbitrary file\nwrite vulnerabilities.\n\nChanges include comprehensive test coverage for various attack vectors\nand a version bump to 0.18.18.\n\n---------\n\nCo-authored-by: Claude <<email>>",
+      "url": "https://github.com/Unstructured-IO/unstructured/commit/b01d35b2373fd087d2e15162b9c021663c97155d"
+    },
+    "pull_requests": [
+      {
+        "status": "ok",
+        "number": 4117,
+        "url": "https://github.com/Unstructured-IO/unstructured/pull/4117",
+        "title": "fix: sanitize MSG attachment filenames to prevent path traversal (GHS…",
+        "body": "Summary\r\n\r\nFixes path traversal vulnerability in email and MSG attachment filename handling (GHSA-gm8q-m8mv-jj5m).\r\n\r\nChanges\r\n\r\nSecurity Fix\r\n\r\nSanitizes attachment filenames in _AttachmentPartitioner for both email.py and msg.py\r\nUses os.path.basename() to strip path components from filenames\r\nNormalizes backslashes to forward slashes to handle Windows paths on Unix systems\r\nRemoves null bytes and other control characters\r\nHandles edge cases (empty strings, \".\", \"..\")\r\nDefaults to \"unknown\" for invalid or dangerous filenames\r\nTest Coverage\r\n\r\nAdded 17 comprehensive tests covering:\r\n\r\nPath traversal attempts (../../../etc/passwd)\r\nAbsolute Unix paths (/etc/passwd)\r\nAbsolute Windows paths (C:\\Windows\\System32\\config\\sam)\r\nNull byte injection (file\\x00.txt)\r\nDot and dotdot filenames (. and ..)\r\nMissing/empty filenames\r\nComplex mixed path separators\r\nValid filenames (ensuring they pass through unchanged)\r\nTest Results\r\n\r\n✅ All 17 new security tests pass\r\n✅ All 129 existing tests pass\r\n✅ No regressions\r\nSecurity Impact\r\n\r\nPrevents attackers from using malicious attachment filenames to write files outside the intended directory, which could lead to arbitrary file write vulnerabilities.\r\n\r\nChanges include comprehensive test coverage for various attack vectors and a version bump to 0.18.18.\r\n\r\n",
+        "merged_at": "2025-11-06T23:58:34Z",
+        "merge_commit_sha": "b01d35b2373fd087d2e15162b9c021663c97155d"
+      }
+    ],
+    "pull_requests_status": "ok",
+    "enriched_at": "2026-11-13T14:28:56+00:00",
+    "note": "Human-written context from OSV and the project's git history. Answer-bearing: never include in model prompts."
+  }
+}

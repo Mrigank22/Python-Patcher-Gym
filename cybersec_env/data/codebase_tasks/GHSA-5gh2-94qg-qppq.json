@@ -1,0 +1,188 @@
+{
+  "id": "GHSA-5gh2-94qg-qppq",
+  "aliases": [
+    "CVE-2026-71513",
+    "PYSEC-2026-3867"
+  ],
+  "cwes": [
+    "CWE-502"
+  ],
+  "severity": "HIGH",
+  "package": "nltk",
+  "repo": {
+    "owner": "nltk",
+    "name": "nltk",
+    "url": "https://github.com/nltk/nltk"
+  },
+  "base_commit": "006000117a9e3132a8074d16f2587e837f41b9b0",
+  "fix_commit": "c3e37113742a1ebeeb4f2ca58941f320f98805ea",
+  "python_requires": ">=3.10",
+  "changed_source_files": [
+    "nltk/parse/transitionparser.py",
+    "nltk/picklesec.py",
+    "nltk/tokenize/punkt.py"
+  ],
+  "changed_test_files": [
+    "nltk/test/unit/test_pickle_allowlist_security.py"
+  ],
+  "source_patch": "diff --git a/nltk/parse/transitionparser.py b/nltk/parse/transitionparser.py\nindex 1799489..94ab45b 100644\n--- a/nltk/parse/transitionparser.py\n+++ b/nltk/parse/transitionparser.py\n@@ -27,7 +27,20 @@ from nltk.picklesec import allowlisted_pickle_load\n # model is a trained scikit-learn classifier backed by numpy/scipy arrays, so\n # allowing only these scientific-stack modules lets a genuine model load while\n # blocking arbitrary-code gadgets (os, posix, subprocess, builtins, ...).\n+#\n+# These are broad namespaces (numpy array unpickling needs submodules such as\n+# ``numpy._core.multiarray``), so AllowlistUnpickler's dotted-name guard and its\n+# denied-module backstop do the heavy lifting: a crafted pickle can no longer\n+# reach ``numpy.f2py.crackfortran.myeval`` (an eval sink under the allowed\n+# ``numpy`` namespace) or a dotted ``sklearn.os.system`` (GHSA-x99w / GHSA-4489).\n _MODEL_ALLOWED_MODULES = (\"numpy\", \"scipy\", \"sklearn\")\n+# Exact primitives a fitted model's containers may reference.\n+_MODEL_ALLOWED_GLOBALS = (\n+    (\"collections\", \"defaultdict\"),\n+    (\"collections\", \"OrderedDict\"),\n+    (\"builtins\", \"int\"),\n+    (\"builtins\", \"float\"),\n+)\n \n \n class Configuration:\n@@ -568,7 +581,11 @@ class TransitionParser(ParserI):\n         # nltk/picklesec.py and huntr report\n         # https://huntr.com/bounties/38abc191-0525-42a1-96fd-262c1c187012\n         with open(modelFile, \"rb\") as f:\n-            model = allowlisted_pickle_load(f, allowed_modules=_MODEL_ALLOWED_MODULES)\n+            model = allowlisted_pickle_load(\n+                f,\n+                allowed_modules=_MODEL_ALLOWED_MODULES,\n+                allowed_globals=_MODEL_ALLOWED_GLOBALS,\n+            )\n         operation = Transition(self._algorithm)\n \n         for depgraph in depgraphs:\ndiff --git a/nltk/picklesec.py b/nltk/picklesec.py\nindex c4fa2c6..194d605 100644\n--- a/nltk/picklesec.py\n+++ b/nltk/picklesec.py\n@@ -22,6 +22,7 @@ Helpers for safer and/or more explicit pickle usage in NLTK.\n from __future__ import annotations\n \n import pickle\n+import types\n import warnings\n from collections.abc import Iterable\n from typing import Any, BinaryIO\n@@ -77,17 +78,98 @@ def pickle_load(\n     return WarningUnpickler(file, context=context).load()\n \n \n+# Modules whose globals are never safe to reconstruct from an untrusted pickle,\n+# even when a broad parent namespace is allowlisted. This denylist is a\n+# defense-in-depth backstop: if a caller (now or in the future) allows a wide\n+# namespace such as ``numpy`` or ``nltk.tokenize``, an in-namespace gadget like\n+# ``numpy.f2py.crackfortran.myeval`` (eval sink) or\n+# ``nltk.tokenize.repp.ReppTokenizer._execute`` (subprocess sink) still cannot\n+# be resolved (GHSA-x99w). Matched by exact module or ``prefix + \".\"``.\n+_DENIED_MODULE_PREFIXES = (\n+    \"os\",\n+    \"nt\",\n+    \"posix\",\n+    \"subprocess\",\n+    \"sys\",\n+    \"socket\",\n+    \"shutil\",\n+    \"signal\",\n+    \"pty\",\n+    \"popen2\",\n+    \"commands\",\n+    \"ctypes\",\n+    \"importlib\",\n+    \"runpy\",\n+    \"builtins\",  # builtins.int etc. must be requested via allowed_globals\n+    \"webbrowser\",\n+    \"pdb\",\n+    \"bdb\",\n+    \"code\",\n+    \"codeop\",\n+    \"multiprocessing\",\n+    \"asyncio\",\n+    \"threading\",\n+    \"pickle\",\n+    \"numpy.f2py\",\n+    \"numpy.ctypeslib\",\n+    \"numpy.distutils\",\n+    \"numpy.testing\",\n+    \"nltk.tokenize.repp\",\n+    \"nltk.internals\",\n+)\n+\n+# Individual dangerous globals that live in an *allowed* namespace and so are\n+# not caught by :data:`_DENIED_MODULE_PREFIXES`. ``numpy.load`` (and friends)\n+# have ``__module__ == \"numpy\"`` yet perform file / nested-pickle I/O, so a\n+# broad ``numpy`` allow (needed for genuine array unpickling) would otherwise\n+# expose them. Matched both on the requested ``(module, name)`` and on the\n+# resolved object's ``(__module__, __qualname__)``.\n+_DENIED_GLOBALS = frozenset(\n+    {\n+        (\"numpy\", \"load\"),\n+        (\"numpy\", \"loadtxt\"),\n+        (\"numpy\", \"fromfile\"),\n+        (\"numpy\", \"fromregex\"),\n+        (\"numpy\", \"genfromtxt\"),\n+        (\"numpy\", \"save\"),\n+        (\"numpy\", \"savez\"),\n+        (\"numpy\", \"savez_compressed\"),\n+        (\"numpy\", \"savetxt\"),\n+        (\"numpy\", \"memmap\"),\n+        (\"numpy\", \"DataSource\"),\n+        (\"numpy\", \"vectorize\"),\n+        (\"pandas\", \"read_pickle\"),\n+    }\n+)\n+\n+\n class AllowlistUnpickler(pickle.Unpickler):\n     \"\"\"\n     Unpickler that only reconstructs an explicit, audited allowlist of globals.\n \n     Two complementary allowlists are supported:\n \n-    - ``allowed_globals``: a set of exact ``(module, qualname)`` pairs.\n+    - ``allowed_globals``: a set of exact ``(module, qualname)`` pairs. Use this\n+      for individual safe globals from an otherwise-dangerous module, e.g.\n+      ``(\"builtins\", \"int\")``.\n     - ``allowed_modules``: a set of module names; a global is permitted when its\n       module equals an allowed name or is a submodule of one (i.e. ``module``\n       equals ``name`` or starts with ``name + \".\"``).\n \n+    Three hard guards apply *before* the allowlists and cannot be opted out of:\n+\n+    1. A dotted ``name`` is rejected. For pickle protocol >= 4,\n+       ``pickle.Unpickler.find_class`` resolves a dotted ``name`` through\n+       :func:`getattr` chaining, so an attacker who is allowed the module\n+       ``sklearn`` could otherwise request ``sklearn.os.system`` and reach a\n+       command-execution sink the module allowlist never intended (GHSA-4489).\n+       Legitimate model globals are always a single qualname.\n+    2. Globals from a denied module (:data:`_DENIED_MODULE_PREFIXES`) are\n+       rejected even if a parent namespace is allowlisted, so an in-namespace\n+       gadget cannot ride a broad ``allowed_modules`` entry (GHSA-x99w).\n+    3. ``builtins`` is denied wholesale; individual safe builtins must be named\n+       explicitly via ``allowed_globals``.\n+\n     Anything not covered by either allowlist raises ``UnpicklingError`` before\n     the global is resolved, so dangerous callables such as ``os.system`` or\n     ``builtins.eval`` can never be reconstructed from an untrusted pickle. This\n@@ -110,20 +192,118 @@ class AllowlistUnpickler(pickle.Unpickler):\n         self._allowed_globals = set(allowed_globals)\n         self._allowed_modules = tuple(allowed_modules)\n \n+    @staticmethod\n+    def _module_denied(module: str) -> bool:\n+        return any(\n+            module == deny or module.startswith(deny + \".\")\n+            for deny in _DENIED_MODULE_PREFIXES\n+        )\n+\n     def _module_allowed(self, module: str) -> bool:\n         return any(\n             module == name or module.startswith(name + \".\")\n             for name in self._allowed_modules\n         )\n \n+    def _resolve(self, module: str, name: str) -> Any:\n+        # Resolve, then apply post-resolution defense in depth. A prefix\n+        # ``allowed_modules`` entry (needed for e.g. numpy array unpickling)\n+        # otherwise exposes *every* attribute of every module in the namespace:\n+        # bare module objects, re-exports whose real home is a dangerous module,\n+        # and dangerous same-module callables such as ``numpy.load`` (a nested\n+        # unpickle sink). Reject those even though the requested module string\n+        # itself is allowlisted.\n+        obj = super().find_class(module, name)\n+        if isinstance(obj, types.ModuleType):\n+            raise pickle.UnpicklingError(\n+                f\"global '{module}.{name}' resolves to a module object, which is \"\n+                \"not a reconstructable class/function\"\n+            )\n+        true_module = getattr(obj, \"__module__\", None)\n+        true_qualname = getattr(obj, \"__qualname__\", name)\n+        # An audited safe primitive keeps its exemption even though its real home\n+        # (e.g. ``builtins``) is a denied module.\n+        if (true_module, true_qualname) not in _SAFE_DENIED_GLOBALS:\n+            if true_module and self._module_denied(true_module):\n+                raise pickle.UnpicklingError(\n+                    f\"global '{module}.{name}' re-exports {true_module}.\"\n+                    f\"{true_qualname} from a denied module\"\n+                )\n+        if (true_module, true_qualname) in _DENIED_GLOBALS:\n+            raise pickle.UnpicklingError(\n+                f\"global '{module}.{name}' ({true_module}.{true_qualname}) is a \"\n+                \"denied callable and cannot be reconstructed from an untrusted \"\n+                \"pickle\"\n+            )\n+        return obj\n+\n     def find_class(self, module: str, name: str) -> Any:\n-        if (module, name) in self._allowed_globals or self._module_allowed(module):\n-            return super().find_class(module, name)\n+        # Guard 1: reject dotted names -- find_class would getattr-chain them\n+        # (proto >= 4), reaching e.g. `<allowed_module>.os.system` (GHSA-4489).\n+        if \".\" in name:\n+            raise pickle.UnpicklingError(\n+                f\"global '{module}.{name}' has a dotted name, which is forbidden \"\n+                \"(attribute-traversal pickle RCE, GHSA-4489)\"\n+            )\n+        # Guard 2: reject dunder names -- a prefix allow otherwise reaches module\n+        # internals like ``__builtins__`` / ``__loader__`` / ``__class__``.\n+        # Legitimate pickled globals are never dunders.\n+        if name.startswith(\"__\") and name.endswith(\"__\"):\n+            raise pickle.UnpicklingError(\n+                f\"global '{module}.{name}' has a dunder name, which is forbidden\"\n+            )\n+        # Guard 3: an exact denied global (e.g. ``numpy.load``) is rejected even\n+        # under an allowed namespace, before resolution.\n+        if (module, name) in _DENIED_GLOBALS:\n+            raise pickle.UnpicklingError(\n+                f\"global '{module}.{name}' is a denied callable and cannot be \"\n+                \"reconstructed from an untrusted pickle\"\n+            )\n+        # Guard 4: an exact allowlisted global is honored, unless it is from a\n+        # denied module and not one of the audited safe primitives (GHSA-x99w).\n+        if (module, name) in self._allowed_globals:\n+            if (\n+                self._module_denied(module)\n+                and (module, name) not in _SAFE_DENIED_GLOBALS\n+            ):\n+                raise pickle.UnpicklingError(\n+                    f\"global '{module}.{name}' is from a denied module and cannot \"\n+                    \"be reconstructed from an untrusted pickle\"\n+                )\n+            return self._resolve(module, name)\n+        if self._module_denied(module):\n+            raise pickle.UnpicklingError(\n+                f\"global '{module}.{name}' is from a denied module \"\n+                \"(defense-in-depth backstop, GHSA-x99w)\"\n+            )\n+        if self._module_allowed(module):\n+            return self._resolve(module, name)\n         raise pickle.UnpicklingError(\n             f\"global '{module}.{name}' is not in the pickle allowlist\"\n         )\n \n \n+# A tiny set of individually-safe globals that live in an otherwise-denied\n+# module. ``builtins`` is denied wholesale (Guard 3), but a few immutable\n+# builtin types are needed by legitimate model pickles (e.g. defaultdict's\n+# default_factory is ``int``). These are non-callable-as-a-sink primitives.\n+_SAFE_DENIED_GLOBALS = frozenset(\n+    {\n+        (\"builtins\", \"int\"),\n+        (\"builtins\", \"float\"),\n+        (\"builtins\", \"complex\"),\n+        (\"builtins\", \"bool\"),\n+        (\"builtins\", \"str\"),\n+        (\"builtins\", \"bytes\"),\n+        (\"builtins\", \"list\"),\n+        (\"builtins\", \"tuple\"),\n+        (\"builtins\", \"dict\"),\n+        (\"builtins\", \"set\"),\n+        (\"builtins\", \"frozenset\"),\n+    }\n+)\n+\n+\n def allowlisted_pickle_load(\n     file: BinaryIO,\n     *,\ndiff --git a/nltk/tokenize/punkt.py b/nltk/tokenize/punkt.py\nindex 7a072d7..48496d2 100644\n--- a/nltk/tokenize/punkt.py\n+++ b/nltk/tokenize/punkt.py\n@@ -117,7 +117,26 @@ from nltk.picklesec import allowlisted_pickle_load\n from nltk.probability import FreqDist\n from nltk.tokenize.api import TokenizerI\n \n-_PUNKT_ALLOWED_MODULES = (\"nltk.tokenize.punkt\", \"nltk.tokenize\")\n+# Exact ``(module, qualname)`` allowlist -- no namespace prefix. A prefix allow\n+# such as the previous ``(\"nltk.tokenize.punkt\", \"nltk.tokenize\")`` exposes every\n+# attribute of every module in the namespace (dunders like ``__builtins__``,\n+# re-exports, and ``ReppTokenizer._execute``), so Punkt loading is pinned to the\n+# exact classes a Punkt model reconstructs -- the Punkt classes plus a\n+# ``collections.defaultdict`` parameter table with an ``int`` default factory.\n+# Anything else fails closed (GHSA-x99w / GHSA-4489).\n+_PUNKT_ALLOWED_GLOBALS = (\n+    (\"nltk.tokenize.punkt\", \"PunktSentenceTokenizer\"),\n+    (\"nltk.tokenize.punkt\", \"PunktParameters\"),\n+    (\"nltk.tokenize.punkt\", \"PunktLanguageVars\"),\n+    (\"nltk.tokenize.punkt\", \"PunktToken\"),\n+    (\"nltk.tokenize.punkt\", \"PunktTrainer\"),\n+    (\"nltk.tokenize.punkt\", \"PunktBaseClass\"),\n+    (\"nltk.tokenize.punkt\", \"PunktTokenizer\"),\n+    # A PunktTrainer pickle stores frequency tables as FreqDist (a dict subclass).\n+    (\"nltk.probability\", \"FreqDist\"),\n+    (\"collections\", \"defaultdict\"),\n+    (\"builtins\", \"int\"),\n+)\n \n \n def punkt_pickle_load(file):\n@@ -127,11 +146,12 @@ def punkt_pickle_load(file):\n     Old NLTK Punkt models were distributed as pickle files containing\n     ``PunktParameters``, ``PunktLanguageVars``, and related classes.\n     This helper loads them through :class:`~nltk.picklesec.AllowlistUnpickler`\n-    restricted to the ``nltk.tokenize.punkt`` and ``nltk.tokenize`` modules,\n-    so arbitrary code gadgets (``os.system``, ``subprocess``, etc.) are blocked\n+    restricted to the exact Punkt classes (plus the ``collections``/``builtins``\n+    primitives a Punkt model needs), so arbitrary code gadgets (``os.system``,\n+    ``subprocess``, ``ReppTokenizer._execute``, ``numpy.load``, ...) are blocked\n     while legitimate Punkt objects reconstruct normally.\n     \"\"\"\n-    return allowlisted_pickle_load(file, allowed_modules=_PUNKT_ALLOWED_MODULES)\n+    return allowlisted_pickle_load(file, allowed_globals=_PUNKT_ALLOWED_GLOBALS)\n \n \n ######################################################################\n",
+  "test_patch": "diff --git a/nltk/test/unit/test_pickle_allowlist_security.py b/nltk/test/unit/test_pickle_allowlist_security.py\nindex f199ed8..274f31d 100644\n--- a/nltk/test/unit/test_pickle_allowlist_security.py\n+++ b/nltk/test/unit/test_pickle_allowlist_security.py\n@@ -132,3 +132,155 @@ def test_transitionparser_rejects_malicious_model(tmp_path):\n         parser.parse([gold_sent], str(model_path))\n \n     assert not marker.exists(), \"malicious model payload executed (RCE not blocked)\"\n+\n+\n+# --- GHSA-x99w / GHSA-4489: AllowlistUnpickler bypass regressions -------------\n+#\n+# The prior AllowlistUnpickler checked only the *module* against a prefix\n+# allowlist and never the *name*, so:\n+#   - a dotted name reached `<allowed_module>.os.system` (GHSA-4489), and\n+#   - a whole-namespace allow (`numpy`, `nltk.tokenize`) exposed in-namespace\n+#     gadgets like `numpy.f2py.crackfortran.myeval` / `ReppTokenizer._execute`\n+#     (GHSA-x99w).\n+# find_class now rejects dotted names and denies dangerous modules even under a\n+# broad allowed_modules entry.\n+\n+from nltk.picklesec import AllowlistUnpickler  # noqa: E402\n+\n+\n+def _global_pickle(module, name, arg):\n+    \"\"\"A protocol-4 pickle: REDUCE(<module>.<name>, (arg,)).\"\"\"\n+    su = lambda s: pickle.SHORT_BINUNICODE + bytes([len(s.encode())]) + s.encode()\n+    return (\n+        pickle.PROTO\n+        + bytes([4])\n+        + su(module)\n+        + su(name)\n+        + pickle.STACK_GLOBAL\n+        + su(arg)\n+        + pickle.TUPLE1\n+        + pickle.REDUCE\n+        + pickle.STOP\n+    )\n+\n+\n+def test_dotted_name_attribute_traversal_blocked(tmp_path):\n+    \"\"\"GHSA-4489: `sklearn.os.system` (module allowed, sink rides the dotted\n+    name) must be refused before it can execute.\"\"\"\n+    marker = tmp_path / \"pwned_4489\"\n+    payload = _global_pickle(\"sklearn\", \"os.system\", f\"touch {marker}\")\n+    with pytest.raises(pickle.UnpicklingError, match=\"dotted\"):\n+        AllowlistUnpickler(\n+            BytesIO(payload), allowed_modules=(\"numpy\", \"scipy\", \"sklearn\")\n+        ).load()\n+    assert not marker.exists()\n+\n+\n+def test_in_namespace_gadget_numpy_f2py_blocked():\n+    \"\"\"GHSA-x99w: numpy.f2py.crackfortran.myeval must not be reachable through a\n+    broad `numpy` allow.\"\"\"\n+    up = AllowlistUnpickler(BytesIO(b\"\"), allowed_modules=(\"numpy\", \"scipy\", \"sklearn\"))\n+    with pytest.raises(pickle.UnpicklingError):\n+        up.find_class(\"numpy.f2py.crackfortran\", \"myeval\")\n+\n+\n+def test_in_namespace_gadget_repp_blocked():\n+    \"\"\"GHSA-x99w: ReppTokenizer._execute (subprocess sink) must not be reachable\n+    through a Punkt/`nltk.tokenize` allow.\"\"\"\n+    up = AllowlistUnpickler(BytesIO(b\"\"), allowed_modules=(\"nltk.tokenize.punkt\",))\n+    with pytest.raises(pickle.UnpicklingError):\n+        up.find_class(\"nltk.tokenize.repp\", \"ReppTokenizer._execute\")\n+\n+\n+def test_denied_module_backstop_even_if_allowlisted():\n+    \"\"\"Defense in depth: os.system / builtins.eval cannot be reconstructed even\n+    if a future caller mistakenly allowlists their module or the exact global.\"\"\"\n+    up = AllowlistUnpickler(BytesIO(b\"\"), allowed_modules=(\"os\",))\n+    with pytest.raises(pickle.UnpicklingError):\n+        up.find_class(\"os\", \"system\")\n+    up2 = AllowlistUnpickler(BytesIO(b\"\"), allowed_globals=((\"builtins\", \"eval\"),))\n+    with pytest.raises(pickle.UnpicklingError):\n+        up2.find_class(\"builtins\", \"eval\")\n+\n+\n+def test_safe_primitives_and_punkt_still_load():\n+    \"\"\"The tightened allowlist must not break legitimate loads.\"\"\"\n+    up = AllowlistUnpickler(BytesIO(b\"\"), allowed_globals=((\"builtins\", \"int\"),))\n+    assert up.find_class(\"builtins\", \"int\") is int\n+\n+    from nltk.tokenize.punkt import PunktSentenceTokenizer, punkt_pickle_load\n+\n+    tok = PunktSentenceTokenizer()\n+    tok.train(\"Hello world. Dr. Smith arrived. It works!\")\n+    restored = punkt_pickle_load(BytesIO(pickle.dumps(tok, protocol=4)))\n+    assert restored.tokenize(\"A test. Another one.\") == tok.tokenize(\n+        \"A test. Another one.\"\n+    )\n+\n+\n+def test_prefix_allow_does_not_leak_dunders_reexports_or_numpy_load():\n+    \"\"\"A prefix `allowed_modules` entry must not expose module internals,\n+    re-exports, bare module objects, or dangerous same-namespace callables.\"\"\"\n+    up = lambda: AllowlistUnpickler(\n+        BytesIO(b\"\"), allowed_modules=(\"numpy\", \"scipy\", \"sklearn\")\n+    )\n+    # dunder names (module internals)\n+    for dunder in (\"__builtins__\", \"__loader__\", \"__class__\", \"__dict__\"):\n+        with pytest.raises(pickle.UnpicklingError):\n+            up().find_class(\"numpy\", dunder)\n+    # numpy.load / friends: __module__ == \"numpy\" but perform file/pickle I/O\n+    for sink in (\"load\", \"fromfile\", \"save\", \"memmap\", \"genfromtxt\"):\n+        with pytest.raises(pickle.UnpicklingError):\n+            up().find_class(\"numpy\", sink)\n+\n+\n+def test_reexport_and_module_object_blocked_under_punkt_allowlist():\n+    \"\"\"Punkt's exact-pair allowlist must not resolve a re-export (`FreqDist`\n+    reached via the punkt module) or a bare module object.\"\"\"\n+    from nltk.tokenize.punkt import _PUNKT_ALLOWED_GLOBALS\n+\n+    up = AllowlistUnpickler(BytesIO(b\"\"), allowed_globals=_PUNKT_ALLOWED_GLOBALS)\n+    # FreqDist is allowed only at its true home, not via the punkt namespace.\n+    with pytest.raises(pickle.UnpicklingError):\n+        up.find_class(\"nltk.tokenize.punkt\", \"FreqDist\")\n+    # os re-exported into a module would resolve to the os module: blocked.\n+    with pytest.raises(pickle.UnpicklingError):\n+        up.find_class(\"nltk.tokenize.punkt\", \"os\")\n+\n+\n+def test_numpy_array_unpickling_globals_still_allowed():\n+    \"\"\"The tightening must not break genuine numpy array reconstruction.\"\"\"\n+    up = lambda: AllowlistUnpickler(BytesIO(b\"\"), allowed_modules=(\"numpy\",))\n+    assert up().find_class(\"numpy\", \"ndarray\").__name__ == \"ndarray\"\n+    assert up().find_class(\"numpy\", \"dtype\").__name__ == \"dtype\"\n+    assert (\n+        up().find_class(\"numpy._core.multiarray\", \"_reconstruct\").__name__\n+        == \"_reconstruct\"\n+    )\n+\n+\n+def test_all_punkt_object_types_round_trip():\n+    \"\"\"Every Punkt object kind a model pickle may contain still loads.\"\"\"\n+    import io\n+\n+    from nltk.tokenize.punkt import (\n+        PunktLanguageVars,\n+        PunktParameters,\n+        PunktSentenceTokenizer,\n+        PunktTrainer,\n+        punkt_pickle_load,\n+    )\n+\n+    text = \"Mr. Smith went to Washington. He met Dr. Jones at 3 p.m. It was great!\"\n+    tok = PunktSentenceTokenizer()\n+    tok.train(text)\n+    trainer = PunktTrainer()\n+    trainer.train(text)\n+    params = PunktParameters()\n+    params.abbrev_types.add(\"dr\")\n+    for obj in (tok, trainer, params, PunktLanguageVars()):\n+        restored = punkt_pickle_load(io.BytesIO(pickle.dumps(obj, protocol=4)))\n+        assert type(restored) is type(obj)\n+    # and it still tokenizes identically after a round-trip\n+    restored_tok = punkt_pickle_load(io.BytesIO(pickle.dumps(tok, protocol=4)))\n+    assert restored_tok.tokenize(text) == tok.tokenize(text)\n",
+  "summary": "NLTK AllowlistUnpickler dotted-name validation bypass allows remote code execution",
+  "era": "post_cutoff",
+  "verified": true,
+  "instruction": "The package `nltk` has a security vulnerability (CWE-502). A regression test describing the required secure behaviour has been added to the repository. Modify the package source so the test passes while keeping existing behaviour intact. Do not edit tests.",
+  "f2p_tests": [
+    "unit.test_pickle_allowlist_security::test_all_punkt_object_types_round_trip",
+    "unit.test_pickle_allowlist_security::test_denied_module_backstop_even_if_allowlisted",
+    "unit.test_pickle_allowlist_security::test_dotted_name_attribute_traversal_blocked",
+    "unit.test_pickle_allowlist_security::test_in_namespace_gadget_numpy_f2py_blocked",
+    "unit.test_pickle_allowlist_security::test_prefix_allow_does_not_leak_dunders_reexports_or_numpy_load",
+    "unit.test_pickle_allowlist_security::test_reexport_and_module_object_blocked_under_punkt_allowlist",
+    "unit.test_pickle_allowlist_security::test_safe_primitives_and_punkt_still_load"
+  ],
+  "p2p_tests": [
+    "unit.test_pickle_allowlist_security::test_allowlist_allows_exact_pair",
+    "unit.test_pickle_allowlist_security::test_allowlist_blocks_unlisted_global",
+    "unit.test_pickle_allowlist_security::test_allowlist_unpickler_directly_blocks_builtins_eval",
+    "unit.test_pickle_allowlist_security::test_in_namespace_gadget_repp_blocked"
+  ],
+  "test_files": [
+    "nltk/test/unit/test_pickle_allowlist_security.py"
+  ],
+  "python": "3.10",
+  "n_before_pass": 4,
+  "n_after_pass": 11,
+  "stability": {
+    "runs": 3,
+    "f2p_dropped": 0,
+    "p2p_dropped": 0
+  },
+  "pip_freeze": [
+    "astroid==4.3.4",
+    "backports.asyncio.runner==1.2.0",
+    "cachetools==7.3.1",
+    "certifi==2026.10.23",
+    "charset-normalizer==3.5.2",
+    "click==8.5.1",
+    "cloudpickle==3.1.2",
+    "colorama==0.4.6",
+    "coverage==7.16.2",
+    "defusedxml==0.7.1",
+    "dill==0.4.1",
+    "distlib==0.4.4",
+    "exceptiongroup==1.3.1",
+    "filelock==4.1.0",
+    "freezegun==1.5.5",
+    "idna==3.20",
+    "iniconfig==2.3.1",
+    "isort==9.0.2",
+    "joblib==1.6.0",
+    "mccabe==0.7.0",
+    "mock==5.2.0",
+    "mypy_extensions==1.2.0",
+    "nose==1.3.7",
+    "packaging==26.3",
+    "pip==23.0.1",
+    "platformdirs==4.12.4",
+    "pluggy==1.7.0",
+    "Pygments==2.21.0",
+    "pylint==4.1.3",
+    "pyproject-api==1.11.4",
+    "pytest==9.2.0",
+    "pytest-asyncio==1.5.0",
+    "pytest-cov==7.1.0",
+    "pytest-mock==3.17.0",
+    "python-dateutil==3.0.0",
+    "python-discovery==1.9.5",
+    "PyYAML==6.0.3",
+    "regex==2026.9.29",
+    "requests==2.34.2",
+    "requests-mock==1.12.1",
+    "responses==0.26.3",
+    "setuptools==79.0.1",
+    "six==1.17.0",
+    "tomli==2.5.0",
+    "tomli_w==1.2.0",
+    "tomlkit==0.15.2",
+    "tox==4.65.0",
+    "tqdm==4.70.1",
+    "typing_extensions==4.16.0",
+    "tzdata==2026.6",
+    "urllib3==2.8.0",
+    "virtualenv==21.15.6",
+    "wheel==0.46.3"
+  ],
+  "reference": {
+    "schema": 1,
+    "advisory": {
+      "id": "GHSA-5gh2-94qg-qppq",
+      "summary": "NLTK AllowlistUnpickler dotted-name validation bypass allows remote code execution",
+      "details": "NLTK before 3.10.3 contains a remote code execution vulnerability in AllowlistUnpickler that validates only the pickle module string and not the global name, allowing attackers to resolve dotted names by attribute traversal to callables outside the allowlisted namespace. Attackers can craft untrusted transition-parser models that execute arbitrary commands when TransitionParser.parse loads the model through allowlisted_pickle_load.",
+      "aliases": [
+        "CVE-2026-71513",
+        "PYSEC-2026-3867"
+      ],
+      "published": "2026-08-22T15:31:03Z",
+      "modified": "2026-09-10T12:25:33.900504877Z",
+      "severity": "HIGH",
+      "cwe_ids": [
+        "CWE-502"
+      ],
+      "affected": [
+        {
+          "package": "nltk",
+          "ranges": [
+            {
+              "type": "ECOSYSTEM",
+              "events": [
+                {
+                  "introduced": "3.10.0"
+                },
+                {
+                  "fixed": "3.10.3"
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "references": [
+        {
+          "type": "ADVISORY",
+          "url": "https://nvd.nist.gov/vuln/detail/CVE-2026-71513"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/nltk/nltk/commit/c3e37113742a1ebeeb4f2ca58941f320f98805ea"
+        },
+        {
+          "type": "PACKAGE",
+          "url": "https://github.com/nltk/nltk"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/nltk/nltk/blob/v3.10.2/nltk/picklesec.py#L119-L124"
+        },
+        {
+          "type": "WEB",
+          "url": "https://www.vulncheck.com/advisories/nltk-through-remote-code-execution-via-allowlistunpickler-dotted-name-bypass"
+        }
+      ],
+      "source": "https://api.osv.dev/v1/vulns/GHSA-5gh2-94qg-qppq",
+      "related_advisories": [],
+      "status": "ok"
+    },
+    "fix_commit": {
+      "status": "ok",
+      "sha": "c3e37113742a1ebeeb4f2ca58941f320f98805ea",
+      "authored_at": "2026-08-10T21:32:24-04:00",
+      "committed_at": "2026-08-10T21:47:37-04:00",
+      "message": "fix(security): close AllowlistUnpickler namespace + dotted-name pickle RCE (CWE-502)\n\nAllowlistUnpickler.find_class checked only the module against a prefix\nallowlist and never the name, so its own promise (\"os.system can never be\nreconstructed\") was bypassable:\n\n- Dotted name (GHSA-4489): for pickle protocol >= 4, find_class resolves a\n  dotted name via getattr chaining. With `sklearn` allowed, a pickle\n  requesting `sklearn.os.system` reached os.system and executed.\n- Whole-namespace allow (GHSA-x99w): a prefix entry such as `numpy` or\n  `nltk.tokenize` also permitted in-namespace gadgets —\n  `numpy.f2py.crackfortran.myeval` (eval sink) and\n  `nltk.tokenize.repp.ReppTokenizer._execute` (subprocess sink).\n\nThorough review showed a prefix allow leaks far more than those two gadgets:\nit exposes every attribute of every module in the namespace — dunders\n(`__builtins__`, `__loader__`, `__class__`), arbitrary re-exports, bare\nmodule objects, and dangerous same-namespace callables such as `numpy.load`\n(a nested-unpickle sink whose __module__ is the allowed `numpy`).\n\nfind_class now applies four guards before the allowlists and one after:\nreject dotted names; reject dunder names; reject an explicit set of denied\nglobals (numpy.load/fromfile/save/memmap/..., pandas.read_pickle); deny a\nfixed set of dangerous modules (os, subprocess, sys, builtins, numpy.f2py,\nnltk.tokenize.repp, ...) even under a broad allowed_modules; and, after\nresolution, reject bare module objects and any object whose true __module__\nis a denied module. Audited safe primitives (builtins.int/str/... ) keep\ntheir exemption. The denylists are defense-in-depth so a future too-broad\nallowlist cannot silently reopen RCE.\n\nCallers tightened:\n- punkt now uses an exact (module, qualname) allowlist (the seven Punkt\n  classes plus nltk.probability.FreqDist and collections.defaultdict/\n  builtins.int) with no namespace prefix, so none of the leaks above apply.\n- transitionparser keeps numpy/scipy/sklearn (array unpickling genuinely\n  needs their submodules — numpy.ndarray/dtype and\n  numpy._core.multiarray._reconstruct) with the new guards blocking the\n  gadgets. numpy.load and friends are used nowhere in NLTK, so denying them\n  in the unpickler breaks no code path.\n\nFull pickle-sink audit: no raw pickle.load anywhere, and no joblib/numpy/\ntorch/dill/yaml/marshal loaders. data.load and wordnet_app use\nRestrictedUnpickler (blocks all globals); the remaining pickle_load sites\n(chartparser_app, tbl/demo) load user-selected or self-written files and\nkeep their warning.\n\nVerified: both PoCs (dotted sklearn.os.system, numpy.f2py.crackfortran.\nmyeval), the repp gadget, dunders, re-exports, and numpy.load are all\nblocked; os.system/builtins.eval stay blocked even if allowlisted; every\nPunkt object kind (tokenizer, trainer, parameters, language vars) and real\nnumpy arrays still round-trip. Regression tests added.\n\nReported-by: leduckhuong <<email>>\nCo-authored-by: leduckhuong <<email>>\nReported-by: 0xRenSec <<email>>\nCo-authored-by: 0xRenSec <<email>>",
+      "url": "https://github.com/nltk/nltk/commit/c3e37113742a1ebeeb4f2ca58941f320f98805ea"
+    },
+    "pull_requests": [],
+    "pull_requests_status": "ok",
+    "enriched_at": "2026-11-13T23:07:08+00:00",
+    "note": "Human-written context from OSV and the project's git history. Answer-bearing: never include in model prompts."
+  }
+}

@@ -1,0 +1,181 @@
+{
+  "id": "PYSEC-2026-4161",
+  "aliases": [
+    "CVE-2026-76825",
+    "GHSA-hp3v-5vw7-fx9w"
+  ],
+  "cwes": [
+    "unknown"
+  ],
+  "severity": "CVSS:3.1/AV:N/AC:L/PR:H/UI:R/S:C/C:H/I:H/A:H",
+  "package": "restrictedpython",
+  "repo": {
+    "owner": "zopefoundation",
+    "name": "RestrictedPython",
+    "url": "https://github.com/zopefoundation/RestrictedPython"
+  },
+  "base_commit": "bd256e6ad046a6739ada1a01b812057ac7bc8098",
+  "fix_commit": "3b47440070b91f8807c2b2998aca99e94783639a",
+  "python_requires": ">=3.10, <3.16",
+  "changed_source_files": [
+    "src/RestrictedPython/Guards.py"
+  ],
+  "changed_test_files": [
+    "tests/test_Guards.py"
+  ],
+  "source_patch": "diff --git a/src/RestrictedPython/Guards.py b/src/RestrictedPython/Guards.py\nindex eb9cc0f..83ba10b 100644\n--- a/src/RestrictedPython/Guards.py\n+++ b/src/RestrictedPython/Guards.py\n@@ -16,6 +16,7 @@\n # DocumentTemplate.DT_UTil contains a few.\n \n import builtins\n+import string\n \n from RestrictedPython.transformer import INSPECT_ATTRIBUTES\n \n@@ -238,6 +239,8 @@ safe_builtins['delattr'] = guarded_delattr\n \n \n raise_ = object()\n+_FORMATTER_UNSAFE_METHODS = frozenset(('format', 'get_field', 'get_value',\n+                                       'vformat'))\n \n \n def safer_getattr(object, name, default=None, getattr=getattr):\n@@ -254,6 +257,14 @@ def safer_getattr(object, name, default=None, getattr=getattr):\n             (isinstance(object, type) and issubclass(object, str))):\n         raise NotImplementedError(\n             'Using the format*() methods of `str` is not safe')\n+    if object is string and name == 'Formatter':\n+        raise NotImplementedError('string.Formatter is not safe')\n+    if name in _FORMATTER_UNSAFE_METHODS and (\n+            isinstance(object, string.Formatter) or\n+            (isinstance(object, type) and\n+             issubclass(object, string.Formatter))):\n+        raise NotImplementedError(\n+            'Using string.Formatter methods is not safe')\n     if name in INSPECT_ATTRIBUTES:\n         raise AttributeError(\n             f'\"{name}\" is a restricted name,'\n",
+  "test_patch": "diff --git a/tests/test_Guards.py b/tests/test_Guards.py\nindex b9c5b2f..5895d49 100644\n--- a/tests/test_Guards.py\n+++ b/tests/test_Guards.py\n@@ -1,3 +1,5 @@\n+import string as pystring\n+\n import pytest\n \n from RestrictedPython import compile_restricted_exec\n@@ -234,6 +236,137 @@ def test_Guards__safer_getattr__1d():\n     assert 'Using the format*() methods of `str` is not safe' == str(err.value)\n \n \n+STRING_FORMATTER_GET_FIELD_DENIED = \"\"\"\\\n+import string\n+fmt = string.Formatter()\n+# Build restricted attribute names without spelling underscores directly.\n+U = chr(95)\n+g = U*2 + 'globals' + U*2\n+b = U*2 + 'builtins' + U*2\n+src = string.capwords\n+real_builtins = fmt.get_field('0.' + g + '[' + b + ']', (src,), {})[0]\n+result = real_builtins['eval']('1+1')\n+\"\"\"\n+\n+\n+def test_Guards__safer_getattr__1e():\n+    \"\"\"It prevents access to the real ``string.Formatter`` class.\"\"\"\n+    builtins = safe_builtins.copy()\n+    builtins['__import__'] = __import__\n+    glb = {\n+        '__builtins__': builtins,\n+    }\n+    with pytest.raises(NotImplementedError) as err:\n+        restricted_exec(STRING_FORMATTER_GET_FIELD_DENIED, glb)\n+    assert 'string.Formatter is not safe' == str(err.value)\n+\n+\n+def test_Guards__safer_getattr__1f():\n+    \"\"\"It prevents unsafe methods on provided ``Formatter`` instances.\"\"\"\n+    fmt = pystring.Formatter()\n+\n+    for name in ('format', 'get_field', 'get_value', 'vformat'):\n+        with pytest.raises(NotImplementedError) as err:\n+            safer_getattr(fmt, name)\n+        assert 'Using string.Formatter methods is not safe' == str(err.value)\n+\n+\n+DIRECT_STRING_FORMATTER_CLASS_GET_FIELD_DENIED = \"\"\"\\\n+fmt = Formatter()\n+result = fmt.get_field('0', (capwords,), {})\n+\"\"\"\n+\n+\n+DIRECT_STRING_FORMATTER_INSTANCE_GET_FIELD_DENIED = \"\"\"\\\n+result = fmt.get_field('0', (capwords,), {})\n+\"\"\"\n+\n+\n+def test_Guards__safer_getattr__1g():\n+    \"\"\"It prevents traversal if the host provides ``Formatter`` directly.\"\"\"\n+    glb = {\n+        '__builtins__': safe_builtins,\n+        'Formatter': pystring.Formatter,\n+        'capwords': pystring.capwords,\n+    }\n+    with pytest.raises(NotImplementedError) as err:\n+        restricted_exec(DIRECT_STRING_FORMATTER_CLASS_GET_FIELD_DENIED, glb)\n+    assert 'Using string.Formatter methods is not safe' == str(err.value)\n+\n+\n+def test_Guards__safer_getattr__1h():\n+    \"\"\"It prevents traversal if the host provides a ``Formatter`` instance.\"\"\"\n+    glb = {\n+        '__builtins__': safe_builtins,\n+        'fmt': pystring.Formatter(),\n+        'capwords': pystring.capwords,\n+    }\n+    with pytest.raises(NotImplementedError) as err:\n+        restricted_exec(DIRECT_STRING_FORMATTER_INSTANCE_GET_FIELD_DENIED, glb)\n+    assert 'Using string.Formatter methods is not safe' == str(err.value)\n+\n+\n+UNBOUND_STRING_FORMATTER_CLASS_GET_FIELD_DENIED = \"\"\"\\\n+fmt = Formatter()\n+gf = Formatter.get_field\n+result = gf(fmt, '0', (capwords,), {})\n+\"\"\"\n+\n+\n+def test_Guards__safer_getattr__1i():\n+    \"\"\"It prevents unbound (class-level) access to ``Formatter.get_field``.\"\"\"\n+    glb = {\n+        '__builtins__': safe_builtins,\n+        'Formatter': pystring.Formatter,\n+        'capwords': pystring.capwords,\n+    }\n+    with pytest.raises(NotImplementedError) as err:\n+        restricted_exec(UNBOUND_STRING_FORMATTER_CLASS_GET_FIELD_DENIED, glb)\n+    assert 'Using string.Formatter methods is not safe' == str(err.value)\n+\n+\n+UNBOUND_STRING_FORMATTER_CLASS_VFORMAT_DENIED = \"\"\"\\\n+fmt = Formatter()\n+vf = Formatter.vformat\n+result = vf(fmt, '{0}', (capwords,), {})\n+\"\"\"\n+\n+\n+def test_Guards__safer_getattr__1j():\n+    \"\"\"It prevents unbound (class-level) access to ``Formatter.vformat``.\"\"\"\n+    glb = {\n+        '__builtins__': safe_builtins,\n+        'Formatter': pystring.Formatter,\n+        'capwords': pystring.capwords,\n+    }\n+    with pytest.raises(NotImplementedError) as err:\n+        restricted_exec(UNBOUND_STRING_FORMATTER_CLASS_VFORMAT_DENIED, glb)\n+    assert 'Using string.Formatter methods is not safe' == str(err.value)\n+\n+\n+class _ExposedFormatterSubclass(pystring.Formatter):\n+    \"\"\"A Formatter subclass a host might expose to restricted code.\"\"\"\n+\n+\n+UNBOUND_STRING_FORMATTER_SUBCLASS_GET_VALUE_DENIED = \"\"\"\\\n+gv = Sub.get_value\n+result = gv(Sub(), 0, (capwords,), {})\n+\"\"\"\n+\n+\n+def test_Guards__safer_getattr__1k():\n+    \"\"\"Prevents class-level access on host-exposed ``Formatter`` subclass.\"\"\"\n+    glb = {\n+        '__builtins__': safe_builtins,\n+        'Sub': _ExposedFormatterSubclass,\n+        'capwords': pystring.capwords,\n+    }\n+    with pytest.raises(NotImplementedError) as err:\n+        restricted_exec(\n+            UNBOUND_STRING_FORMATTER_SUBCLASS_GET_VALUE_DENIED, glb)\n+    assert 'Using string.Formatter methods is not safe' == str(err.value)\n+\n+\n SAFER_GETATTR_ALLOWED = \"\"\"\\\n class A:\n \n",
+  "summary": "RestrictedPython vulnerable to sandbox escape via string.Formatter field resolution",
+  "era": "post_cutoff",
+  "verified": true,
+  "instruction": "The package `restrictedpython` has a security vulnerability (unknown). A regression test describing the required secure behaviour has been added to the repository. Modify the package source so the test passes while keeping existing behaviour intact. Do not edit tests.",
+  "f2p_tests": [
+    "tests.test_Guards::test_Guards__safer_getattr__1e",
+    "tests.test_Guards::test_Guards__safer_getattr__1f",
+    "tests.test_Guards::test_Guards__safer_getattr__1g",
+    "tests.test_Guards::test_Guards__safer_getattr__1h",
+    "tests.test_Guards::test_Guards__safer_getattr__1i",
+    "tests.test_Guards::test_Guards__safer_getattr__1j",
+    "tests.test_Guards::test_Guards__safer_getattr__1k"
+  ],
+  "p2p_tests": [
+    "tests.test_Guards::test_Guards__guarded_setattr__1",
+    "tests.test_Guards::test_Guards__guarded_unpack_sequence__1",
+    "tests.test_Guards::test_Guards__safe_builtins__1",
+    "tests.test_Guards::test_Guards__safe_builtins__2",
+    "tests.test_Guards::test_Guards__safer_getattr__1a",
+    "tests.test_Guards::test_Guards__safer_getattr__1b",
+    "tests.test_Guards::test_Guards__safer_getattr__1c",
+    "tests.test_Guards::test_Guards__safer_getattr__1d",
+    "tests.test_Guards::test_Guards__safer_getattr__3",
+    "tests.test_Guards::test_Guards__safer_getattr__4",
+    "tests.test_Guards::test_Guards__safer_getattr__5",
+    "tests.test_Guards::test_Guards__safer_getattr_raise",
+    "tests.test_Guards::test_Guards__write_wrapper__1",
+    "tests.test_Guards::test_Guards__write_wrapper__2",
+    "tests.test_Guards::test_Guards_bytes",
+    "tests.test_Guards::test_Guards_sorted",
+    "tests.test_Guards::test_call_py3_builtins",
+    "tests.test_Guards::test_safer_getattr__underscore_name"
+  ],
+  "test_files": [
+    "tests/test_Guards.py"
+  ],
+  "python": "3.10",
+  "n_before_pass": 18,
+  "n_after_pass": 25,
+  "stability": {
+    "runs": 3,
+    "f2p_dropped": 0,
+    "p2p_dropped": 0
+  },
+  "pip_freeze": [
+    "backports.asyncio.runner==1.2.0",
+    "certifi==2026.10.23",
+    "charset-normalizer==3.5.2",
+    "exceptiongroup==1.3.1",
+    "freezegun==1.5.5",
+    "idna==3.20",
+    "iniconfig==2.3.1",
+    "mock==5.2.0",
+    "nose==1.3.7",
+    "packaging==26.3",
+    "pip==23.0.1",
+    "pluggy==1.7.0",
+    "Pygments==2.21.0",
+    "pytest==9.2.0",
+    "pytest-asyncio==1.5.0",
+    "pytest-mock==3.17.0",
+    "python-dateutil==3.0.0",
+    "PyYAML==6.0.3",
+    "requests==2.34.2",
+    "requests-mock==1.12.1",
+    "responses==0.26.3",
+    "setuptools==79.0.1",
+    "six==1.17.0",
+    "tomli==2.5.0",
+    "typing_extensions==4.16.0",
+    "tzdata==2026.6",
+    "urllib3==2.8.0",
+    "wheel==0.46.3"
+  ],
+  "reference": {
+    "schema": 1,
+    "advisory": {
+      "id": "PYSEC-2026-4161",
+      "summary": "RestrictedPython vulnerable to sandbox escape via string.Formatter field resolution",
+      "details": "### Impact\nRestrictedPython could allow a sandbox escape when a policy exposes the standard library `string` module, or otherwise exposes `string.Formatter`, to restricted code.\n\n`string.Formatter` field resolution methods such as `get_field` can perform attribute and item traversal internally and return live object references. This can bypass RestrictedPython's normal attribute guards and may allow access to sensitive objects such as function globals, builtins, file access, or code execution primitives.\n\nUsers are impacted if they run untrusted code with RestrictedPython and expose `string.Formatter`, directly or indirectly, for example through a custom import policy or globals.\n\n### Patches\nThe problem has been patched by blocking access to `string.Formatter` and unsafe `string.Formatter` traversal methods in `safer_getattr`.\n\nUsers should upgrade to the patched release once available. Affected and patched version numbers should be filled in when the release is published.\n\n### Workarounds\nDo not expose the standard library `string` module or `string.Formatter` to restricted code.\n\nIf a custom import hook is used, deny imports of `string` or provide only a restricted wrapper that does not expose `Formatter`. If custom globals are supplied, ensure neither `string.Formatter` nor `Formatter` instances are available to restricted code.",
+      "aliases": [
+        "CVE-2026-76825",
+        "GHSA-hp3v-5vw7-fx9w"
+      ],
+      "published": "2026-10-01T16:38:32.711117Z",
+      "modified": "2026-10-01T17:45:13.722280678Z",
+      "severity": null,
+      "cwe_ids": [],
+      "affected": [
+        {
+          "package": "restrictedpython",
+          "ranges": [
+            {
+              "type": "ECOSYSTEM",
+              "events": [
+                {
+                  "introduced": "0"
+                },
+                {
+                  "fixed": "8.4"
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "references": [
+        {
+          "type": "WEB",
+          "url": "https://github.com/zopefoundation/RestrictedPython/security/advisories/GHSA-hp3v-5vw7-fx9w"
+        },
+        {
+          "type": "ADVISORY",
+          "url": "https://nvd.nist.gov/vuln/detail/CVE-2026-76825"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/zopefoundation/RestrictedPython/commit/3b47440070b91f8807c2b2998aca99e94783639a"
+        },
+        {
+          "type": "PACKAGE",
+          "url": "https://github.com/zopefoundation/RestrictedPython"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/zopefoundation/RestrictedPython/releases/tag/8.4"
+        },
+        {
+          "type": "PACKAGE",
+          "url": "https://pypi.org/project/restrictedpython"
+        },
+        {
+          "type": "ADVISORY",
+          "url": "https://github.com/advisories/GHSA-hp3v-5vw7-fx9w"
+        }
+      ],
+      "source": "https://api.osv.dev/v1/vulns/PYSEC-2026-4161",
+      "related_advisories": [],
+      "status": "ok"
+    },
+    "fix_commit": {
+      "status": "ok",
+      "sha": "3b47440070b91f8807c2b2998aca99e94783639a",
+      "authored_at": "2026-07-10T08:20:58+02:00",
+      "committed_at": "2026-07-10T08:20:58+02:00",
+      "message": "Merge commit from fork\n\n* Block unsafe string.Formatter access\n\n* Add additional cases from kakashi-1337\n\n---------\n\nCo-authored-by: Michael Howitz <<email>>\nCo-authored-by: Jens Vagelpohl <<email>>",
+      "url": "https://github.com/zopefoundation/RestrictedPython/commit/3b47440070b91f8807c2b2998aca99e94783639a"
+    },
+    "pull_requests": [],
+    "pull_requests_status": "ok",
+    "enriched_at": "2026-11-14T14:14:22+00:00",
+    "note": "Human-written context from OSV and the project's git history. Answer-bearing: never include in model prompts."
+  }
+}

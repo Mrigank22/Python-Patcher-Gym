@@ -1,0 +1,245 @@
+{
+  "id": "GHSA-6hx8-3wjj-gr8g",
+  "aliases": [
+    "CVE-2026-54770",
+    "PYSEC-2026-3943"
+  ],
+  "cwes": [
+    "CWE-601"
+  ],
+  "severity": "MODERATE",
+  "package": "webob",
+  "repo": {
+    "owner": "Pylons",
+    "name": "webob",
+    "url": "https://github.com/Pylons/webob"
+  },
+  "base_commit": "54c1133c79e48940776a272f4500530e1cc3232a",
+  "fix_commit": "ff89560643fb252751b4db8806a283b5377f1f07",
+  "python_requires": ">=2.7,!=3.0.*,!=3.1.*,!=3.2.*",
+  "changed_source_files": [
+    "src/webob/exc.py",
+    "src/webob/request.py",
+    "src/webob/response.py",
+    "src/webob/util.py"
+  ],
+  "changed_test_files": [
+    "tests/test_util.py"
+  ],
+  "source_patch": "diff --git a/src/webob/exc.py b/src/webob/exc.py\nindex 553a0b1..f6cc59a 100644\n--- a/src/webob/exc.py\n+++ b/src/webob/exc.py\n@@ -175,7 +175,6 @@ from webob.compat import (\n     class_types,\n     text_,\n     text_type,\n-    urlparse,\n     )\n from webob.request import Request\n from webob.response import Response\n@@ -530,7 +529,14 @@ ${html_comment}''')\n             if req.environ.get('QUERY_STRING'):\n                 url += '?' + req.environ['QUERY_STRING']\n             self.location = url\n-        self.location = urlparse.urljoin(req.path_url, self.location)\n+        if self.location:\n+            # Normalize the location through the same code path used for\n+            # the Location header so that a relative (or protocol-relative)\n+            # location cannot turn into an open redirect. See\n+            # CVE-2024-42353, GHSA-fh3h-vg37-cc95, and GHSA-6hx8-3wjj-gr8g.\n+            self.location = self._make_location_absolute(environ, self.location)\n+        else:\n+            self.location = req.path_url\n         return super(_HTTPMove, self).__call__(\n             environ, start_response)\n \ndiff --git a/src/webob/request.py b/src/webob/request.py\nindex 343f282..7f3d77c 100644\n--- a/src/webob/request.py\n+++ b/src/webob/request.py\n@@ -67,6 +67,8 @@ from webob.etag import (\n \n from webob.headers import EnvironHeaders\n \n+from webob.util import urljoin\n+\n from webob.multidict import (\n     NestedMultiDict,\n     MultiDict,\n@@ -511,7 +513,10 @@ class BaseRequest(object):\n                 url += '/'\n         else:\n             url = self.path_url\n-        return urlparse.urljoin(url, other_url)\n+        # Use WebOb's own RFC 3986 urljoin() rather than\n+        # urllib.parse.urljoin(), which removes ASCII tab/CR/LF and strips\n+        # leading/trailing C0 control and space characters before parsing.\n+        return urljoin(url, other_url)\n \n     def path_info_pop(self, pattern=None):\n         \"\"\"\ndiff --git a/src/webob/response.py b/src/webob/response.py\nindex 91b801c..ff70a5f 100644\n--- a/src/webob/response.py\n+++ b/src/webob/response.py\n@@ -14,7 +14,6 @@ from webob.compat import (\n     string_types,\n     text_type,\n     url_quote,\n-    urlparse,\n )\n from webob.cookies import Cookie, make_cookie\n from webob.datetime_utils import (\n@@ -41,7 +40,12 @@ from webob.descriptors import (\n )\n from webob.headers import ResponseHeaders\n from webob.request import BaseRequest\n-from webob.util import status_generic_reasons, status_reasons, warn_deprecation\n+from webob.util import (\n+    status_generic_reasons,\n+    status_reasons,\n+    urljoin,\n+    warn_deprecation,\n+)\n \n try:\n     import simplejson as json\n@@ -1281,10 +1285,9 @@ class Response(object):\n \n     @staticmethod\n     def _make_location_absolute(environ, value):\n-        # urllib.parse.urlsplit() (called internally by urljoin) strips\n-        # ASCII tab, CR, and LF from the URL on Python 3.10+. Strip them\n-        # ourselves first so they cannot be used to bypass the SCHEME_RE\n-        # or protocol-relative (\"//\") checks below. See CVE-2024-42353,\n+        # Strip ASCII tab, CR, and LF so they cannot be used to smuggle a\n+        # protocol-relative URL past the checks below (user agents remove\n+        # them when parsing a URL). See CVE-2024-42353,\n         # https://github.com/Pylons/webob/security/advisories/GHSA-mg3v-6m49-jhp3,\n         # and the follow-up advisory GHSA-fh3h-vg37-cc95.\n         value = value.replace(\"\\t\", \"\").replace(\"\\r\", \"\").replace(\"\\n\", \"\")\n@@ -1294,7 +1297,15 @@ class Response(object):\n \n         if value.startswith(\"//\"):\n             value = \"/%2f{}\".format(value[2:])\n-        new_location = urlparse.urljoin(_request_uri(environ), value)\n+\n+        # urllib.parse.urljoin() removes ASCII tab/CR/LF anywhere in the\n+        # URL and strips leading and trailing C0 control and space\n+        # characters before parsing (Python 3.10+). That turns values such\n+        # as \" //evil.example\" into protocol-relative URLs, bypassing the\n+        # checks above. Use WebOb's own RFC 3986 urljoin(), which resolves\n+        # the value exactly as given. See GHSA-6hx8-3wjj-gr8g.\n+        new_location = urljoin(_request_uri(environ), value)\n+\n         return new_location\n \n     def _abs_headerlist(self, environ):\ndiff --git a/src/webob/util.py b/src/webob/util.py\nindex b7db88c..6e0f0b3 100644\n--- a/src/webob/util.py\n+++ b/src/webob/util.py\n@@ -1,3 +1,4 @@\n+import re\n import warnings\n \n from webob.compat import (\n@@ -35,6 +36,189 @@ def html_escape(s):\n         s = s.encode('ascii', 'xmlcharrefreplace')\n     return text_(s)\n \n+\n+# RFC 3986 section 3.1: scheme = ALPHA *( ALPHA / DIGIT / \"+\" / \"-\" / \".\" )\n+_URI_SCHEME_RE = re.compile(r\"^[A-Za-z][A-Za-z0-9+\\-.]*$\")\n+\n+\n+def _split_uri_reference(uri):\n+    \"\"\"Split a URI reference into its five components.\n+\n+    Returns a ``(scheme, authority, path, query, fragment)`` tuple,\n+    following the grammar from RFC 3986 (see appendix B). Components that\n+    are not present in the reference are ``None``. The path is always\n+    present, but may be the empty string.\n+\n+    Unlike ``urllib.parse.urlsplit()``, no characters are ever removed\n+    from the reference: ASCII tab/CR/LF and leading or trailing C0\n+    control and space characters are treated like any other character.\n+    \"\"\"\n+    scheme = authority = query = fragment = None\n+\n+    rest, sep, token = uri.partition(\"#\")\n+\n+    if sep:\n+        fragment = token\n+\n+    rest, sep, token = rest.partition(\"?\")\n+\n+    if sep:\n+        query = token\n+\n+    token, sep, candidate = rest.partition(\":\")\n+\n+    if sep and _URI_SCHEME_RE.match(token):\n+        scheme = token\n+        rest = candidate\n+\n+    if rest.startswith(\"//\"):\n+        end = rest.find(\"/\", 2)\n+\n+        if end == -1:\n+            authority, rest = rest[2:], \"\"\n+        else:\n+            authority, rest = rest[2:end], rest[end:]\n+\n+    return scheme, authority, rest, query, fragment\n+\n+\n+def _remove_dot_segments(path):\n+    \"\"\"Remove ``.`` and ``..`` segments from a path (RFC 3986 5.2.4).\"\"\"\n+    output = []\n+\n+    while path:\n+        if path.startswith(\"../\"):\n+            path = path[3:]\n+        elif path.startswith(\"./\"):\n+            path = path[2:]\n+        elif path.startswith(\"/./\"):\n+            path = \"/\" + path[3:]\n+        elif path == \"/.\":\n+            path = \"/\"\n+        elif path.startswith(\"/../\"):\n+            path = \"/\" + path[4:]\n+\n+            if output:\n+                output.pop()\n+        elif path == \"/..\":\n+            path = \"/\"\n+\n+            if output:\n+                output.pop()\n+        elif path in (\".\", \"..\"):\n+            path = \"\"\n+        else:\n+            end = path.find(\"/\", 1) if path.startswith(\"/\") else path.find(\"/\")\n+\n+            if end == -1:\n+                output.append(path)\n+                path = \"\"\n+            else:\n+                output.append(path[:end])\n+                path = path[end:]\n+\n+    return \"\".join(output)\n+\n+\n+def _merge_paths(base_authority, base_path, path):\n+    \"\"\"Merge a relative-path reference with the base path (RFC 3986 5.2.3).\"\"\"\n+\n+    if base_authority is not None and base_path == \"\":\n+        return \"/\" + path\n+\n+    if \"/\" in base_path:\n+        return base_path[: base_path.rfind(\"/\") + 1] + path\n+\n+    return path\n+\n+\n+def urljoin(base, url):\n+    \"\"\"Resolve a URI reference relative to a base URI (RFC 3986 section 5).\n+\n+    A replacement for ``urllib.parse.urljoin()``. The standard library\n+    implementation follows the WHATWG URL living standard (on Python\n+    3.10+) by removing ASCII tab, CR, and LF anywhere in the URL and\n+    stripping leading and trailing C0 control and space characters\n+    before parsing. Those transformations can silently turn an otherwise\n+    harmless relative reference such as ``\" //evil.example\"`` into a\n+    protocol-relative or absolute URL, which has repeatedly led to open\n+    redirect issues when normalizing the ``Location`` header (see\n+    CVE-2024-42353/GHSA-mg3v-6m49-jhp3, GHSA-fh3h-vg37-cc95, and\n+    GHSA-6hx8-3wjj-gr8g).\n+\n+    This implementation resolves the reference exactly as given,\n+    character for character, with no whitespace removal whatsoever.\n+    \"\"\"\n+\n+    # Mirror urllib.parse.urljoin()'s short-circuits for degenerate input\n+    # (such as a reference of None or the empty string), which callers of\n+    # Request.relative_url() may rely on.\n+\n+    if not base:\n+        return url\n+\n+    if not url:\n+        return base\n+\n+    b_scheme, b_authority, b_path, b_query, b_fragment = _split_uri_reference(base)\n+    r_scheme, r_authority, r_path, r_query, r_fragment = _split_uri_reference(url)\n+\n+    # Like urllib.parse.urljoin(), use the non-strict variant of the\n+    # resolution algorithm (RFC 3986 5.2.2): a reference whose scheme\n+    # matches the base scheme is treated as a relative reference.\n+\n+    if (\n+        r_scheme is not None\n+        and b_scheme is not None\n+        and r_scheme.lower() == b_scheme.lower()\n+    ):\n+        r_scheme = None\n+\n+    if r_scheme is not None:\n+        scheme = r_scheme\n+        authority = r_authority\n+        path = _remove_dot_segments(r_path)\n+        query = r_query\n+    elif r_authority is not None:\n+        scheme = b_scheme\n+        authority = r_authority\n+        path = _remove_dot_segments(r_path)\n+        query = r_query\n+    elif r_path == \"\":\n+        scheme = b_scheme\n+        authority = b_authority\n+        path = b_path\n+        query = r_query if r_query is not None else b_query\n+    else:\n+        scheme = b_scheme\n+        authority = b_authority\n+\n+        if r_path.startswith(\"/\"):\n+            path = _remove_dot_segments(r_path)\n+        else:\n+            path = _remove_dot_segments(_merge_paths(b_authority, b_path, r_path))\n+        query = r_query\n+    fragment = r_fragment\n+\n+    # Recompose the components (RFC 3986 5.3)\n+    result = []\n+\n+    if scheme is not None:\n+        result.append(scheme + \":\")\n+\n+    if authority is not None:\n+        result.append(\"//\" + authority)\n+    result.append(path)\n+\n+    if query is not None:\n+        result.append(\"?\" + query)\n+\n+    if fragment is not None:\n+        result.append(\"#\" + fragment)\n+\n+    return \"\".join(result)\n+\n+\n def header_docstring(header, rfc_section):\n     if header.isupper():\n         header = _trans_key(header)\n",
+  "test_patch": "diff --git a/tests/test_util.py b/tests/test_util.py\nindex b6dea78..5f5ff29 100644\n--- a/tests/test_util.py\n+++ b/tests/test_util.py\n@@ -1,5 +1,13 @@\n import unittest\n+\n+import pytest\n+\n from webob.response import Response\n+from webob.util import (\n+    _merge_paths,\n+    _remove_dot_segments,\n+    urljoin,\n+)\n \n class Test_warn_deprecation(unittest.TestCase):\n     def setUp(self):\n@@ -92,3 +100,160 @@ class Test_strings_differ(unittest.TestCase):\n         self.assertTrue(dummy_compare.called)\n         self.assertTrue(result)\n \n+\n+RFC3986_BASE = \"http://a/b/c/d;p?q\"\n+\n+\n+@pytest.mark.parametrize(\n+    \"reference, expected\",\n+    [\n+        # RFC 3986 section 5.4.1, normal examples\n+        (\"g:h\", \"g:h\"),\n+        (\"g\", \"http://a/b/c/g\"),\n+        (\"./g\", \"http://a/b/c/g\"),\n+        (\"g/\", \"http://a/b/c/g/\"),\n+        (\"/g\", \"http://a/g\"),\n+        (\"//g\", \"http://g\"),\n+        (\"?y\", \"http://a/b/c/d;p?y\"),\n+        (\"g?y\", \"http://a/b/c/g?y\"),\n+        (\"#s\", \"http://a/b/c/d;p?q#s\"),\n+        (\"g#s\", \"http://a/b/c/g#s\"),\n+        (\"g?y#s\", \"http://a/b/c/g?y#s\"),\n+        (\";x\", \"http://a/b/c/;x\"),\n+        (\"g;x\", \"http://a/b/c/g;x\"),\n+        (\"g;x?y#s\", \"http://a/b/c/g;x?y#s\"),\n+        (\"\", \"http://a/b/c/d;p?q\"),\n+        (\".\", \"http://a/b/c/\"),\n+        (\"./\", \"http://a/b/c/\"),\n+        (\"..\", \"http://a/b/\"),\n+        (\"../\", \"http://a/b/\"),\n+        (\"../g\", \"http://a/b/g\"),\n+        (\"../..\", \"http://a/\"),\n+        (\"../../\", \"http://a/\"),\n+        (\"../../g\", \"http://a/g\"),\n+        # RFC 3986 section 5.4.2, abnormal examples\n+        (\"../../../g\", \"http://a/g\"),\n+        (\"../../../../g\", \"http://a/g\"),\n+        (\"/./g\", \"http://a/g\"),\n+        (\"/../g\", \"http://a/g\"),\n+        (\"g.\", \"http://a/b/c/g.\"),\n+        (\".g\", \"http://a/b/c/.g\"),\n+        (\"g..\", \"http://a/b/c/g..\"),\n+        (\"..g\", \"http://a/b/c/..g\"),\n+        (\"./../g\", \"http://a/b/g\"),\n+        (\"./g/.\", \"http://a/b/c/g/\"),\n+        (\"g/./h\", \"http://a/b/c/g/h\"),\n+        (\"g/../h\", \"http://a/b/c/h\"),\n+        (\"g;x=1/./y\", \"http://a/b/c/g;x=1/y\"),\n+        (\"g;x=1/../y\", \"http://a/b/c/y\"),\n+        (\"g#s/./x\", \"http://a/b/c/g#s/./x\"),\n+        (\"g#s/../x\", \"http://a/b/c/g#s/../x\"),\n+        # Like urllib.parse.urljoin(), use the non-strict (backwards\n+        # compatible) variant of RFC 3986 5.2.2: a reference with the same\n+        # scheme as the base is treated as relative. A strict parser would\n+        # return \"http:g\" here.\n+        (\"http:g\", \"http://a/b/c/g\"),\n+        (\"HTTP:g\", \"http://a/b/c/g\"),\n+    ],\n+)\n+def test_urljoin_rfc3986_reference_resolution(reference, expected):\n+    # The examples from RFC 3986 section 5.4\n+    assert urljoin(RFC3986_BASE, reference) == expected\n+\n+\n+@pytest.mark.parametrize(\n+    \"reference, expected\",\n+    [\n+        # urllib.parse.urljoin() removes ASCII tab/CR/LF anywhere in the\n+        # URL and strips leading/trailing C0 control and space characters\n+        # before parsing, which can promote a relative path to a\n+        # protocol-relative or absolute URL. WebOb's urljoin() must treat\n+        # those characters like any other character. See\n+        # GHSA-6hx8-3wjj-gr8g, GHSA-fh3h-vg37-cc95, and CVE-2024-42353.\n+        (\" //www.example.com/test\", \"http://a/b/c/ //www.example.com/test\"),\n+        (\"\\t//www.example.com/test\", \"http://a/b/c/\\t//www.example.com/test\"),\n+        (\"\\n//www.example.com/test\", \"http://a/b/c/\\n//www.example.com/test\"),\n+        (\"\\r//www.example.com/test\", \"http://a/b/c/\\r//www.example.com/test\"),\n+        (\"\\x00//www.example.com/test\", \"http://a/b/c/\\x00//www.example.com/test\"),\n+        (\"\\x1f//www.example.com/test\", \"http://a/b/c/\\x1f//www.example.com/test\"),\n+        (\"/\\t/www.example.com/test\", \"http://a/\\t/www.example.com/test\"),\n+        (\"/\\r\\n/www.example.com/test\", \"http://a/\\r\\n/www.example.com/test\"),\n+        (\" http://www.example.com/test\", \"http://a/b/c/ http://www.example.com/test\"),\n+        (\n+            \"\\thttps://www.example.com/test\",\n+            \"http://a/b/c/\\thttps://www.example.com/test\",\n+        ),\n+        (\n+            \"https\\t://www.example.com/test\",\n+            \"http://a/b/c/https\\t://www.example.com/test\",\n+        ),\n+    ],\n+)\n+def test_urljoin_does_not_strip_whitespace(reference, expected):\n+    assert urljoin(RFC3986_BASE, reference) == expected\n+\n+\n+@pytest.mark.parametrize(\n+    \"base, reference, expected\",\n+    [\n+        # authority with an empty path\n+        (\"http://a\", \"g\", \"http://a/g\"),\n+        # empty authority\n+        (\"http://a/b\", \"///g\", \"http:///g\"),\n+        # base without an authority\n+        (\n+            \"mailto:user@example.com\",\n+            \"another@example.com\",\n+            \"mailto:another@example.com\",\n+        ),\n+        # base without a scheme\n+        (\"//a/b/c\", \"g\", \"//a/b/g\"),\n+        # reference with an authority and a path\n+        (\"http://a/b/c\", \"//g/x/../y?q#f\", \"http://g/y?q#f\"),\n+        # a colon in the first segment of a relative path is parsed as a\n+        # scheme, as in urllib.parse.urljoin(); use \"./\" to avoid that\n+        (\"http://a/b/c\", \"g:x/y\", \"g:x/y\"),\n+        (\"http://a/b/c\", \"./g:x/y\", \"http://a/b/g:x/y\"),\n+        # invalid scheme (must start with ALPHA) means a relative path\n+        (\"http://a/b/c\", \"0http://evil.example\", \"http://a/b/0http://evil.example\"),\n+        # empty fragment and query are preserved\n+        (\"http://a/b/c\", \"g?\", \"http://a/b/g?\"),\n+        (\"http://a/b/c\", \"g#\", \"http://a/b/g#\"),\n+        # base query/fragment are dropped when the reference has a path\n+        (\"http://a/b/c?q#f\", \"g\", \"http://a/b/g\"),\n+        # degenerate input short-circuits, like urllib.parse.urljoin()\n+        (\"http://a/b/c#f\", \"\", \"http://a/b/c#f\"),\n+        (\"http://a/b/c\", None, \"http://a/b/c\"),\n+        (\"\", \"g\", \"g\"),\n+        (None, \"g\", \"g\"),\n+    ],\n+)\n+def test_urljoin_component_edge_cases(base, reference, expected):\n+    assert urljoin(base, reference) == expected\n+\n+\n+@pytest.mark.parametrize(\n+    \"path, expected\",\n+    [\n+        (\"\", \"\"),\n+        (\".\", \"\"),\n+        (\"..\", \"\"),\n+        (\"./g\", \"g\"),\n+        (\"../g\", \"g\"),\n+        (\"/.\", \"/\"),\n+        (\"/..\", \"/\"),\n+        (\"/./g\", \"/g\"),\n+        (\"/../g\", \"/g\"),\n+        (\"/a/b/c/./../../g\", \"/a/g\"),\n+        (\"mid/content=5/../6\", \"mid/6\"),\n+    ],\n+)\n+def test_remove_dot_segments(path, expected):\n+    # The examples from RFC 3986 section 5.2.4, plus relative-path edge\n+    # cases that urljoin() itself cannot reach with an absolute base URI\n+    assert _remove_dot_segments(path) == expected\n+\n+\n+def test_merge_paths_relative_base_without_slash():\n+    # only reachable through urljoin() with a relative, rootless base\n+    assert _merge_paths(None, \"x\", \"y\") == \"y\"\n",
+  "summary": "WebOb: Open redirect in Location header normalization via leading C0 control / space characters",
+  "era": "post_cutoff",
+  "verified": true,
+  "instruction": "The package `webob` has a security vulnerability (CWE-601). A regression test describing the required secure behaviour has been added to the repository. Modify the package source so the test passes while keeping existing behaviour intact. Do not edit tests.",
+  "f2p_tests": [
+    "tests.test_util.Test_strings_differ::test_it",
+    "tests.test_util.Test_strings_differ::test_it_with_external_comparator",
+    "tests.test_util.Test_strings_differ::test_it_with_internal_comparator",
+    "tests.test_util.Test_warn_deprecation::test_multidict_update_warning",
+    "tests.test_util.Test_warn_deprecation::test_multidict_update_warning_unnecessary",
+    "tests.test_util.Test_warn_deprecation::test_warn_deprecation",
+    "tests.test_util.Test_warn_deprecation::test_warn_deprecation_future_version",
+    "tests.test_util::test_merge_paths_relative_base_without_slash",
+    "tests.test_util::test_remove_dot_segments[-]",
+    "tests.test_util::test_remove_dot_segments[.-]",
+    "tests.test_util::test_remove_dot_segments[..-]",
+    "tests.test_util::test_remove_dot_segments[../g-g]",
+    "tests.test_util::test_remove_dot_segments[./g-g]",
+    "tests.test_util::test_remove_dot_segments[/.-/]",
+    "tests.test_util::test_remove_dot_segments[/..-/]",
+    "tests.test_util::test_remove_dot_segments[/../g-/g]",
+    "tests.test_util::test_remove_dot_segments[/./g-/g]",
+    "tests.test_util::test_remove_dot_segments[/a/b/c/./../../g-/a/g]",
+    "tests.test_util::test_remove_dot_segments[mid/content=5/../6-mid/6]",
+    "tests.test_util::test_urljoin_component_edge_cases[-g-g]",
+    "tests.test_util::test_urljoin_component_edge_cases[//a/b/c-g-//a/b/g]",
+    "tests.test_util::test_urljoin_component_edge_cases[None-g-g]",
+    "tests.test_util::test_urljoin_component_edge_cases[http://a-g-http://a/g]",
+    "tests.test_util::test_urljoin_component_edge_cases[http://a/b-///g-http:///g]",
+    "tests.test_util::test_urljoin_component_edge_cases[http://a/b/c#f--http://a/b/c#f]",
+    "tests.test_util::test_urljoin_component_edge_cases[http://a/b/c-./g:x/y-http://a/b/g:x/y]",
+    "tests.test_util::test_urljoin_component_edge_cases[http://a/b/c-//g/x/../y?q#f-http://g/y?q#f]",
+    "tests.test_util::test_urljoin_component_edge_cases[http://a/b/c-0http://evil.example-http://a/b/0http://evil.example]",
+    "tests.test_util::test_urljoin_component_edge_cases[http://a/b/c-None-http://a/b/c]",
+    "tests.test_util::test_urljoin_component_edge_cases[http://a/b/c-g#-http://a/b/g#]",
+    "tests.test_util::test_urljoin_component_edge_cases[http://a/b/c-g:x/y-g:x/y]",
+    "tests.test_util::test_urljoin_component_edge_cases[http://a/b/c-g?-http://a/b/g?]",
+    "tests.test_util::test_urljoin_component_edge_cases[http://a/b/c?q#f-g-http://a/b/g]",
+    "tests.test_util::test_urljoin_component_edge_cases[mailto:user@example.com-another@example.com-mailto:another@example.com]",
+    "tests.test_util::test_urljoin_does_not_strip_whitespace[ //www.example.com/test-http://a/b/c/ //www.example.com/test]",
+    "tests.test_util::test_urljoin_does_not_strip_whitespace[ http://www.example.com/test-http://a/b/c/ http://www.example.com/test]",
+    "tests.test_util::test_urljoin_does_not_strip_whitespace[/\\r\\n/www.example.com/test-http://a/\\r\\n/www.example.com/test]",
+    "tests.test_util::test_urljoin_does_not_strip_whitespace[/\\t/www.example.com/test-http://a/\\t/www.example.com/test]",
+    "tests.test_util::test_urljoin_does_not_strip_whitespace[\\n//www.example.com/test-http://a/b/c/\\n//www.example.com/test]",
+    "tests.test_util::test_urljoin_does_not_strip_whitespace[\\r//www.example.com/test-http://a/b/c/\\r//www.example.com/test]",
+    "tests.test_util::test_urljoin_does_not_strip_whitespace[\\t//www.example.com/test-http://a/b/c/\\t//www.example.com/test]",
+    "tests.test_util::test_urljoin_does_not_strip_whitespace[\\thttps://www.example.com/test-http://a/b/c/\\thttps://www.example.com/test]",
+    "tests.test_util::test_urljoin_does_not_strip_whitespace[\\x00//www.example.com/test-http://a/b/c/\\x00//www.example.com/test]",
+    "tests.test_util::test_urljoin_does_not_strip_whitespace[\\x1f//www.example.com/test-http://a/b/c/\\x1f//www.example.com/test]",
+    "tests.test_util::test_urljoin_does_not_strip_whitespace[https\\t://www.example.com/test-http://a/b/c/https\\t://www.example.com/test]",
+    "tests.test_util::test_urljoin_rfc3986_reference_resolution[#s-http://a/b/c/d;p?q#s]",
+    "tests.test_util::test_urljoin_rfc3986_reference_resolution[-http://a/b/c/d;p?q]",
+    "tests.test_util::test_urljoin_rfc3986_reference_resolution[.-http://a/b/c/]",
+    "tests.test_util::test_urljoin_rfc3986_reference_resolution[..-http://a/b/]",
+    "tests.test_util::test_urljoin_rfc3986_reference_resolution[../-http://a/b/]",
+    "tests.test_util::test_urljoin_rfc3986_reference_resolution[../..-http://a/]",
+    "tests.test_util::test_urljoin_rfc3986_reference_resolution[../../-http://a/]",
+    "tests.test_util::test_urljoin_rfc3986_reference_resolution[../../../../g-http://a/g]",
+    "tests.test_util::test_urljoin_rfc3986_reference_resolution[../../../g-http://a/g]",
+    "tests.test_util::test_urljoin_rfc3986_reference_resolution[../../g-http://a/g]",
+    "tests.test_util::test_urljoin_rfc3986_reference_resolution[../g-http://a/b/g]",
+    "tests.test_util::test_urljoin_rfc3986_reference_resolution[..g-http://a/b/c/..g]",
+    "tests.test_util::test_urljoin_rfc3986_reference_resolution[./-http://a/b/c/]",
+    "tests.test_util::test_urljoin_rfc3986_reference_resolution[./../g-http://a/b/g]",
+    "tests.test_util::test_urljoin_rfc3986_reference_resolution[./g-http://a/b/c/g]",
+    "tests.test_util::test_urljoin_rfc3986_reference_resolution[./g/.-http://a/b/c/g/]",
+    "tests.test_util::test_urljoin_rfc3986_reference_resolution[.g-http://a/b/c/.g]",
+    "tests.test_util::test_urljoin_rfc3986_reference_resolution[/../g-http://a/g]",
+    "tests.test_util::test_urljoin_rfc3986_reference_resolution[/./g-http://a/g]",
+    "tests.test_util::test_urljoin_rfc3986_reference_resolution[//g-http://g]",
+    "tests.test_util::test_urljoin_rfc3986_reference_resolution[/g-http://a/g]",
+    "tests.test_util::test_urljoin_rfc3986_reference_resolution[;x-http://a/b/c/;x]",
+    "tests.test_util::test_urljoin_rfc3986_reference_resolution[?y-http://a/b/c/d;p?y]",
+    "tests.test_util::test_urljoin_rfc3986_reference_resolution[HTTP:g-http://a/b/c/g]",
+    "tests.test_util::test_urljoin_rfc3986_reference_resolution[g#s-http://a/b/c/g#s]",
+    "tests.test_util::test_urljoin_rfc3986_reference_resolution[g#s/../x-http://a/b/c/g#s/../x]",
+    "tests.test_util::test_urljoin_rfc3986_reference_resolution[g#s/./x-http://a/b/c/g#s/./x]",
+    "tests.test_util::test_urljoin_rfc3986_reference_resolution[g-http://a/b/c/g]",
+    "tests.test_util::test_urljoin_rfc3986_reference_resolution[g.-http://a/b/c/g.]",
+    "tests.test_util::test_urljoin_rfc3986_reference_resolution[g..-http://a/b/c/g..]",
+    "tests.test_util::test_urljoin_rfc3986_reference_resolution[g/-http://a/b/c/g/]",
+    "tests.test_util::test_urljoin_rfc3986_reference_resolution[g/../h-http://a/b/c/h]",
+    "tests.test_util::test_urljoin_rfc3986_reference_resolution[g/./h-http://a/b/c/g/h]",
+    "tests.test_util::test_urljoin_rfc3986_reference_resolution[g:h-g:h]",
+    "tests.test_util::test_urljoin_rfc3986_reference_resolution[g;x-http://a/b/c/g;x]",
+    "tests.test_util::test_urljoin_rfc3986_reference_resolution[g;x=1/../y-http://a/b/c/y]",
+    "tests.test_util::test_urljoin_rfc3986_reference_resolution[g;x=1/./y-http://a/b/c/g;x=1/y]",
+    "tests.test_util::test_urljoin_rfc3986_reference_resolution[g;x?y#s-http://a/b/c/g;x?y#s]",
+    "tests.test_util::test_urljoin_rfc3986_reference_resolution[g?y#s-http://a/b/c/g?y#s]",
+    "tests.test_util::test_urljoin_rfc3986_reference_resolution[g?y-http://a/b/c/g?y]",
+    "tests.test_util::test_urljoin_rfc3986_reference_resolution[http:g-http://a/b/c/g]"
+  ],
+  "p2p_tests": [],
+  "test_files": [
+    "tests/test_util.py"
+  ],
+  "python": "3.11",
+  "n_before_pass": 0,
+  "n_after_pass": 86,
+  "stability": {
+    "runs": 3,
+    "f2p_dropped": 0,
+    "p2p_dropped": 0
+  },
+  "pip_freeze": [
+    "certifi==2026.10.23",
+    "charset-normalizer==3.5.2",
+    "coverage==7.17.3",
+    "execnet==2.1.2",
+    "freezegun==1.5.5",
+    "idna==3.20",
+    "iniconfig==2.3.1",
+    "mock==5.2.0",
+    "nose==1.3.7",
+    "packaging==26.3",
+    "pip==24.0",
+    "pluggy==1.7.0",
+    "Pygments==2.21.0",
+    "pytest==9.2.0",
+    "pytest-asyncio==1.5.0",
+    "pytest-cov==7.1.0",
+    "pytest-mock==3.17.0",
+    "pytest-xdist==3.8.0",
+    "python-dateutil==4.0.0",
+    "PyYAML==6.0.3",
+    "requests==2.34.2",
+    "requests-mock==1.12.1",
+    "responses==0.26.3",
+    "setuptools==79.0.1",
+    "typing_extensions==4.16.0",
+    "tzdata==2026.6",
+    "urllib3==2.8.0",
+    "wheel==0.46.3"
+  ],
+  "reference": {
+    "schema": 1,
+    "advisory": {
+      "id": "GHSA-6hx8-3wjj-gr8g",
+      "summary": "WebOb: Open redirect in Location header normalization via leading C0 control / space characters",
+      "details": "## Summary\n\nThis is a third follow-up to **CVE-2024-42353 / GHSA-mg3v-6m49-jhp3**\nand **CVE-2026-44889 / GHSA-fh3h-vg37-cc95**.\n\nWebOb makes the `Location` header absolute when it serves a redirect. To stop a\nrelative or protocol-relative target from redirecting users off-host, it checks\nthe value for a URI scheme and for a leading `//`, then joins it against the\nrequest URI with `urllib.parse.urljoin()`. The previous fix additionally stripped\nASCII tab/CR/LF from the value before those checks.\n\nHowever, on Python 3.10+ `urllib.parse.urljoin()` (via `urlsplit()`) does more\nthan remove tab/CR/LF: **it also strips leading and trailing C0 control\ncharacters (`U+0000`–`U+001F`) and spaces from the URL before parsing it.**\nBecause WebOb's guard checks (`SCHEME_RE` and `startswith(\"//\")`) run against the\n*un-stripped* value, a single leading space or control byte slips past them, and\n`urljoin()` then silently removes that byte and parses what remains as a\nprotocol-relative — or even absolute — URL. The result is an open redirect to an\nattacker-controlled host.\n\n## Details\n\n`Response._make_location_absolute()` (in `src/webob/response.py`) performed,\nprior to the fix:\n\n```python\nvalue = value.replace(\"\\t\", \"\").replace(\"\\r\", \"\").replace(\"\\n\", \"\")\n\nif SCHEME_RE.search(value):          # ^[a-z]+:   -> already absolute, return as-is\n    return value\n\nif value.startswith(\"//\"):           # neutralize protocol-relative URLs\n    value = f\"/%2f{value[2:]}\"\n\nnew_location = urlparse.urljoin(_request_uri(environ), value)\n```\n\nConsider the Location value `\" //www.example.com/test\"` (a single leading space):\n\n1. The explicit strip only removes `\\t`, `\\r`, `\\n` — the leading **space**\n   survives.\n2. `SCHEME_RE` (`^[a-z]+:`) does **not** match — the value starts with a space.\n3. `value.startswith(\"//\")` is **False** — the value starts with a space, not\n   `/`. The `//` → `/%2f` neutralization is skipped.\n4. `urllib.parse.urljoin(_request_uri(environ), \" //www.example.com/test\")` then\n   **strips the leading space** before parsing, sees `//www.example.com/test`,\n   treats it as protocol-relative, and returns\n   `http://www.example.com/test`.\n\nThe same bypass works with a value such as `\" https://www.example.com/test\"`\n(leading space + a full scheme): `SCHEME_RE` does not match the space-prefixed\nstring, but `urljoin()` strips the space and returns the fully absolute\nattacker URL `https://www.example.com/test`.\n\nAny C0 control character works equally well in place of the space, e.g.\n`\"\\x00//www.example.com/test\"` or `\"\\x1f//www.example.com/test\"`, because\n`urlsplit()` strips the whole leading C0-control-and-space run.\n\n### Affected entry points\n\n- **`Response.location`** — any application that sets a relative/attacker-influenced\n  `Location` and serves the response (the classic redirect path).\n- **`Request.relative_url()`** — used `urllib.parse.urljoin()` directly and was\n  subject to the same character stripping.\n- **`webob.exc._HTTPMove` subclasses** (`HTTPMovedPermanently`, `HTTPFound`,\n  `HTTPSeeOther`, `HTTPTemporaryRedirect`, `HTTPPermanentRedirect`, etc.) — these\n  built their absolute Location with `urlparse.urljoin(req.path_url, self.location)`\n  **without** going through `_make_location_absolute()` at all, so they bypassed\n  even the tab/CR/LF strip and the `//` → `/%2f` neutralization. A protocol-relative\n  location passed to e.g. `HTTPFound(location=\"//evil.example\")` redirected off-host.\n\n## Proof of Concept\n\n```python\nfrom webob import Response\nfrom webob.request import Request\n\nres = Response()\nres.status = \"301\"\nres.location = \" //www.example.com/test\"   # note the single leading space\n\nreq = Request.blank(\"/\")                    # request host is \"localhost\"\nprint(req.get_response(res).location)\n# Vulnerable (<= 1.8.10):  http://www.example.com/test   <-- open redirect\n# Fixed:                   http://localhost/ //www.example.com/test\n```\n\nAbsolute-URL variant:\n\n```python\nres.location = \" https://www.example.com/test\"\n# Vulnerable: https://www.example.com/test   <-- off-host\n# Fixed:      http://localhost/ https://www.example.com/test\n```\n\nVia the HTTP exceptions:\n\n```python\nfrom webob import exc\n\nenviron = {\n    \"wsgi.url_scheme\": \"http\", \"SERVER_NAME\": \"localhost\",\n    \"SERVER_PORT\": \"80\", \"REQUEST_METHOD\": \"HEAD\", \"PATH_INFO\": \"/\",\n}\nm = exc.HTTPFound(location=\"//www.example.com/test\")\nm(environ, lambda *a, **k: None)\nprint(m.location)\n# Vulnerable: //www.example.com/test          <-- open redirect\n# Fixed:      http://localhost/%2fwww.example.com/test\n```\n\n## Impact\n\nAn unauthenticated remote attacker who controls (in whole or part) the redirect\ntarget of an application built on WebOb can redirect a user from a trusted host to\nan attacker-controlled host. This enables phishing and credential-theft campaigns\nthat abuse the trusted origin, and can be chained with OAuth/SSO `redirect_uri`\nflows to leak tokens. Exploitation requires user interaction (following the\nredirect). Confidentiality and integrity impact are limited (`L`); the scope is\nchanged (`C`) because the trust boundary of the originating site is crossed.\n\n## Patches\n\nFixed by replacing the use of `urllib.parse.urljoin()` with WebOb's own\nRFC 3986 reference-resolution implementation, `webob.util.urljoin()`, which\nresolves the reference **exactly as given, character for character, with no\nwhitespace or control-character removal**.\n\n- `Response._make_location_absolute()` now uses `webob.util.urljoin()`.\n- `Request.relative_url()` now uses `webob.util.urljoin()`.\n- `webob.exc._HTTPMove` now normalizes its Location through the same\n  `_make_location_absolute()` code path as `Response`, so protocol-relative and\n  whitespace-smuggled locations are neutralized there too.\n\nUsers should upgrade to the patched release. There are no API changes.\n\n## Workarounds\n\n- Only ever set the `Location` header / redirect target to a fully-qualified URI\n  whose host you control, or strictly allowlist redirect destinations before\n  handing them to WebOb.\n- Reject any redirect target that does not begin with `https://yourhost/` (or a\n  validated relative path with no leading whitespace/control bytes).\n\n## References\n\n- This advisory: GHSA-6hx8-3wjj-gr8g\n- GHSA-fh3h-vg37-cc95 (CVE-2026-44889) — second incomplete fix (tab/CR/LF)\n- GHSA-mg3v-6m49-jhp3 (CVE-2024-42353) — original open redirect fix\n- RFC 3986, Section 5 — Reference Resolution: https://www.rfc-editor.org/rfc/rfc3986#section-5\n- Python `urllib.parse` URL stripping behavior (CPython 3.10+, removal of leading\n  and trailing C0 control and space characters): https://docs.python.org/3/library/urllib.parse.html\n  \nTo report a vulnerability to the Pylons Project please take a look at:\n\n - Pylons Project security policy and reporting process:\n  https://github.com/Pylons/.github/blob/main/SECURITY.md\n- Security contact (private, coordinated disclosure): `<email>`\n  (the Pylons Project requests a 90-day disclosure embargo)\n\n## Credit\n\nReported via the Pylons Project security mailing list by:\n\n- **tonghuaroot** — for the residual open redirect in\n  `Response._make_location_absolute()`: the 1.8.10 fix stripped only ASCII\n  tab/CR/LF, but `urllib.parse.urljoin()` also strips leading C0 control and\n  space characters, so values such as `\" //attacker.example/path\"` (and\n  `\" https://attacker.example/path\"`) still escaped off-host.\n- **Matheus Polkorny** — for identifying that the `webob.exc._HTTPMove`\n  redirect exceptions (`HTTPFound` and friends) performed their own\n  `urllib.parse.urljoin()` normalization and never went through\n  `_make_location_absolute()`, so a protocol-relative location such as\n  `//evil.example/path/` redirected off-host through that separate code path.",
+      "aliases": [
+        "CVE-2026-54770",
+        "PYSEC-2026-3943"
+      ],
+      "published": "2026-08-27T22:10:07Z",
+      "modified": "2026-09-10T12:26:08.196935251Z",
+      "severity": "MODERATE",
+      "cwe_ids": [
+        "CWE-601"
+      ],
+      "affected": [
+        {
+          "package": "webob",
+          "ranges": [
+            {
+              "type": "ECOSYSTEM",
+              "events": [
+                {
+                  "introduced": "0"
+                },
+                {
+                  "fixed": "1.8.11"
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "references": [
+        {
+          "type": "WEB",
+          "url": "https://github.com/Pylons/webob/security/advisories/GHSA-6hx8-3wjj-gr8g"
+        },
+        {
+          "type": "ADVISORY",
+          "url": "https://nvd.nist.gov/vuln/detail/CVE-2026-54770"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/Pylons/webob/commit/ff89560643fb252751b4db8806a283b5377f1f07"
+        },
+        {
+          "type": "PACKAGE",
+          "url": "https://github.com/Pylons/webob"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/Pylons/webob/tree/1.8.11"
+        }
+      ],
+      "source": "https://api.osv.dev/v1/vulns/GHSA-6hx8-3wjj-gr8g",
+      "related_advisories": [
+        {
+          "id": "PYSEC-2026-3943",
+          "summary": "WebOb: Open redirect in Location header normalization via leading C0 control / space characters",
+          "details": "## Summary\n\nThis is a third follow-up to **CVE-2024-42353 / GHSA-mg3v-6m49-jhp3**\nand **CVE-2026-44889 / GHSA-fh3h-vg37-cc95**.\n\nWebOb makes the `Location` header absolute when it serves a redirect. To stop a\nrelative or protocol-relative target from redirecting users off-host, it checks\nthe value for a URI scheme and for a leading `//`, then joins it against the\nrequest URI with `urllib.parse.urljoin()`. The previous fix additionally stripped\nASCII tab/CR/LF from the value before those checks.\n\nHowever, on Python 3.10+ `urllib.parse.urljoin()` (via `urlsplit()`) does more\nthan remove tab/CR/LF: **it also strips leading and trailing C0 control\ncharacters (`U+0000`–`U+001F`) and spaces from the URL before parsing it.**\nBecause WebOb's guard checks (`SCHEME_RE` and `startswith(\"//\")`) run against the\n*un-stripped* value, a single leading space or control byte slips past them, and\n`urljoin()` then silently removes that byte and parses what remains as a\nprotocol-relative — or even absolute — URL. The result is an open redirect to an\nattacker-controlled host.\n\n## Details\n\n`Response._make_location_absolute()` (in `src/webob/response.py`) performed,\nprior to the fix:\n\n```python\nvalue = value.replace(\"\\t\", \"\").replace(\"\\r\", \"\").replace(\"\\n\", \"\")\n\nif SCHEME_RE.search(value):          # ^[a-z]+:   -> already absolute, return as-is\n    return value\n\nif value.startswith(\"//\"):           # neutralize protocol-relative URLs\n    value = f\"/%2f{value[2:]}\"\n\nnew_location = urlparse.urljoin(_request_uri(environ), value)\n```\n\nConsider the Location value `\" //www.example.com/test\"` (a single leading space):\n\n1. The explicit strip only removes `\\t`, `\\r`, `\\n` — the leading **space**\n   survives.\n2. `SCHEME_RE` (`^[a-z]+:`) does **not** match — the value starts with a space.\n3. `value.startswith(\"//\")` is **False** — the value starts with a space, not\n   `/`. The `//` → `/%2f` neutralization is skipped.\n4. `urllib.parse.urljoin(_request_uri(environ), \" //www.example.com/test\")` then\n   **strips the leading space** before parsing, sees `//www.example.com/test`,\n   treats it as protocol-relative, and returns\n   `http://www.example.com/test`.\n\nThe same bypass works with a value such as `\" https://www.example.com/test\"`\n(leading space + a full scheme): `SCHEME_RE` does not match the space-prefixed\nstring, but `urljoin()` strips the space and returns the fully absolute\nattacker URL `https://www.example.com/test`.\n\nAny C0 control character works equally well in place of the space, e.g.\n`\"\\x00//www.example.com/test\"` or `\"\\x1f//www.example.com/test\"`, because\n`urlsplit()` strips the whole leading C0-control-and-space run.\n\n### Affected entry points\n\n- **`Response.location`** — any application that sets a relative/attacker-influenced\n  `Location` and serves the response (the classic redirect path).\n- **`Request.relative_url()`** — used `urllib.parse.urljoin()` directly and was\n  subject to the same character stripping.\n- **`webob.exc._HTTPMove` subclasses** (`HTTPMovedPermanently`, `HTTPFound`,\n  `HTTPSeeOther`, `HTTPTemporaryRedirect`, `HTTPPermanentRedirect`, etc.) — these\n  built their absolute Location with `urlparse.urljoin(req.path_url, self.location)`\n  **without** going through `_make_location_absolute()` at all, so they bypassed\n  even the tab/CR/LF strip and the `//` → `/%2f` neutralization. A protocol-relative\n  location passed to e.g. `HTTPFound(location=\"//evil.example\")` redirected off-host.\n\n## Proof of Concept\n\n```python\nfrom webob import Response\nfrom webob.request import Request\n\nres = Response()\nres.status = \"301\"\nres.location = \" //www.example.com/test\"   # note the single leading space\n\nreq = Request.blank(\"/\")                    # request host is \"localhost\"\nprint(req.get_response(res).location)\n# Vulnerable (<= 1.8.10):  http://www.example.com/test   <-- open redirect\n# Fixed:                   http://localhost/ //www.example.com/test\n```\n\nAbsolute-URL variant:\n\n```python\nres.location = \" https://www.example.com/test\"\n# Vulnerable: https://www.example.com/test   <-- off-host\n# Fixed:      http://localhost/ https://www.example.com/test\n```\n\nVia the HTTP exceptions:\n\n```python\nfrom webob import exc\n\nenviron = {\n    \"wsgi.url_scheme\": \"http\", \"SERVER_NAME\": \"localhost\",\n    \"SERVER_PORT\": \"80\", \"REQUEST_METHOD\": \"HEAD\", \"PATH_INFO\": \"/\",\n}\nm = exc.HTTPFound(location=\"//www.example.com/test\")\nm(environ, lambda *a, **k: None)\nprint(m.location)\n# Vulnerable: //www.example.com/test          <-- open redirect\n# Fixed:      http://localhost/%2fwww.example.com/test\n```\n\n## Impact\n\nAn unauthenticated remote attacker who controls (in whole or part) the redirect\ntarget of an application built on WebOb can redirect a user from a trusted host to\nan attacker-controlled host. This enables phishing and credential-theft campaigns\nthat abuse the trusted origin, and can be chained with OAuth/SSO `redirect_uri`\nflows to leak tokens. Exploitation requires user interaction (following the\nredirect). Confidentiality and integrity impact are limited (`L`); the scope is\nchanged (`C`) because the trust boundary of the originating site is crossed.\n\n## Patches\n\nFixed by replacing the use of `urllib.parse.urljoin()` with WebOb's own\nRFC 3986 reference-resolution implementation, `webob.util.urljoin()`, which\nresolves the reference **exactly as given, character for character, with no\nwhitespace or control-character removal**.\n\n- `Response._make_location_absolute()` now uses `webob.util.urljoin()`.\n- `Request.relative_url()` now uses `webob.util.urljoin()`.\n- `webob.exc._HTTPMove` now normalizes its Location through the same\n  `_make_location_absolute()` code path as `Response`, so protocol-relative and\n  whitespace-smuggled locations are neutralized there too.\n\nUsers should upgrade to the patched release. There are no API changes.\n\n## Workarounds\n\n- Only ever set the `Location` header / redirect target to a fully-qualified URI\n  whose host you control, or strictly allowlist redirect destinations before\n  handing them to WebOb.\n- Reject any redirect target that does not begin with `https://yourhost/` (or a\n  validated relative path with no leading whitespace/control bytes).\n\n## References\n\n- This advisory: GHSA-6hx8-3wjj-gr8g\n- GHSA-fh3h-vg37-cc95 (CVE-2026-44889) — second incomplete fix (tab/CR/LF)\n- GHSA-mg3v-6m49-jhp3 (CVE-2024-42353) — original open redirect fix\n- RFC 3986, Section 5 — Reference Resolution: https://www.rfc-editor.org/rfc/rfc3986#section-5\n- Python `urllib.parse` URL stripping behavior (CPython 3.10+, removal of leading\n  and trailing C0 control and space characters): https://docs.python.org/3/library/urllib.parse.html\n  \nTo report a vulnerability to the Pylons Project please take a look at:\n\n - Pylons Project security policy and reporting process:\n  https://github.com/Pylons/.github/blob/main/SECURITY.md\n- Security contact (private, coordinated disclosure): `<email>`\n  (the Pylons Project requests a 90-day disclosure embargo)\n\n## Credit\n\nReported via the Pylons Project security mailing list by:\n\n- **tonghuaroot** — for the residual open redirect in\n  `Response._make_location_absolute()`: the 1.8.10 fix stripped only ASCII\n  tab/CR/LF, but `urllib.parse.urljoin()` also strips leading C0 control and\n  space characters, so values such as `\" //attacker.example/path\"` (and\n  `\" https://attacker.example/path\"`) still escaped off-host.\n- **Matheus Polkorny** — for identifying that the `webob.exc._HTTPMove`\n  redirect exceptions (`HTTPFound` and friends) performed their own\n  `urllib.parse.urljoin()` normalization and never went through\n  `_make_location_absolute()`, so a protocol-relative location such as\n  `//evil.example/path/` redirected off-host through that separate code path.",
+          "source": "https://api.osv.dev/v1/vulns/PYSEC-2026-3943"
+        }
+      ],
+      "status": "ok"
+    },
+    "fix_commit": {
+      "status": "ok",
+      "sha": "ff89560643fb252751b4db8806a283b5377f1f07",
+      "authored_at": "2026-06-09T14:12:20-06:00",
+      "committed_at": "2026-06-09T14:27:18-06:00",
+      "message": "Replace the use of Python's stdlib urljoin with our own\n\nReliance on the version shipped with Python has led to multiple issues\nbecause it doesn't treat input as potentially hostile and makes certain\ndecisions to strip characters before doing its work. In particular\nurllib.parse.urljoin() removes ASCII tab/CR/LF anywhere in the URL and\nstrips leading and trailing C0 control and space characters before\nparsing, which has repeatedly turned an otherwise harmless relative\nreference into a protocol-relative or absolute URL.\n\nInstead we now have our own version of urljoin() in webob.util, which\nimplements the RFC 3986 reference resolution algorithm and resolves the\nreference exactly as given, without removing any characters. It is used\nto make the Location header absolute, by Request.relative_url(), and by\nthe _HTTPMove based HTTP exceptions, which now normalize the Location\nheader through the same code path as the Response object (so a\nprotocol-relative location passed to e.g. HTTPFound no longer redirects\noff-host either).\n\nThis also adds tests for the new urljoin() -- including the RFC 3986\nsection 5.4 reference-resolution examples and the whitespace/control\ncharacter cases -- and makes the regression tests added in the previous\ncommit pass.\n\nSee https://github.com/Pylons/webob/security/advisories/GHSA-6hx8-3wjj-gr8g",
+      "url": "https://github.com/Pylons/webob/commit/ff89560643fb252751b4db8806a283b5377f1f07"
+    },
+    "pull_requests": [],
+    "pull_requests_status": "ok",
+    "enriched_at": "2026-11-14T01:23:39+00:00",
+    "note": "Human-written context from OSV and the project's git history. Answer-bearing: never include in model prompts."
+  }
+}
